@@ -7,7 +7,6 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs;
-use std::hash::Hash;
 use std::io;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
@@ -20,7 +19,7 @@ use tracing::{info, warn};
 use uhr_core::interrupts::Interrupts;
 use uhr_core::recording::staging::{self, Staging};
 use uhr_core::recording::{
-    self, Clock, ClockReading, Collector, Exit, FORMAT_VERSION, Frame, KernelSymbols,
+    self, Clock, ClockReading, Collector, Exit, FORMAT_VERSION, Frame, Interner, KernelSymbols,
     MAX_FREQUENCY_HZ, Manifest, Mapping, MemoryReading, MissingSignal, Origin, Platform, Recording,
     Sampling, Signal, StackCoverage, Stream, StreamCoverage, Thread, ThreadName, Unwinding,
     WallClock,
@@ -523,10 +522,8 @@ struct Tables {
     threads: Vec<Thread>,
     thread_names: Vec<ThreadName>,
     mappings: Vec<Mapping>,
-    frames: Vec<Frame>,
-    frame_ids: HashMap<Frame, u32>,
-    stacks: Vec<Vec<u32>>,
-    stack_ids: HashMap<Vec<u32>, u32>,
+    frames: Interner<Frame>,
+    stacks: Interner<Vec<u32>>,
     polled: Polled,
     memory: Vec<MemoryReading>,
     /// Images an update of the system replaces, by path and build id, whose
@@ -577,17 +574,10 @@ impl Tables {
                     interpreted: None,
                 },
             };
-            stack.push(intern(&mut self.frames, &mut self.frame_ids, frame));
+            stack.push(self.frames.intern(frame));
         }
         stack
     }
-}
-
-fn intern<T: Clone + Eq + Hash>(items: &mut Vec<T>, ids: &mut HashMap<T, u32>, item: T) -> u32 {
-    *ids.entry(item).or_insert_with_key(|item| {
-        items.push(item.clone());
-        items.len() as u32 - 1
-    })
 }
 
 /// What the sampler counts for coverage.
@@ -981,7 +971,6 @@ impl Process {
         self.runtime.place(
             &mut tables.interpreted,
             &mut tables.frames,
-            &mut tables.frame_ids,
             &mut stack,
             Sample {
                 walked: walked.as_ref(),
@@ -995,7 +984,7 @@ impl Process {
             system_ns,
             state,
             in_kernel,
-            stack: Some(intern(&mut tables.stacks, &mut tables.stack_ids, stack)),
+            stack: Some(tables.stacks.intern(stack)),
         })
     }
 
@@ -1491,8 +1480,8 @@ impl Captured {
             threads,
             thread_names,
             mappings,
-            frames,
-            stacks,
+            frames: frames.into_rows(),
+            stacks: stacks.into_rows(),
             samples,
             page_faults: Vec::new(),
             off_cpu,

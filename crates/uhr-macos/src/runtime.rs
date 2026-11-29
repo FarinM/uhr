@@ -10,7 +10,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use tracing::debug;
-use uhr_core::recording::{Frame, Mapping};
+use uhr_core::recording::{Frame, Interner, Mapping};
 use uhr_core::runtimes::stacks::{self, Interpreters, Program, ReadCode, code_addresses};
 use uhr_core::runtimes::walker::{Status, Walked, Walker};
 use uhr_core::runtimes::{
@@ -351,12 +351,11 @@ impl Runtime {
     }
 
     /// Puts the frames a sample's walk found into its native `stack`, leaf
-    /// first. `frames` and `ids` are the recording's frames.
+    /// first. `frames` are the recording's.
     pub(crate) fn place(
         &mut self,
         interpreters: &mut Interpreters,
-        frames: &mut Vec<Frame>,
-        ids: &mut HashMap<Frame, u32>,
+        frames: &mut Interner<Frame>,
         stack: &mut Vec<u32>,
         sample: Sample,
     ) {
@@ -386,6 +385,6 @@ impl Runtime {
             // frame pointers loses.
             frame_pointers: false,
         };
-        interpreters.add(frames, ids, stack, sample.ends, &walk);
+        interpreters.add(frames, stack, sample.ends, &walk);
     }
 }

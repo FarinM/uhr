@@ -25,7 +25,7 @@ use crate::kallsyms::{self, Kallsyms};
 use crate::memory::Naming;
 use crate::procfs;
 use uhr_core::recording::{
-    Clock, Collector, Exit, FORMAT_VERSION, FaultSample, FaultSampling, Frame, KERNEL,
+    Clock, Collector, Exit, FORMAT_VERSION, FaultSample, FaultSampling, Frame, Interner, KERNEL,
     KernelSymbols, Manifest, Mapping, MemoryRegion, MissingSignal, Mode, OffCPUInterval, Origin,
     Platform, Recording, RegionKind, Sample, Sampling, Signal, StackCoverage, Stream,
     StreamCoverage, Target, Thread, ThreadName, ThreadState, Unwinding, Waker, Wakeup,
@@ -526,8 +526,8 @@ pub(super) fn convert(input: Input) -> Result<(Recording, Option<EbpfStacks>)> {
         threads: state.take_threads(),
         thread_names: state.thread_names,
         mappings: state.mappings,
-        frames: state.frames,
-        stacks: state.stacks,
+        frames: state.frames.into_rows(),
+        stacks: state.stacks.into_rows(),
         samples: state.samples,
         page_faults: state.page_faults,
         off_cpu: state.off_cpu,
@@ -878,10 +878,8 @@ struct State {
     /// the process.
     own_mappings: HashMap<(u32, u32), u32>,
     kernel_mappings: Vec<u32>,
-    frames: Vec<Frame>,
-    frame_ids: HashMap<Frame, u32>,
-    stacks: Vec<Vec<u32>>,
-    stack_ids: HashMap<Vec<u32>, u32>,
+    frames: Interner<Frame>,
+    stacks: Interner<Vec<u32>>,
     samples: Vec<Sample>,
     page_faults: Vec<FaultSample>,
     regions: Vec<MemoryRegion>,
@@ -968,10 +966,8 @@ impl State {
             processes: HashMap::new(),
             own_mappings: HashMap::new(),
             kernel_mappings: Vec::new(),
-            frames: Vec::new(),
-            frame_ids: HashMap::new(),
-            stacks: Vec::new(),
-            stack_ids: HashMap::new(),
+            frames: Interner::default(),
+            stacks: Interner::default(),
             samples: Vec::new(),
             switch_stacks: HashMap::new(),
             switched_out: HashMap::new(),
@@ -1524,7 +1520,7 @@ impl State {
         if let Some((interpreters, walked)) = walked {
             self.add_walked(header, &mut stack, &ends, interpreters, walked, cut_short);
         }
-        let stack = intern(&mut self.stacks, &mut self.stack_ids, stack);
+        let stack = self.stacks.intern(stack);
         if header.event == event::PAGE_FAULT {
             self.page_faults.push(FaultSample {
                 time_ns,
@@ -1637,8 +1633,7 @@ impl State {
         if stack.len() + own >= ebpf_depth(self.max_stack_depth) as usize {
             self.ebpf_at_limit += 1;
         }
-        let stack =
-            (!stack.is_empty()).then(|| intern(&mut self.stacks, &mut self.stack_ids, stack));
+        let stack = (!stack.is_empty()).then(|| self.stacks.intern(stack));
         self.woken.insert(
             (wakeup.tgid, wakeup.tid),
             Wakeup {
@@ -1687,8 +1682,7 @@ impl State {
             cut_short,
             frame_pointers: header.frame_ends != 0,
         };
-        self.interpreted
-            .add(&mut self.frames, &mut self.frame_ids, stack, ends, &walk);
+        self.interpreted.add(&mut self.frames, stack, ends, &walk);
     }
 
     /// perf samples a thread right before it goes off CPU, and the switch
@@ -1927,7 +1921,7 @@ impl State {
         if stack.len() >= self.max_stack_depth as usize {
             self.stacks_at_stack_limit += 1;
         }
-        Ok(intern(&mut self.stacks, &mut self.stack_ids, stack))
+        Ok(self.stacks.intern(stack))
     }
 
     fn frame(
@@ -1982,7 +1976,7 @@ impl State {
                 interpreted: None,
             },
         };
-        intern(&mut self.frames, &mut self.frame_ids, frame)
+        self.frames.intern(frame)
     }
 
     /// The mapping `id` as the process `pid`'s own. A child shares the files
@@ -2119,17 +2113,6 @@ fn is_code_file(path: &str) -> bool {
 
 fn is_kernel(pid: i32, mode: CpuMode) -> bool {
     pid == -1 || matches!(mode, CpuMode::Kernel)
-}
-
-fn intern<T: Clone + Eq + std::hash::Hash>(
-    values: &mut Vec<T>,
-    ids: &mut HashMap<T, u32>,
-    value: T,
-) -> u32 {
-    *ids.entry(value).or_insert_with_key(|value| {
-        values.push(value.clone());
-        values.len() as u32 - 1
-    })
 }
 
 fn unexpected(what: String) -> Error {

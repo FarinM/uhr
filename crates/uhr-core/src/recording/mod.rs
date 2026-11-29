@@ -1,3 +1,4 @@
+mod interner;
 mod manifest;
 pub mod staging;
 pub(crate) mod table;
@@ -10,6 +11,7 @@ use arrow_schema::ArrowError;
 use parquet::errors::ParquetError;
 use serde::{Deserialize, Serialize};
 
+pub use interner::Interner;
 pub use manifest::*;
 use table::{Column, Table};
 

@@ -5,13 +5,14 @@
 //! walks went.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::hash::Hash;
 
 use tracing::debug;
 
 use super::walker::Status;
 use super::{Code, Frames, Interpreter, Memory, WalkedFrame};
-use crate::recording::{Frame, Interpreted, InterpretedCode, InterpreterCoverage, Origin};
+use crate::recording::{
+    Frame, Interner, Interpreted, InterpretedCode, InterpreterCoverage, Origin,
+};
 
 /// A program a process ran: its pid, and how many times it had exec'd.
 pub type Program = (u32, u32);
@@ -72,12 +73,11 @@ struct Walks {
 
 impl Interpreters {
     /// Puts the frames `walk` found into `stack`, leaf first, whose native
-    /// frames end on the stack as `ends` says, where known. `frames` and
-    /// `ids` are the recording's frames, which this adds to.
+    /// frames end on the stack as `ends` says, where known. `frames` are
+    /// the recording's, which this adds to.
     pub fn add(
         &mut self,
-        frames: &mut Vec<Frame>,
-        ids: &mut HashMap<Frame, u32>,
+        frames: &mut Interner<Frame>,
         stack: &mut Vec<u32>,
         ends: &[Option<u64>],
         walk: &Walk,
@@ -144,7 +144,7 @@ impl Interpreters {
                 };
                 counts.frames += 1;
                 counts.unread_frames += u64::from(read.is_none());
-                (intern(frames, ids, frame), read.is_some())
+                (frames.intern(frame), read.is_some())
             };
             // Where the innermost frame of the program holds only where it
             // last called, its instruction is not known. On the native
@@ -400,13 +400,6 @@ impl ReadCode {
         let code = code.ok();
         Some(Self { identity, code })
     }
-}
-
-fn intern<T: Clone + Eq + Hash>(items: &mut Vec<T>, ids: &mut HashMap<T, u32>, item: T) -> u32 {
-    *ids.entry(item).or_insert_with_key(|item| {
-        items.push(item.clone());
-        items.len() as u32 - 1
-    })
 }
 
 /// A native frame of a sample, as `place` and `place_native` see it.
