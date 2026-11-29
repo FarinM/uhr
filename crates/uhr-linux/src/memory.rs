@@ -13,9 +13,14 @@ use std::time::{Duration, Instant};
 use rustix::io::Errno;
 use rustix::time::ClockId;
 
-use uhr_core::recording::{MemoryReading, RegionKind, RegionMemory};
+use uhr_core::error::with_causes;
+use uhr_core::recording::{
+    Collector, MemoryReading, MissingSignal, Recording, RegionKind, RegionMemory, Signal, Stream,
+    StreamCoverage,
+};
 
 use crate::clock::{self, monotonic_ns};
+use crate::outcome::Outcome;
 use crate::procfs;
 
 /// Often enough to show how memory grows, and cheap: the kernel keeps the
@@ -214,6 +219,94 @@ impl Reader {
             },
         }
     }
+}
+
+/// Adds what the reader read to `recording` as a stream of its own, or says
+/// why there is none. `glibc_names` if uhr had glibc name the memory it
+/// maps.
+pub(crate) fn add_stream(recording: &mut Recording, read: Outcome<Read, Error>, glibc_names: bool) {
+    let read = match read {
+        Outcome::NotAsked => return,
+        Outcome::Failed(error) => {
+            recording.manifest.missing_signals.push(MissingSignal {
+                signal: Signal::ResidentMemory,
+                reason: with_causes(&error),
+            });
+            return;
+        }
+        Outcome::Ran(read) => read,
+    };
+    let interval_ms = INTERVAL.as_millis();
+    let mut known_biases = vec![
+        format!(
+            "Memory is read every {interval_ms} ms, so what comes and goes between readings is \
+             missed, except in the peak each reading has."
+        ),
+        "A process's resident memory counts the pages it shares with others, as processes \
+         forked from one another and those mapping one library do, so summing it over \
+         processes counts those pages more than once."
+            .to_owned(),
+        "The kernel's counts are approximate: it keeps them per CPU, or per thread before Linux \
+         6.2, and adds them up lazily."
+            .to_owned(),
+        format!(
+            "uhr finds the processes the target starts at each reading, by their parent, so one \
+             that ends within {interval_ms} ms of starting, or whose parent ends first, can be \
+             left out, as can one that the kernel takes longer than that to list after giving \
+             it its pid."
+        ),
+    ];
+    known_biases.push(format!(
+        "How much of each kind of region is resident is read from smaps, which walks a \
+         process's page tables, at most every {interval_ms} ms, and after a read that took a \
+         while, a hundred times as long later: a large process's is read less often."
+    ));
+    if glibc_names {
+        known_biases.push(
+            "uhr set glibc.mem.decorate_maps=1 in the target's GLIBC_TUNABLES, so that glibc \
+             2.39 and later name the memory malloc maps and threads' stacks. The kernel merges \
+             no memory named apart with its neighbors, so the target can have more regions \
+             than it would."
+                .to_owned(),
+        );
+    }
+    known_biases.extend(read.unreadable.iter().map(|(reason, processes)| {
+        format!("{processes} of the target's processes could not be read: {reason}.")
+    }));
+    known_biases.extend(read.no_regions.iter().map(|(reason, processes)| {
+        format!(
+            "{processes} of the target's processes had smaps uhr could not read, so for them how \
+             much of each kind of region is resident is missing from then on: {reason}."
+        )
+    }));
+    known_biases.extend(read.unchecked.iter().map(|(reason, processes)| {
+        format!(
+            "{processes} processes started on the host could not be checked for being the \
+             target's, so any that were are left out: {reason}."
+        )
+    }));
+    known_biases.push(
+        "The overhead is uhr's own CPU time reading /proc, which the kernel spends on the \
+         target's memory counts but not in the target."
+            .to_owned(),
+    );
+    let manifest = &mut recording.manifest;
+    manifest.streams.push(Stream {
+        id: "procfs".into(),
+        collector: Collector::Procfs {
+            interval_ns: INTERVAL.as_nanos() as u64,
+        },
+        signals: vec![Signal::ResidentMemory, Signal::RegionMemory],
+        missing_signals: Vec::new(),
+        coverage: StreamCoverage {
+            lost_events: 0,
+            stacks: None,
+            overhead_ns: Some(read.cpu_ns),
+            known_biases,
+        },
+    });
+    recording.memory = read.readings;
+    recording.region_memory = read.region_memory;
 }
 
 struct Processes {

@@ -10,11 +10,13 @@ use std::path::Path;
 use uhr_core::recording::{FaultSample, Mode, Sample, StackCoverage, Waker, Wakeup};
 use uhr_core::runtimes::stacks;
 use uhr_core::runtimes::walker::Status;
-use uhr_ebpf::{Frame, MAX_FRAMES, Records, SampleError, SampleHeader, event, mode, walk};
+use uhr_ebpf::{Frame, Records, SampleError, SampleHeader, event, mode, walk};
 
 use super::super::unwind::UserCopy;
 use super::super::{Result, io_error};
-use super::{ChainContext, EbpfSamples, State, ThreadId, Unwound, lossy, unexpected, unwinding};
+use super::{ChainContext, EbpfSamples, State, ThreadId, Unwound, lossy, unexpected};
+use crate::biases::unwinding;
+use crate::ebpf;
 use crate::interpreters::Interpreters;
 
 pub(super) fn ebpf_coverage(
@@ -35,18 +37,12 @@ pub(super) fn ebpf_coverage(
         // The kernel reports throttling in an event's buffer, and the
         // events the programs sample at have none.
         throttle_events: None,
-        max_stack_depth: ebpf_depth(max_stack_depth),
+        max_stack_depth: ebpf::max_stack(max_stack_depth),
         stacks_at_stack_limit: state.ebpf_stacks.at_limit,
         stacks_cut_at_stack_copy: stack_bytes.map(|_| state.ebpf_stacks.cut_at_copy),
         stacks_not_unwound: stack_bytes.map(|_| state.ebpf_stacks.not_unwound),
         interpreters: state.interpreted.coverage(),
     }
-}
-
-/// The deepest stack uhr's eBPF programs take, kernel and user frames
-/// together: the kernel's limit, or their room for frames if lower.
-fn ebpf_depth(max_stack_depth: u32) -> u32 {
-    max_stack_depth.min(MAX_FRAMES as u32)
 }
 
 /// The samples of uhr's eBPF programs, in the order they were taken. The
@@ -236,7 +232,7 @@ impl State {
             mut ends,
             unwound,
         } = self.ebpf_frames(header, frames, copy);
-        let limit = ebpf_depth(self.max_stack_depth) as usize;
+        let limit = ebpf::max_stack(self.max_stack_depth) as usize;
         let (mode, context) = match header.mode {
             mode::KERNEL => (Mode::Kernel, ChainContext::Kernel),
             mode::USER => (Mode::User, ChainContext::User),
@@ -303,7 +299,7 @@ impl State {
         let mut unwound = None;
         if let (Some(copy), Some(unwinding)) = (copy, self.unwinding.as_mut()) {
             let ids = self.processes.get(&pid).map_or(&[][..], Vec::as_slice);
-            let limit = ebpf_depth(self.max_stack_depth) as usize;
+            let limit = ebpf::max_stack(self.max_stack_depth) as usize;
             let room = limit.saturating_sub(stack.len());
             let user = unwinding.unwind(&copy, pid, ids, &self.mappings, room);
             unwound = Some(Unwound::of(&user));
@@ -362,7 +358,7 @@ impl State {
             ..*header
         };
         let EbpfFrames { stack, unwound, .. } = self.ebpf_frames(header, frames.into_iter(), copy);
-        let limit = ebpf_depth(self.max_stack_depth) as usize;
+        let limit = ebpf::max_stack(self.max_stack_depth) as usize;
         self.ebpf_stacks.add(stack.len() + own, limit, unwound);
         let stack = (!stack.is_empty()).then(|| self.stacks.intern(stack));
         let woken = ThreadId {

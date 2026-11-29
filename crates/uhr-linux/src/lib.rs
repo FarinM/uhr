@@ -2,6 +2,7 @@
 //! and the kernel's symbols. Elsewhere this crate is empty.
 #![cfg(target_os = "linux")]
 
+mod biases;
 mod btf;
 pub mod clock;
 pub mod doctor;
@@ -10,6 +11,7 @@ mod interpreters;
 pub mod kallsyms;
 pub mod launch;
 mod memory;
+mod outcome;
 pub mod perf;
 mod perf_map;
 mod procfs;

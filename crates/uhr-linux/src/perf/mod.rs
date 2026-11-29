@@ -1,9 +1,15 @@
+//! Records a target on Linux. perf follows the target's processes and
+//! samples them, unless uhr's eBPF programs sample, which also count
+//! syscalls and see wakeups where this host lets uhr load them, and uhr
+//! reads the processes' memory. What they collect is converted into one
+//! recording.
+
 mod convert;
 mod unwind;
 
 pub(crate) use convert::is_dummy;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::env;
 use std::ffi::OsString;
 use std::fs;
@@ -26,10 +32,10 @@ use tracing::{debug, info, warn};
 use crate::clock::{clock_reading, monotonic_ns};
 use crate::doctor;
 use crate::ebpf::{self, Programs};
-use crate::interpreters::Interpreters;
 use crate::kallsyms::Kallsyms;
 use crate::launch::{self, Held, Process};
 use crate::memory;
+use crate::outcome::Outcome;
 use crate::perf_map;
 use crate::procfs;
 use crate::runtimes;
@@ -38,7 +44,7 @@ use uhr_core::error::with_causes;
 use uhr_core::interrupts::Interrupts;
 use uhr_core::perf_map::name_jit_frames;
 use uhr_core::recording::staging::{self, Staging};
-use uhr_core::recording::{self, Collector, Exit, MissingSignal, Recording, StreamCoverage};
+use uhr_core::recording::{self, Collector, Exit, Recording};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -173,114 +179,45 @@ pub enum Unwind {
     },
 }
 
-/// Records `options.target` with perf and writes the recording to `out`,
-/// which must not exist. The recording is built in a sibling
-/// `.partial` directory and renamed into place once complete. The first of
-/// `interrupts` ends the capture, and a second kills the target. One that
-/// comes before the capture starts ends it with nothing recorded, so
-/// callers can count interrupts from before they call.
+/// Records `options.target` and writes the recording to `out`, which must
+/// not exist. The recording is built in a sibling `.partial` directory and
+/// renamed into place once complete. The first of `interrupts` ends the
+/// capture, and a second kills the target. One that comes before the
+/// capture starts ends it with nothing recorded, so callers can count
+/// interrupts from before they call.
 pub fn record(options: &RecordOptions, interrupts: &Interrupts, out: &Path) -> Result<Recording> {
     // A perf map older than this, or than an attached process, belongs to
     // an earlier process with its pid.
     let since = SystemTime::now();
-    let perf_version = doctor::perf_version().map_err(|error| Error::Blocked {
-        detail: with_causes(&error),
-        fix: Some(doctor::INSTALL_PERF.into()),
-    })?;
-    if options.sampler == Some(Sampler::Ebpf) && !ebpf::CAN_SAMPLE {
-        return Err(Error::Blocked {
-            detail: format!("uhr's eBPF programs can't sample on {}", env::consts::ARCH),
-            fix: Some("Record with --sampler perf.".into()),
-        });
-    }
-    if let Unwind::Dwarf { .. } = options.unwind {
-        let check = doctor::check_dwarf_unwinding();
-        if check.status != Status::Ok {
-            return Err(Error::Blocked {
-                detail: check.detail,
-                fix: check.fix,
-            });
-        }
-    }
-    let (ready, command) = match &options.target {
-        Target::Launch(command) => {
-            let Some(program) = command.first() else {
-                return Err(Error::NoCommand);
-            };
-            check_program(program)?;
-            (Ready::Launch(command), command.clone())
-        }
-        &Target::Attach { pid, duration } => {
-            let process = Process::open(pid).map_err(|e| no_process(pid, e))?;
-            let command = command_line(pid, &process)?;
-            let started = procfs::started(pid).map_err(|e| no_process(pid, e))?;
-            let owner = procfs::file_owner(pid).map_err(|e| no_process(pid, e))?;
-            let ready = Ready::Attach {
-                pid,
-                duration,
-                process,
-                started,
-                owner,
-            };
-            (ready, command)
-        }
-    };
+    let perf_version = check_host(options)?;
+    let (ready, command) = Ready::check(&options.target)?;
     let staging = Staging::create(out)?;
     if interrupts.count() > 0 {
         return Err(Error::Interrupted);
     }
 
-    let max_stack_depth = read_number(MAX_STACK)?;
-    let tick = tick(options)?;
-    let fault_period = options.page_faults.then(|| fault_period(options.unwind));
-    let perf_data = staging.path().join("perf.data");
-    let samples = staging.path().join(SAMPLES);
+    let plan = Plan::new(options, staging.path())?;
+    let perf_data = &plan.perf_data;
     // Without the watch, a map counts only if it belongs to root or the
     // user the target started as.
-    let watch = perf_map::watch(Path::new(perf_map::DIR))
+    let map_watch = perf_map::watch(Path::new(perf_map::DIR))
         .inspect_err(|error| warn!(%error, "watching for perf maps"))
         .ok();
     let wall_start = clock_reading();
-    let ended = run(
-        &perf_data,
-        &samples,
-        tick.as_ref(),
-        fault_period,
-        options,
-        interrupts,
-        &ready,
-    );
+    let ended = run(&plan, interrupts, &ready);
     let wall_end = clock_reading();
-    let map_owners = watch.map(perf_map::Watch::stop).unwrap_or_default();
+    let map_owners = map_watch.map(perf_map::Watch::stop).unwrap_or_default();
     let ended = ended.map_err(diagnose)?;
+    let collected = ended.collected;
     // While the boot, the loaded modules and uhr's own eBPF programs are
     // still the ones recorded.
     let kallsyms = Kallsyms::read();
-    let found = ended.ebpf.map(|s| s.map(ebpf::Stopped::unload));
-    let none = Interpreters::default();
-    let ebpf_samples = found
-        .as_ref()
-        .and_then(|found| found.as_ref().ok()?.samples.as_ref());
-    let interpreters = ebpf_samples.map_or(&none, |samples| &samples.interpreters);
-    let page_faults = ebpf_samples.is_some_and(|samples| samples.fault_period.is_some());
-    let wakeups = found
-        .as_ref()
-        .and_then(|found| found.as_ref().ok())
-        .is_some_and(|found| matches!(found.wakeups, Some(Ok(_))));
-    let ebpf_samples = match tick.as_ref().filter(|_| !ended.perf_sampled) {
-        Some(_) if let Some(Err(error)) = found => return Err(Error::EbpfSamples(error)),
-        Some(tick) => Some(convert::EbpfSamples {
-            path: &samples,
-            period_ns: tick.period_ns,
-            stack_bytes: tick.stack_bytes,
-            interpreters,
-            page_faults,
-            wakeups,
-        }),
-        None => None,
-    };
+    let found = collected.ebpf.map(ebpf::Stopped::unload);
+    let ebpf_samples = found.ran().and_then(convert::EbpfSamples::of);
+    // Theirs to remove once they are converted.
+    let ebpf_samples_file = ebpf_samples.map(|samples| samples.path.to_owned());
 
-    let memory = ended.memory.as_ref().and_then(|read| read.as_ref().ok());
+    let memory = collected.memory.ran();
     let memory_span = memory.and_then(|read| {
         Some((
             read.readings.first()?.time_ns,
@@ -288,7 +225,7 @@ pub fn record(options: &RecordOptions, interrupts: &Interrupts, out: &Path) -> R
         ))
     });
     let recording = convert::convert(convert::Input {
-        perf_data: &perf_data,
+        perf_data,
         command: &command,
         launched_pid: ended.launched_pid,
         runtime_support: ended.runtime_support,
@@ -299,7 +236,7 @@ pub fn record(options: &RecordOptions, interrupts: &Interrupts, out: &Path) -> R
         naming: memory.map_or(&[], |read| &read.naming),
         perf_version,
         requested_frequency_hz: options.frequency_hz,
-        max_stack_depth,
+        max_stack_depth: plan.max_stack_depth,
         kallsyms: kallsyms.as_ref(),
         ebpf_samples,
     });
@@ -308,14 +245,14 @@ pub fn record(options: &RecordOptions, interrupts: &Interrupts, out: &Path) -> R
         Err(error) if !finished(ended.perf) => {
             return Err(Error::NoUsableData {
                 status: ended.perf,
-                command: diagnosis(options, ended.perf_sampled, fault_period),
+                command: diagnosis(&plan, ebpf_samples_file.is_none()),
                 source: Box::new(error),
             });
         }
         Err(error) => {
             staging.keep();
             return Err(Error::Convert {
-                path: perf_data,
+                path: plan.perf_data,
                 source: Box::new(error),
             });
         }
@@ -348,20 +285,8 @@ pub fn record(options: &RecordOptions, interrupts: &Interrupts, out: &Path) -> R
         );
     }
 
-    let sampling = tick.map(|tick| recording::Sampling {
-        event: "cpu-clock".into(),
-        frequency_hz: tick.frequency_hz,
-        requested_frequency_hz: options.frequency_hz,
-    });
-    add_ebpf(
-        &mut recording,
-        found,
-        ebpf_stacks.zip(sampling),
-        options.syscalls.then_some(&options.skipped_syscalls[..]),
-        options.off_cpu && options.wakeups,
-        matches!(ready, Ready::Attach { .. }),
-    );
-    add_memory(&mut recording, ended.memory, ended.glibc_names);
+    ebpf::add_stream(&mut recording, found, &plan.ebpf, ebpf_stacks, POLL);
+    memory::add_stream(&mut recording, collected.memory, ended.glibc_names);
     recording.manifest.wall_clock = Some(recording::WallClock {
         start: wall_start,
         end: wall_end,
@@ -386,7 +311,7 @@ pub fn record(options: &RecordOptions, interrupts: &Interrupts, out: &Path) -> R
         }
         staging.keep();
         return Err(Error::Convert {
-            path: perf_data,
+            path: plan.perf_data,
             source: Box::new(error.into()),
         });
     }
@@ -395,373 +320,13 @@ pub fn record(options: &RecordOptions, interrupts: &Interrupts, out: &Path) -> R
         remove_runtime_files(pids, since, owners);
     }
     written?;
-    fs::remove_file(&perf_data).map_err(io_error("removing", &perf_data))?;
-    if !ended.perf_sampled {
-        fs::remove_file(&samples).map_err(io_error("removing", &samples))?;
+    fs::remove_file(perf_data).map_err(io_error("removing", perf_data))?;
+    if let Some(samples) = &ebpf_samples_file {
+        fs::remove_file(samples).map_err(io_error("removing", samples))?;
     }
     staging.commit()?;
     log_summary(&recording, out);
     Ok(recording)
-}
-
-/// Adds the memory readings as a stream of their own, or says why there
-/// are none, and whether uhr had glibc name the memory it maps.
-fn add_memory(
-    recording: &mut Recording,
-    read: Option<Result<memory::Read, memory::Error>>,
-    glibc_names: bool,
-) {
-    let read = match read {
-        None => return,
-        Some(Err(error)) => {
-            recording.manifest.missing_signals.push(MissingSignal {
-                signal: recording::Signal::ResidentMemory,
-                reason: with_causes(&error),
-            });
-            return;
-        }
-        Some(Ok(read)) => read,
-    };
-    let interval_ms = memory::INTERVAL.as_millis();
-    let mut known_biases = vec![
-        format!(
-            "Memory is read every {interval_ms} ms, so what comes and goes between readings is \
-             missed, except in the peak each reading has."
-        ),
-        "A process's resident memory counts the pages it shares with others, as processes \
-         forked from one another and those mapping one library do, so summing it over \
-         processes counts those pages more than once."
-            .to_owned(),
-        "The kernel's counts are approximate: it keeps them per CPU, or per thread before Linux \
-         6.2, and adds them up lazily."
-            .to_owned(),
-        format!(
-            "uhr finds the processes the target starts at each reading, by their parent, so one \
-             that ends within {interval_ms} ms of starting, or whose parent ends first, can be \
-             left out, as can one that the kernel takes longer than that to list after giving \
-             it its pid."
-        ),
-    ];
-    known_biases.push(format!(
-        "How much of each kind of region is resident is read from smaps, which walks a \
-         process's page tables, at most every {interval_ms} ms, and after a read that took a \
-         while, a hundred times as long later: a large process's is read less often."
-    ));
-    if glibc_names {
-        known_biases.push(
-            "uhr set glibc.mem.decorate_maps=1 in the target's GLIBC_TUNABLES, so that glibc \
-             2.39 and later name the memory malloc maps and threads' stacks. The kernel merges \
-             no memory named apart with its neighbors, so the target can have more regions \
-             than it would."
-                .to_owned(),
-        );
-    }
-    known_biases.extend(read.unreadable.iter().map(|(reason, processes)| {
-        format!("{processes} of the target's processes could not be read: {reason}.")
-    }));
-    known_biases.extend(read.no_regions.iter().map(|(reason, processes)| {
-        format!(
-            "{processes} of the target's processes had smaps uhr could not read, so for them how \
-             much of each kind of region is resident is missing from then on: {reason}."
-        )
-    }));
-    known_biases.extend(read.unchecked.iter().map(|(reason, processes)| {
-        format!(
-            "{processes} processes started on the host could not be checked for being the \
-             target's, so any that were are left out: {reason}."
-        )
-    }));
-    known_biases.push(
-        "The overhead is uhr's own CPU time reading /proc, which the kernel spends on the \
-         target's memory counts but not in the target."
-            .to_owned(),
-    );
-    let manifest = &mut recording.manifest;
-    manifest.streams.push(recording::Stream {
-        id: "procfs".into(),
-        collector: Collector::Procfs {
-            interval_ns: memory::INTERVAL.as_nanos() as u64,
-        },
-        signals: vec![
-            recording::Signal::ResidentMemory,
-            recording::Signal::RegionMemory,
-        ],
-        missing_signals: Vec::new(),
-        coverage: StreamCoverage {
-            lost_events: 0,
-            stacks: None,
-            overhead_ns: Some(read.cpu_ns),
-            known_biases,
-        },
-    });
-    recording.memory = read.readings;
-    recording.region_memory = read.region_memory;
-}
-
-/// Adds what uhr's eBPF programs found as a stream of their own, or says
-/// why the syscalls were not counted, and the wakeups not seen. `sampled`
-/// is the coverage of the stacks they sampled, and how they sampled.
-/// `syscalls` is the syscalls they were to leave uncounted, if they were to
-/// count, and `wakeups` whether they were to see wakeups.
-fn add_ebpf(
-    recording: &mut Recording,
-    found: Option<Result<ebpf::Found, ebpf::Error>>,
-    sampled: Option<(convert::EbpfStacks, recording::Sampling)>,
-    syscalls: Option<&[Sysno]>,
-    wakeups: bool,
-    attached: bool,
-) {
-    let not_sampled = "uhr's eBPF programs see wakeups only where they sample CPU time, and perf \
-                       sampled it";
-    let found = match found {
-        Some(Ok(found)) => found,
-        Some(Err(error)) => {
-            let missing = [
-                (recording::Signal::SyscallCalls, syscalls.is_some()),
-                (recording::Signal::Wakeups, wakeups),
-            ];
-            for (signal, _) in missing.into_iter().filter(|&(_, asked)| asked) {
-                recording.manifest.missing_signals.push(MissingSignal {
-                    signal,
-                    reason: with_causes(&error),
-                });
-            }
-            return;
-        }
-        None => {
-            if wakeups {
-                recording.manifest.missing_signals.push(MissingSignal {
-                    signal: recording::Signal::Wakeups,
-                    reason: not_sampled.into(),
-                });
-            }
-            return;
-        }
-    };
-    let mut missing_signals = Vec::new();
-    let mut signals = Vec::new();
-    let mut known_biases = Vec::new();
-    let mut lost_events = 0;
-    if let Some(samples) = &found.samples {
-        signals.extend([
-            recording::Signal::UserCPUSamples,
-            recording::Signal::KernelCPUSamples,
-            recording::Signal::UserStacks,
-            recording::Signal::KernelStacks,
-        ]);
-        let copied = sampled
-            .as_ref()
-            .and_then(|(stacks, _)| stacks.coverage.stack_copy_bytes);
-        let (_, unwinding_bias) = convert::unwinding(copied);
-        known_biases.extend(
-            [
-                convert::TIMER_BIAS,
-                unwinding_bias,
-                "Time in BPF programs at kprobes and tracepoints, which other tools load, has no \
-                 samples: the kernel runs no program at a perf event while one of those runs.",
-            ]
-            .map(String::from),
-        );
-        lost_events += samples.dropped;
-        let mut unsupported: BTreeMap<String, usize> = BTreeMap::new();
-        for reason in samples.interpreters.unsupported.values() {
-            *unsupported.entry(with_causes(reason)).or_default() += 1;
-        }
-        known_biases.extend(unsupported.into_iter().map(|(reason, processes)| {
-            format!(
-                "{processes} processes ran an interpreter whose frames uhr did not read, so \
-                 their stacks show only its own code: {reason}."
-            )
-        }));
-        if samples.fault_period.is_some() {
-            signals.push(recording::Signal::PageFaults);
-            known_biases.extend(
-                [
-                    convert::FAULTS_BIAS,
-                    "uhr's eBPF programs count the page faults of every process on a CPU, and \
-                     sample the one at each period, so the target's count is right on average, \
-                     but less sure the more other processes fault there.",
-                ]
-                .map(String::from),
-            );
-        }
-    }
-    match &found.wakeups {
-        Some(Ok(dropped)) => {
-            signals.push(recording::Signal::Wakeups);
-            known_biases.push(
-                "A wakeup by a thread of a process outside the target has only that thread's \
-                 kernel frames: uhr names the user code of the target's processes only."
-                    .to_owned(),
-            );
-            if *dropped > 0 {
-                known_biases.push(format!(
-                    "{dropped} wakeups found uhr's buffer for them full, so the times off CPU \
-                     they ended say nothing of when the threads were woken."
-                ));
-            }
-            lost_events += dropped;
-        }
-        Some(Err(error)) => missing_signals.push(MissingSignal {
-            signal: recording::Signal::Wakeups,
-            reason: with_causes(&error),
-        }),
-        None if wakeups => missing_signals.push(MissingSignal {
-            signal: recording::Signal::Wakeups,
-            reason: not_sampled.into(),
-        }),
-        None => {}
-    }
-    if let Some((stacks, _)) = sampled.as_ref().filter(|(s, _)| s.untracked > 0) {
-        known_biases.push(format!(
-            "{} samples of threads perf has no record of are left out, as of processes the \
-             target started while perf attached: perf has no record of their mappings either.",
-            stacks.untracked
-        ));
-        lost_events += stacks.untracked;
-    }
-    let skipped: Vec<String> = match (&found.syscalls, syscalls) {
-        (Some(_), Some(skipped)) => skipped
-            .iter()
-            .map(|s| s.name())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .map(str::to_owned)
-            .collect(),
-        _ => Vec::new(),
-    };
-    if let Some(counted) = &found.syscalls {
-        signals.push(recording::Signal::SyscallCalls);
-        known_biases.extend(
-            [
-                "Each call's time includes part of what the eBPF programs take, which for a \
-                 quick syscall is more than the call itself.",
-                "Syscalls of 32-bit code are named from the 64-bit table, so their names are \
-                 wrong.",
-            ]
-            .map(String::from),
-        );
-        if attached {
-            known_biases
-                .push("Calls a thread was already in when uhr attached are left out.".to_owned());
-        }
-        if !skipped.is_empty() {
-            known_biases.push(format!(
-                "uhr was asked not to count the calls of {}, so their time is in the stacks \
-                 only.",
-                skipped.join(", ")
-            ));
-        }
-        if counted.missed_renames > 0 {
-            known_biases.push(format!(
-                "Without the kernel's BTF, uhr's eBPF programs could not see which thread {} \
-                 renames by another thread were of, so the counted calls have no thread names.",
-                counted.missed_renames
-            ));
-        }
-        lost_events += counted.lost;
-    }
-    if let Some(samples) = &found.samples {
-        if !samples.tells_guests {
-            known_biases.push(
-                "Time a thread runs a virtual machine's guest counts as kernel time in the code \
-                 that entered it: without the kernel's BTF, uhr's eBPF programs can't tell it \
-                 apart."
-                    .to_owned(),
-            );
-        }
-        if samples.late_cpus > 0 {
-            known_biases.push(format!(
-                "{} CPUs came online during the capture, and each went unsampled for up to {} ms.",
-                samples.late_cpus,
-                POLL.as_millis()
-            ));
-        }
-        if samples.restarted_cpus > 0 {
-            known_biases.push(format!(
-                "{} CPUs went offline and back during the capture, as across a suspend, and went \
-                 unsampled for up to {} ms in all, until uhr started their sampling again.",
-                samples.restarted_cpus,
-                samples.unsampled_ns / 1_000_000
-            ));
-        }
-        if samples.unsampled_cpus > 0 {
-            known_biases.push(format!(
-                "{} CPUs came online during the capture, and uhr's eBPF programs could not \
-                 sample them.",
-                samples.unsampled_cpus
-            ));
-        }
-    }
-    if found.let_go_late {
-        known_biases.push(
-            "A process that took the id of one of the target's just after it was reaped can have \
-             gone unfollowed: without the kernel's BTF, uhr's eBPF programs let go of a process \
-             only once the kernel frees it."
-                .to_owned(),
-        );
-    }
-    if found.unfollowed > 0 {
-        known_biases.push(format!(
-            "{} processes the target started are left out: uhr's eBPF programs had no room \
-             left to follow them.",
-            found.unfollowed
-        ));
-    }
-    known_biases.push(
-        "The overhead is the target's CPU time in the eBPF programs, from its samples. It leaves \
-         out the kernel's way into them, their cost to other processes, whose syscalls run them \
-         too, and the time they take to sample, which no sample can see."
-            .to_owned(),
-    );
-    let streams = &recording.manifest.streams;
-    let kernel_sampled = streams
-        .iter()
-        .any(|stream| stream.signals.contains(&recording::Signal::KernelStacks));
-    let overhead_ns = recording
-        .in_programs(&found.tags)
-        .filter(|_| kernel_sampled || found.samples.is_some())
-        .map(|own| {
-            recording
-                .samples
-                .iter()
-                .filter(|s| s.stack.is_some_and(|stack| own[stack as usize]))
-                .map(|s| s.cpu_ns)
-                .sum()
-        });
-    let (stacks, sampling) = sampled.map(|(stacks, s)| (stacks.coverage, s)).unzip();
-    let page_faults = found
-        .samples
-        .as_ref()
-        .and_then(|samples| samples.fault_period)
-        .map(|period| recording::FaultSampling {
-            event: "page-faults".into(),
-            period,
-        });
-    recording.manifest.streams.push(recording::Stream {
-        id: "ebpf".into(),
-        collector: Collector::Ebpf {
-            programs: found.tags,
-            sampling,
-            page_faults,
-            call_interval_ns: found
-                .syscalls
-                .is_some()
-                .then_some(1 << uhr_ebpf::CALL_INTERVAL_SHIFT),
-            skipped_syscalls: skipped,
-        },
-        signals,
-        missing_signals,
-        coverage: StreamCoverage {
-            lost_events,
-            stacks,
-            overhead_ns,
-            known_biases,
-        },
-    });
-    if let Some(counted) = found.syscalls {
-        recording.syscall_calls = counted.calls;
-    }
 }
 
 /// Removes the perf maps the processes `pids` wrote since `since`, and the
@@ -918,10 +483,11 @@ pub(crate) fn perf_args(
 
 /// A perf command a person can run to see the error perf printed to
 /// itself: the same flags without --quiet, launching a command itself.
-fn diagnosis(options: &RecordOptions, sampled: bool, fault_period: Option<u64>) -> String {
-    let mut args = perf_args(Path::new("perf.data"), options, sampled, fault_period);
+fn diagnosis(plan: &Plan, sampled: bool) -> String {
+    let perf_data = Path::new("perf.data");
+    let mut args = perf_args(perf_data, plan.options, sampled, plan.fault_period);
     args.retain(|a| a != "--quiet");
-    match &options.target {
+    match &plan.options.target {
         Target::Launch(command) => {
             args.push("--".into());
             args.extend(command.iter().map(OsString::from));
@@ -954,12 +520,7 @@ struct Ended {
     stopped_ns: Option<u64>,
     /// When perf started sampling a process uhr attached to.
     attached_ns: Option<u64>,
-    /// `None` when not asked for.
-    ebpf: Option<Result<ebpf::Stopped, ebpf::Error>>,
-    /// Whether perf sampled, rather than uhr's eBPF programs.
-    perf_sampled: bool,
-    /// `None` when not asked for.
-    memory: Option<Result<memory::Read, memory::Error>>,
+    collected: Collected,
 }
 
 /// A target checked and ready to record.
@@ -977,15 +538,120 @@ enum Ready<'a> {
     },
 }
 
-fn run(
-    perf_data: &Path,
-    samples: &Path,
-    tick: Option<&Tick>,
+impl<'a> Ready<'a> {
+    /// The target, if it can be recorded, with its command line.
+    fn check(target: &'a Target) -> Result<(Self, Vec<String>)> {
+        match target {
+            Target::Launch(command) => {
+                let Some(program) = command.first() else {
+                    return Err(Error::NoCommand);
+                };
+                check_program(program)?;
+                Ok((Ready::Launch(command), command.clone()))
+            }
+            &Target::Attach { pid, duration } => {
+                let process = Process::open(pid).map_err(|e| no_process(pid, e))?;
+                let command = command_line(pid, &process)?;
+                let started = procfs::started(pid).map_err(|e| no_process(pid, e))?;
+                let owner = procfs::file_owner(pid).map_err(|e| no_process(pid, e))?;
+                let ready = Ready::Attach {
+                    pid,
+                    duration,
+                    process,
+                    started,
+                    owner,
+                };
+                Ok((ready, command))
+            }
+        }
+    }
+}
+
+/// perf's version, if this host can record what `options` asks for in the
+/// way they ask.
+fn check_host(options: &RecordOptions) -> Result<String> {
+    let perf_version = doctor::perf_version().map_err(|error| Error::Blocked {
+        detail: with_causes(&error),
+        fix: Some(doctor::INSTALL_PERF.into()),
+    })?;
+    if options.sampler == Some(Sampler::Ebpf) && !ebpf::CAN_SAMPLE {
+        return Err(Error::Blocked {
+            detail: format!("uhr's eBPF programs can't sample on {}", env::consts::ARCH),
+            fix: Some("Record with --sampler perf.".into()),
+        });
+    }
+    if let Unwind::Dwarf { .. } = options.unwind {
+        let check = doctor::check_dwarf_unwinding();
+        if check.status != Status::Ok {
+            return Err(Error::Blocked {
+                detail: check.detail,
+                fix: check.fix,
+            });
+        }
+    }
+    Ok(perf_version)
+}
+
+/// A recording's options, and what follows from them on this host, worked
+/// out once.
+struct Plan<'a> {
+    options: &'a RecordOptions,
+    /// The deepest stack the kernel takes.
+    max_stack_depth: u32,
+    /// How many page faults each sample of them stands for, if they are
+    /// sampled.
     fault_period: Option<u64>,
-    options: &RecordOptions,
-    interrupts: &Interrupts,
-    ready: &Ready,
-) -> Result<Ended> {
+    perf_data: PathBuf,
+    /// What is asked of uhr's eBPF programs: to sample too, unless perf is
+    /// to.
+    ebpf: ebpf::Options,
+}
+
+impl<'a> Plan<'a> {
+    /// For a recording built in `staging`.
+    fn new(options: &'a RecordOptions, staging: &Path) -> Result<Self> {
+        let max_stack_depth: u32 = read_number(MAX_STACK)?;
+        let fault_period = options
+            .page_faults
+            .then(|| faults_per_sample(options.unwind));
+        let ebpf_samples = match options.sampler {
+            Some(Sampler::Perf) => false,
+            Some(Sampler::Ebpf) => true,
+            None => ebpf::CAN_SAMPLE,
+        };
+        let sampling = match ebpf_samples {
+            true => Some(ebpf::Sampling {
+                requested_frequency_hz: options.frequency_hz,
+                period_ns: sampling_period_ns(options.frequency_hz)?,
+                fault_period,
+                path: staging.join(SAMPLES),
+                max_stack: ebpf::max_stack(max_stack_depth),
+                stack_bytes: match options.unwind {
+                    Unwind::FramePointers => None,
+                    Unwind::Dwarf { stack_bytes } => Some(stack_bytes),
+                },
+            }),
+            false => None,
+        };
+        Ok(Self {
+            options,
+            max_stack_depth,
+            fault_period,
+            perf_data: staging.join("perf.data"),
+            ebpf: ebpf::Options {
+                syscalls: options.syscalls,
+                skipped: options.skipped_syscalls.clone(),
+                sampling,
+                wakeups: options.off_cpu && options.wakeups,
+            },
+        })
+    }
+}
+
+/// Captures the target until it exits, the capture's time ends, or uhr is
+/// interrupted.
+fn run(plan: &Plan, interrupts: &Interrupts, ready: &Ready) -> Result<Ended> {
+    let options = plan.options;
     match ready {
         // Held until perf samples, so perf sees it from its first
         // instruction.
@@ -1002,26 +668,16 @@ fn run(
             uhr_core::runtimes::prepare(&command[0], &crate::interpreters::Probing);
             let held = Held::spawn(command, &environment)?;
             let pid = held.pid();
-            let mut ebpf = start_ebpf(pid, true, options, tick, fault_period, samples)?;
-            let mut memory = options.memory.then(|| memory::Reader::start(pid));
-            let perf_sampled = !samples_with(&ebpf);
-            let mut sampling = sample(perf_data, options, pid, perf_sampled, fault_period)?;
-            begin(&mut ebpf);
-            sampling.stop_if_interrupted(interrupts)?;
+            let mut collectors = Collectors::start(pid, true, plan)?;
+            collectors.stop_if_interrupted(interrupts)?;
             let mut target = held.release()?;
             // Released, it has exec'd, so its memory is no longer a copy of
             // uhr's.
-            if let Some(Ok(memory)) = memory.as_mut() {
-                memory.begin();
-            }
+            collectors.read_memory();
             let program = Path::new(&command[0]);
-            let mut capture = Capture {
-                perf: &mut sampling.perf,
-                ebpf: running(&mut ebpf),
-                memory: memory.as_mut().and_then(|m| m.as_mut().ok()),
-            };
-            let (target, perf) = supervise(program, &mut target.child, &mut capture, interrupts)?;
-            sampling.finish_relay();
+            let (target, perf) =
+                supervise(program, &mut target.child, &mut collectors, interrupts)?;
+            collectors.finish_relay();
             Ok(Ended {
                 runtime_support: Some(runtimes),
                 glibc_names,
@@ -1030,9 +686,7 @@ fn run(
                 perf,
                 stopped_ns: interrupts.first_ns(),
                 attached_ns: None,
-                ebpf: ebpf.map(|e| e.and_then(Programs::stop)),
-                perf_sampled,
-                memory: memory.map(|m| m.map(memory::Reader::finish)),
+                collected: collectors.finish()?,
             })
         }
         Ready::Attach {
@@ -1041,16 +695,10 @@ fn run(
             process,
             ..
         } => {
-            let mut ebpf = start_ebpf(*pid, false, options, tick, fault_period, samples)?;
-            let mut memory = options.memory.then(|| memory::Reader::start(*pid));
-            let perf_sampled = !samples_with(&ebpf);
-            let mut sampling = sample(perf_data, options, *pid, perf_sampled, fault_period)?;
-            begin(&mut ebpf);
+            let mut collectors = Collectors::start(*pid, false, plan)?;
             let attached_ns = monotonic_ns();
-            if let Some(Ok(memory)) = memory.as_mut() {
-                memory.begin();
-            }
-            sampling.stop_if_interrupted(interrupts)?;
+            collectors.stop_if_interrupted(interrupts)?;
+            collectors.read_memory();
             match duration {
                 Some(duration) => info!(
                     pid,
@@ -1059,13 +707,8 @@ fn run(
                 ),
                 None => info!(pid, "attached, recording until interrupted"),
             }
-            let mut capture = Capture {
-                perf: &mut sampling.perf,
-                ebpf: running(&mut ebpf),
-                memory: memory.as_mut().and_then(|m| m.as_mut().ok()),
-            };
-            let (perf, stopped_ns) = watch(&mut capture, interrupts, *duration)?;
-            sampling.finish_relay();
+            let (perf, stopped_ns) = watch(&mut collectors, interrupts, *duration)?;
+            collectors.finish_relay();
             let exited = process.exited().map_err(|e| no_process(*pid, e))?;
             if stopped_ns.is_none() && !exited {
                 warn!(pid, "perf stopped before the process exited");
@@ -1085,44 +728,123 @@ fn run(
                 perf,
                 stopped_ns,
                 attached_ns: Some(attached_ns),
-                ebpf: ebpf.map(|e| e.and_then(Programs::stop)),
-                perf_sampled,
-                memory: memory.map(|m| m.map(memory::Reader::finish)),
+                collected: collectors.finish()?,
             })
         }
     }
 }
 
-/// Starts uhr's eBPF programs on `pid` for what `options` asks of them, and
-/// to sample at `tick`. `None` if nothing is asked of them. If they can't
-/// start, perf samples instead, unless `options` asks for them.
-fn start_ebpf(
-    pid: u32,
-    held: bool,
-    options: &RecordOptions,
-    tick: Option<&Tick>,
-    fault_period: Option<u64>,
-    samples: &Path,
-) -> Result<Option<Result<Programs, ebpf::Error>>> {
-    let sampling = tick.map(|tick| ebpf::Sampling {
-        period_ns: tick.period_ns,
-        fault_period,
-        path: samples.to_owned(),
-        max_stack: tick.max_stack,
-        stack_bytes: tick.stack_bytes,
-    });
-    if !options.syscalls && sampling.is_none() {
-        return Ok(None);
+/// What records a target, and is stopped together: perf, and where a
+/// recording asks for them and this host lets them run, uhr's eBPF programs
+/// and its reader of the target's memory.
+struct Collectors {
+    perf: Perf,
+    /// Done once perf's stderr is copied, if uhr relays it.
+    relay: Option<mpsc::Receiver<()>>,
+    ebpf: Outcome<Programs, ebpf::Error>,
+    memory: Outcome<memory::Reader, memory::Error>,
+    /// Whether perf samples, rather than uhr's eBPF programs.
+    perf_samples: bool,
+}
+
+/// What the collectors found. Where uhr's eBPF programs sampled, that
+/// includes what they found.
+struct Collected {
+    ebpf: Outcome<ebpf::Stopped, ebpf::Error>,
+    memory: Outcome<memory::Read, memory::Error>,
+}
+
+impl Collectors {
+    /// Starts them on `pid`, a target `held` before its exec or one that
+    /// runs, and returns once perf records. The memory is read only from
+    /// `read_memory` on.
+    fn start(pid: u32, held: bool, plan: &Plan) -> Result<Self> {
+        let ebpf = start_ebpf(pid, held, plan)?;
+        let memory = Outcome::of(plan.options.memory, || memory::Reader::start(pid));
+        let perf_samples = !ebpf.ran().is_some_and(Programs::samples);
+        let (perf, relay) = start_perf(plan, pid, perf_samples)?;
+        // If their capture can't start, they found nothing, and say why.
+        let ebpf = ebpf.and_then(|mut programs| {
+            programs.begin()?;
+            Ok(programs)
+        });
+        Ok(Self {
+            perf,
+            relay,
+            ebpf,
+            memory,
+            perf_samples,
+        })
     }
-    let ebpf_options = ebpf::Options {
-        syscalls: options.syscalls,
-        skipped: options.skipped_syscalls.clone(),
-        sampling,
-        wakeups: options.off_cpu && options.wakeups,
-    };
-    let programs = Programs::start(pid, held, &ebpf_options);
+
+    /// An interrupt that came before the capture started ends uhr there.
+    fn stop_if_interrupted(&mut self, interrupts: &Interrupts) -> Result<()> {
+        if interrupts.count() == 0 {
+            return Ok(());
+        }
+        self.perf.stop();
+        let _ = self.perf.wait();
+        self.finish_relay();
+        Err(Error::Interrupted)
+    }
+
+    fn read_memory(&mut self) {
+        if let Some(memory) = self.memory.ran_mut() {
+            memory.begin();
+        }
+    }
+
+    fn stop(&mut self) {
+        self.end();
+        self.perf.stop();
+    }
+
+    /// Keeps the capture whole as the system changes under it.
+    fn poll(&mut self) {
+        if let Some(ebpf) = self.ebpf.ran_mut() {
+            ebpf.follow_cpus();
+            ebpf.drain_calls();
+        }
+    }
+
+    /// Ends what still records without perf, as perf has stopped.
+    fn end(&mut self) {
+        if let Some(ebpf) = self.ebpf.ran_mut() {
+            ebpf.end();
+        }
+        if let Some(memory) = self.memory.ran_mut() {
+            memory.end();
+        }
+    }
+
+    /// Waits for the last of what perf wrote to its stderr.
+    fn finish_relay(&self) {
+        finish_relay(&self.relay);
+    }
+
+    /// Stops what still runs, and reads what each found.
+    fn finish(self) -> Result<Collected> {
+        let ebpf = self.ebpf.and_then(Programs::stop);
+        let memory = self.memory.map(memory::Reader::finish);
+        match ebpf {
+            // They sampled in place of perf, so there are no samples at all.
+            Outcome::Failed(error) if !self.perf_samples => Err(Error::EbpfSamples(error)),
+            ebpf => Ok(Collected { ebpf, memory }),
+        }
+    }
+}
+
+/// Starts uhr's eBPF programs on `pid` for what the plan asks of them. If
+/// they can't start, perf samples instead, unless the recording asks for
+/// them to.
+fn start_ebpf(pid: u32, held: bool, plan: &Plan) -> Result<Outcome<Programs, ebpf::Error>> {
+    let asked = &plan.ebpf;
+    if !asked.syscalls && asked.sampling.is_none() {
+        return Ok(Outcome::NotAsked);
+    }
+    let programs = Programs::start(pid, held, asked);
     if let Err(error) = &programs {
-        if options.sampler == Some(Sampler::Ebpf) {
+        if plan.options.sampler == Some(Sampler::Ebpf) {
             return Err(Error::Blocked {
                 detail: with_causes(&error),
                 fix: Some("Run `uhr doctor`, or record with --sampler perf.".into()),
@@ -1133,71 +855,13 @@ fn start_ebpf(
             ebpf::Error::NotBuilt | ebpf::Error::NotPermitted | ebpf::Error::PidNamespace => {
                 debug!(reason = %with_causes(&error), "perf samples, as uhr's eBPF programs can't")
             }
-            _ if tick.is_some() => {
+            _ if asked.sampling.is_some() => {
                 warn!(reason = %with_causes(&error), "perf samples, as uhr's eBPF programs failed")
             }
             _ => {}
         }
     }
-    Ok(Some(programs))
-}
-
-fn samples_with(ebpf: &Option<Result<Programs, ebpf::Error>>) -> bool {
-    matches!(ebpf, Some(Ok(programs)) if programs.samples())
-}
-
-fn running(ebpf: &mut Option<Result<Programs, ebpf::Error>>) -> Option<&mut Programs> {
-    ebpf.as_mut()?.as_mut().ok()
-}
-
-/// Starts the capture of uhr's eBPF programs. If that fails, they found
-/// nothing, and say why.
-fn begin(ebpf: &mut Option<Result<Programs, ebpf::Error>>) {
-    if let Some(Err(error)) = running(ebpf).map(Programs::begin) {
-        *ebpf = Some(Err(error));
-    }
-}
-
-/// What records the target, and is stopped together.
-struct Capture<'a> {
-    perf: &'a mut Perf,
-    ebpf: Option<&'a mut Programs>,
-    memory: Option<&'a mut memory::Reader>,
-}
-
-impl Capture<'_> {
-    fn stop(&mut self) {
-        self.end();
-        self.perf.stop();
-    }
-
-    /// Keeps the capture whole as the system changes under it.
-    fn poll(&mut self) {
-        if let Some(ebpf) = self.ebpf.as_mut() {
-            ebpf.follow_cpus();
-            ebpf.drain_calls();
-        }
-    }
-
-    /// Ends what still records without perf, as perf has stopped.
-    fn end(&mut self) {
-        if let Some(ebpf) = self.ebpf.as_mut() {
-            ebpf.end();
-        }
-        if let Some(memory) = self.memory.as_mut() {
-            memory.end();
-        }
-    }
-}
-
-/// When uhr's eBPF programs sample: every `period_ns` of each CPU's clock,
-/// stacks of up to `max_stack` frames, and `stack_bytes` of each user stack
-/// copied to unwind, if not by frame pointers.
-struct Tick {
-    period_ns: u64,
-    frequency_hz: u64,
-    max_stack: u32,
-    stack_bytes: Option<u32>,
+    Ok(programs.into())
 }
 
 /// The page faults a sample stands for with frame pointers, where samples
@@ -1211,7 +875,7 @@ const COPY_BYTES_PER_FAULT: u64 = 128;
 /// How many page faults each sample of them stands for: with a copy of the
 /// stack, which costs most of a sample, enough that the copies come to at
 /// most `COPY_BYTES_PER_FAULT` a fault.
-fn fault_period(unwind: Unwind) -> u64 {
+fn faults_per_sample(unwind: Unwind) -> u64 {
     match unwind {
         Unwind::FramePointers => FAULT_PERIOD,
         Unwind::Dwarf { stack_bytes } => {
@@ -1220,64 +884,23 @@ fn fault_period(unwind: Unwind) -> u64 {
     }
 }
 
-/// Where uhr's eBPF programs are to sample, at the frequency asked for,
-/// lowered to the kernel's limit as perf lowers it. `None` where perf is to
-/// sample.
-fn tick(options: &RecordOptions) -> Result<Option<Tick>> {
-    match options.sampler {
-        Some(Sampler::Perf) => return Ok(None),
-        None if !ebpf::CAN_SAMPLE => return Ok(None),
-        _ => {}
-    }
-    let frequency_hz = options.frequency_hz.clamp(1, read_number(MAX_SAMPLE_RATE)?);
-    let period_ns = 1_000_000_000 / frequency_hz;
-    let max_stack: u32 = read_number(MAX_STACK)?;
-    Ok(Some(Tick {
-        period_ns,
-        frequency_hz: 1_000_000_000 / period_ns,
-        max_stack: max_stack.min(uhr_ebpf::MAX_FRAMES as u32),
-        stack_bytes: match options.unwind {
-            Unwind::FramePointers => None,
-            Unwind::Dwarf { stack_bytes } => Some(stack_bytes),
-        },
-    }))
+/// How long uhr's eBPF programs let pass between samples, for the frequency
+/// asked for, lowered to the kernel's limit as perf lowers it.
+fn sampling_period_ns(frequency_hz: u64) -> Result<u64> {
+    let frequency_hz = frequency_hz.clamp(1, read_number(MAX_SAMPLE_RATE)?);
+    Ok(1_000_000_000 / frequency_hz)
 }
 
-/// perf sampling a process, and the copy of its stderr if uhr relays it.
-struct Sampling {
-    perf: Perf,
-    relay: Option<mpsc::Receiver<()>>,
-}
-
-impl Sampling {
-    /// An interrupt that came before the capture started ends uhr there.
-    fn stop_if_interrupted(&mut self, interrupts: &Interrupts) -> Result<()> {
-        if interrupts.count() == 0 {
-            return Ok(());
-        }
-        self.perf.stop();
-        let _ = self.perf.wait();
-        self.finish_relay();
-        Err(Error::Interrupted)
-    }
-
-    fn finish_relay(&self) {
-        if let Some(done) = &self.relay {
-            let _ = done.recv_timeout(RELAY_GRACE);
-        }
+fn finish_relay(relay: &Option<mpsc::Receiver<()>>) {
+    if let Some(done) = relay {
+        let _ = done.recv_timeout(RELAY_GRACE);
     }
 }
 
-/// Attaches perf to `pid` and returns once it records: samples, if
-/// `sampled`.
-fn sample(
-    perf_data: &Path,
-    options: &RecordOptions,
-    pid: u32,
-    sampled: bool,
-    fault_period: Option<u64>,
-) -> Result<Sampling> {
-    let mut args = perf_args(perf_data, options, sampled, fault_period);
+/// Attaches perf to `pid` and returns it once it records, samples too if
+/// `sampled`, with what is done once its stderr is copied, if uhr relays it.
+fn start_perf(plan: &Plan, pid: u32, sampled: bool) -> Result<(Perf, Option<mpsc::Receiver<()>>)> {
+    let mut args = perf_args(&plan.perf_data, plan.options, sampled, plan.fault_period);
     args.extend(["--pid".into(), pid.to_string().into(), "--delay=-1".into()]);
     debug!(command = %format!("perf {}", join_args(&args)), "running perf");
     let stderr = if stderr_can_break() {
@@ -1288,19 +911,15 @@ fn sample(
     let perf_path = Path::new("perf");
     let mut perf = Perf::attach(perf_path, args, stderr).map_err(io_error("running", perf_path))?;
     let relay = perf.child.stderr.take().map(relay_stderr);
-    let mut sampling = Sampling { perf, relay };
-    let exited = sampling
-        .perf
-        .enable()
-        .map_err(io_error("waiting for", perf_path))?;
+    let exited = perf.enable().map_err(io_error("waiting for", perf_path))?;
     if let Some(status) = exited {
-        sampling.finish_relay();
+        finish_relay(&relay);
         return Err(Error::PerfStart {
             status,
-            command: diagnosis(options, sampled, fault_period),
+            command: diagnosis(plan, sampled),
         });
     }
-    Ok(sampling)
+    Ok((perf, relay))
 }
 
 /// perf attached to a process with sampling off.
@@ -1400,7 +1019,7 @@ const TARGET_GRACE: Duration = Duration::from_millis(200);
 fn supervise(
     program: &Path,
     target: &mut Child,
-    capture: &mut Capture,
+    collectors: &mut Collectors,
     interrupts: &Interrupts,
 ) -> Result<(ExitStatus, ExitStatus)> {
     let pid = Pid::from_child(target);
@@ -1414,19 +1033,19 @@ fn supervise(
                 .map_err(io_error("waiting for", program))?;
         }
         if perf_status.is_none() {
-            perf_status = capture
+            perf_status = collectors
                 .perf
                 .child
                 .try_wait()
                 .map_err(io_error("waiting for", Path::new("perf")))?;
         }
         if perf_status.is_some() {
-            capture.end();
+            collectors.end();
             perf_ended.get_or_insert_with(Instant::now);
         }
         let interrupted = interrupts.count();
         if (interrupted > 0 || target_status.is_some()) && perf_status.is_none() && !perf_stopped {
-            capture.stop();
+            collectors.stop();
             perf_stopped = true;
             if target_status.is_none() {
                 info!(
@@ -1452,7 +1071,7 @@ fn supervise(
         if let (Some(target), Some(perf)) = (target_status, perf_status) {
             return Ok((target, perf));
         }
-        capture.poll();
+        collectors.poll();
         thread::sleep(POLL);
     }
 }
@@ -1462,28 +1081,28 @@ fn supervise(
 /// process uhr attached to is never signalled. Returns perf's status, and
 /// when uhr stopped it.
 fn watch(
-    capture: &mut Capture,
+    collectors: &mut Collectors,
     interrupts: &Interrupts,
     duration: Option<Duration>,
 ) -> Result<(ExitStatus, Option<u64>)> {
     let started = Instant::now();
     let mut stopped_ns = None;
     loop {
-        let status = capture
+        let status = collectors
             .perf
             .child
             .try_wait()
             .map_err(io_error("waiting for", Path::new("perf")))?;
         if let Some(status) = status {
-            capture.end();
+            collectors.end();
             return Ok((status, stopped_ns));
         }
         let ended = duration.is_some_and(|d| started.elapsed() >= d);
         if stopped_ns.is_none() && (interrupts.count() > 0 || ended) {
             stopped_ns = Some(interrupts.first_ns().unwrap_or_else(monotonic_ns));
-            capture.stop();
+            collectors.stop();
         }
-        capture.poll();
+        collectors.poll();
         thread::sleep(POLL);
     }
 }
@@ -1610,9 +1229,9 @@ mod tests {
 
     #[test]
     fn samples_fewer_page_faults_with_stack_copies() {
-        assert_eq!(fault_period(Unwind::FramePointers), 64);
-        assert_eq!(fault_period(Unwind::Dwarf { stack_bytes: 32768 }), 256);
-        assert_eq!(fault_period(Unwind::Dwarf { stack_bytes: 4096 }), 64);
+        assert_eq!(faults_per_sample(Unwind::FramePointers), 64);
+        assert_eq!(faults_per_sample(Unwind::Dwarf { stack_bytes: 32768 }), 256);
+        assert_eq!(faults_per_sample(Unwind::Dwarf { stack_bytes: 4096 }), 64);
     }
 
     #[test]

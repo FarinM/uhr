@@ -318,7 +318,13 @@ fn read(path: &str, build_id: Option<&str>) -> Option<Arc<Sections>> {
             return None;
         }
     };
-    let file = object::File::parse(&*bytes).ok()?;
+    let file = match object::File::parse(&*bytes) {
+        Ok(file) => file,
+        Err(error) => {
+            debug!(path, %error, "no unwind tables");
+            return None;
+        }
+    };
     if !file.is_64() {
         return None;
     }
@@ -335,7 +341,18 @@ fn read(path: &str, build_id: Option<&str>) -> Option<Arc<Sections>> {
     let section = |name: &str| {
         let section = file.section_by_name(name)?;
         // Debug sections can be compressed; the unwinder needs the bytes.
-        let data: Data = section.uncompressed_data().ok()?.into();
+        let data: Data = match section.uncompressed_data() {
+            Ok(data) => data.into(),
+            Err(error) => {
+                debug!(
+                    path,
+                    section = name,
+                    %error,
+                    "a section of its unwind tables is left out"
+                );
+                return None;
+            }
+        };
         Some((section.address()..section.address() + section.size(), data))
     };
     let text = section(".text");
@@ -357,8 +374,8 @@ fn read(path: &str, build_id: Option<&str>) -> Option<Arc<Sections>> {
             let mut debug = DebugFrame::new(debug_data, LittleEndian);
             debug.set_address_size(8);
             difference(
-                &merge(described(&debug, &bases)),
-                &merge(described(&eh, &bases)),
+                &merge(described(&debug, &bases, path, ".debug_frame")),
+                &merge(described(&eh, &bases, path, ".eh_frame")),
             )
         }
         _ => Vec::new(),
@@ -390,21 +407,47 @@ fn read(path: &str, build_id: Option<&str>) -> Option<Arc<Sections>> {
     }))
 }
 
-/// The address ranges a CFI section has unwind rules for.
-fn described<'a, S>(section: &S, bases: &BaseAddresses) -> Vec<Range<u64>>
+/// The address ranges a CFI section has unwind rules for: the section
+/// `name` of the file at `path`.
+fn described<'a, S>(section: &S, bases: &BaseAddresses, path: &str, name: &str) -> Vec<Range<u64>>
 where
     S: UnwindSection<EndianSlice<'a, LittleEndian>>,
 {
     let mut ranges = Vec::new();
     let mut entries = section.entries(bases);
-    while let Ok(Some(entry)) = entries.next() {
-        if let CieOrFde::Fde(partial) = entry
-            && let Ok(fde) =
-                partial.parse(|section, bases, offset| section.cie_from_offset(bases, offset))
-        {
-            let start = fde.initial_address();
-            ranges.push(start..start.saturating_add(fde.len()));
+    let mut unread = 0u64;
+    loop {
+        let entry = match entries.next() {
+            Ok(Some(entry)) => entry,
+            Ok(None) => break,
+            Err(error) => {
+                debug!(
+                    path,
+                    section = name,
+                    %error,
+                    "its unwind rules past an entry that can't be read are not seen"
+                );
+                break;
+            }
+        };
+        let CieOrFde::Fde(partial) = entry else {
+            continue;
+        };
+        match partial.parse(|section, bases, offset| section.cie_from_offset(bases, offset)) {
+            Ok(fde) => {
+                let start = fde.initial_address();
+                ranges.push(start..start.saturating_add(fde.len()));
+            }
+            Err(_) => unread += 1,
         }
+    }
+    if unread > 0 {
+        debug!(
+            path,
+            section = name,
+            unread,
+            "its unwind rules that can't be read are not seen"
+        );
     }
     ranges
 }

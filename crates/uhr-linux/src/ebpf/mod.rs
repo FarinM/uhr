@@ -6,6 +6,7 @@ mod load;
 mod maps;
 mod programs;
 mod sampler;
+mod stream;
 
 use std::error::Error as _;
 use std::io;
@@ -14,7 +15,7 @@ use std::path::PathBuf;
 use aya::Ebpf;
 use syscalls::Sysno;
 use uhr_core::recording::SyscallCalls;
-use uhr_ebpf::{ACTIVE, HELD, capture};
+use uhr_ebpf::{ACTIVE, HELD, MAX_FRAMES, capture};
 
 use self::counter::Counter;
 use self::load::{Layout, load_all};
@@ -23,8 +24,10 @@ use self::programs::{
     Attached, FOLLOWERS, LET_GO, LET_GO_LATE, MAPPING, all_programs, attach, detach, load, tag,
 };
 use self::sampler::Sampler;
+pub(crate) use self::stream::{Stacks, add_stream};
 use crate::clock::monotonic_ns;
 use crate::interpreters::Interpreters;
+use crate::outcome::Outcome;
 
 /// Why the eBPF collector could not run.
 #[derive(Debug, thiserror::Error)]
@@ -92,6 +95,12 @@ impl Error {
 /// of these architectures only.
 pub(crate) const CAN_SAMPLE: bool = cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
 
+/// The deepest stack the programs take, kernel and user frames together:
+/// the kernel's limit, or their room for frames if lower.
+pub(crate) fn max_stack(kernel_limit: u32) -> u32 {
+    kernel_limit.min(MAX_FRAMES as u32)
+}
+
 pub(crate) struct Options {
     pub(crate) syscalls: bool,
     /// Syscalls not to count, of those `syscalls` counts.
@@ -103,7 +112,11 @@ pub(crate) struct Options {
 
 /// Sampling at every tick of each CPU's clock, `period_ns` apart, into
 /// `path`, stacks of up to `max_stack` frames.
+#[derive(Clone)]
 pub(crate) struct Sampling {
+    /// The frequency asked for. The kernel's limit can make the period
+    /// longer than its.
+    pub(crate) requested_frequency_hz: u64,
     pub(crate) period_ns: u64,
     /// Sampling at page faults too, one in every this many on each CPU.
     pub(crate) fault_period: Option<u64>,
@@ -125,11 +138,11 @@ pub(crate) struct Counted {
 }
 
 pub(crate) struct Samples {
+    /// How they sampled.
+    pub(crate) sampling: Sampling,
     /// Samples that found the ring buffer full.
     pub(crate) dropped: u64,
     pub(crate) interpreters: Interpreters,
-    /// One in every how many page faults they sampled, if they did.
-    pub(crate) fault_period: Option<u64>,
     /// CPUs that came online during the capture, and those that could not
     /// be sampled by its end.
     pub(crate) late_cpus: u32,
@@ -144,18 +157,20 @@ pub(crate) struct Samples {
     pub(crate) tells_guests: bool,
 }
 
-/// What the programs found. Each part is `None` if it was not asked for.
+/// What the programs found. A part is `None` if it was not asked for.
 pub(crate) struct Found {
     pub(crate) syscalls: Option<Counted>,
     pub(crate) samples: Option<Samples>,
     /// Whether they saw the target's threads woken, with the wakeups that
     /// found their ring buffer full, or why not.
-    pub(crate) wakeups: Option<Result<u64, Error>>,
+    pub(crate) wakeups: Outcome<u64, Error>,
     /// Processes the target started that found the programs' table of
     /// processes full, which they then did not follow.
     pub(crate) unfollowed: u64,
     /// Whether the programs let go of a process only once it was freed.
     pub(crate) let_go_late: bool,
+    /// Whether the target already ran when they started.
+    pub(crate) attached: bool,
     /// The tags of the programs that ran, in hex.
     pub(crate) tags: Vec<String>,
 }
@@ -168,6 +183,8 @@ pub(crate) struct Programs {
     /// those that end.
     followers: Vec<Attached>,
     let_go_late: bool,
+    /// Whether the target already ran when they started.
+    attached: bool,
     counter: Option<Counter>,
     sampler: Option<Sampler>,
     /// When the capture ended, once it has, or why it could not be ended.
@@ -222,6 +239,7 @@ impl Programs {
             ebpf,
             followers,
             let_go_late: layout.exits.is_none(),
+            attached: !held,
             counter,
             sampler,
             ended: None,
@@ -279,6 +297,7 @@ impl Programs {
             mut ebpf,
             followers,
             let_go_late,
+            attached,
             mut counter,
             mut sampler,
             ..
@@ -305,7 +324,7 @@ impl Programs {
                 let (samples, wakeups) = sampler.read(&mut ebpf)?;
                 (Some(samples), wakeups)
             }
-            None => (None, None),
+            None => (None, Outcome::NotAsked),
         };
         let syscalls = match counter {
             Some(counter) => Some(counter.read(&mut ebpf, now)?),
@@ -318,6 +337,7 @@ impl Programs {
                 wakeups,
                 unfollowed: sum(&mut ebpf, "UNFOLLOWED")?,
                 let_go_late,
+                attached,
                 tags,
             },
             loaded: ebpf,

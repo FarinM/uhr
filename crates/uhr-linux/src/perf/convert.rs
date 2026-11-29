@@ -27,13 +27,16 @@ use self::off_cpu::OffCPU;
 use self::regions::Regions;
 use super::unwind::{Unwinding as UserUnwinding, UserCopy, UserStack};
 use super::{Error, Result, io_error};
+use crate::biases::{FAULTS_BIAS, TIMER_BIAS, unwinding};
+use crate::ebpf;
 use crate::interpreters::Interpreters;
 use crate::kallsyms::{self, Kallsyms};
 use crate::memory::Naming;
+use crate::outcome::Outcome;
 use uhr_core::recording::{
     Collector, Exit, FaultSample, FaultSampling, Frame, Interner, KERNEL, KernelSymbols, Manifest,
     Mapping, MissingSignal, Mode, Origin, Platform, Recording, Sample, Sampling, Signal,
-    StackCoverage, Stream, StreamCoverage, Target, Thread, ThreadName, Unwinding,
+    StackCoverage, Stream, StreamCoverage, Target, Thread, ThreadName,
 };
 use uhr_core::runtimes::stacks;
 
@@ -79,32 +82,28 @@ pub(super) struct EbpfSamples<'a> {
     pub wakeups: bool,
 }
 
-pub(super) const TIMER_BIAS: &str = "cpu-clock samples come from a timer interrupt, so code \
-     that runs with interrupts disabled is under-sampled and samples can land a few instructions \
-     late.";
-pub(super) const FAULTS_BIAS: &str = "Page faults show where threads first touched memory, \
-     not how much they use: one fault can map many pages, as a huge page or the pages of a file \
-     around the one touched, memory touched before the capture faults no more, and freeing it is \
-     not seen. One fault in every period is sampled, and stands for the period's faults, so code \
-     that faults fewer times than that shows only by chance.";
-const FRAME_POINTER_BIAS: &str = "Frame-pointer unwinding cuts stacks short in code \
-     built without frame pointers, and misses the caller of a leaf function that has no frame \
-     setup.";
-const DWARF_BIAS: &str = "DWARF unwinding falls back to frame pointers in code without unwind \
-     tables, such as JIT code, and stops at the end of each sample's stack copy.";
+impl<'a> EbpfSamples<'a> {
+    /// The samples among what the programs `found`, if they sampled.
+    pub(super) fn of(found: &'a ebpf::Found) -> Option<Self> {
+        let samples = found.samples.as_ref()?;
+        let sampling = &samples.sampling;
+        Some(Self {
+            path: &sampling.path,
+            period_ns: sampling.period_ns,
+            stack_bytes: sampling.stack_bytes,
+            interpreters: &samples.interpreters,
+            page_faults: sampling.fault_period.is_some(),
+            wakeups: matches!(found.wakeups, Outcome::Ran(_)),
+        })
+    }
+}
+
 const OFF_CPU_BIAS: &str = "Off-CPU time comes from context switches, without wakeups, so the \
      time a woken thread waits for a CPU counts as blocked rather than runnable.";
 
-/// What became of the samples of uhr's eBPF programs.
-pub(super) struct EbpfStacks {
-    pub coverage: StackCoverage,
-    /// Samples of processes perf has no record of, which are left out.
-    pub untracked: u64,
-}
-
 /// The recording, and what became of the samples of uhr's eBPF programs if
 /// they sampled.
-pub(super) fn convert(input: Input) -> Result<(Recording, Option<EbpfStacks>)> {
+pub(super) fn convert(input: Input) -> Result<(Recording, Option<ebpf::Stacks>)> {
     let file = File::open(input.perf_data).map_err(io_error("opening", input.perf_data))?;
     let PerfFileReader {
         mut perf_file,
@@ -127,7 +126,7 @@ pub(super) fn convert(input: Input) -> Result<(Recording, Option<EbpfStacks>)> {
     end_capture(&mut state, &input);
 
     let stream = perf_stream(&events, &state, &input);
-    let ebpf_stacks = input.ebpf_samples.map(|samples| EbpfStacks {
+    let ebpf_stacks = input.ebpf_samples.map(|samples| ebpf::Stacks {
         coverage: ebpf_coverage(&state, input.max_stack_depth, samples),
         untracked: state.ebpf_untracked,
     });
@@ -395,15 +394,6 @@ fn end_capture(state: &mut State, input: &Input) {
     }
     state.attached_ns = input.attached_ns;
     state.finish_off_cpu();
-}
-
-/// How user stacks were walked where `stack_copy_bytes` of each were copied,
-/// if any were, and what that way of walking them leaves out.
-pub(super) fn unwinding(stack_copy_bytes: Option<u32>) -> (Unwinding, &'static str) {
-    match stack_copy_bytes {
-        Some(_) => (Unwinding::Dwarf, DWARF_BIAS),
-        None => (Unwinding::FramePointers, FRAME_POINTER_BIAS),
-    }
 }
 
 /// The signals perf captured, and those it was asked for and left out.

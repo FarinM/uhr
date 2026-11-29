@@ -30,6 +30,7 @@ use super::programs::{
 use super::{Error, Samples, Sampling};
 use crate::clock::monotonic_ns;
 use crate::interpreters::{Finder, Walked};
+use crate::outcome::Outcome;
 
 /// How often the samples are copied out of the ring buffer.
 const READ_EVERY: Duration = Duration::from_millis(20);
@@ -37,15 +38,14 @@ const READ_EVERY: Duration = Duration::from_millis(20);
 /// The programs that sample, what serves them, and what reads their
 /// samples while they run.
 pub(super) struct Sampler {
-    period_ns: u64,
-    fault_period: Option<u64>,
+    sampling: Sampling,
     /// Each CPU's events, with when they were opened.
     events: BTreeMap<u32, (Events, u64)>,
     /// The programs that see CPUs come and go, processes map code, and the
     /// target's threads woken, until detached.
     attached: Vec<Attached>,
-    /// Whether it sees the target's threads woken, if asked to, or why not.
-    wakeups: Option<Result<(), Error>>,
+    /// Whether it sees the target's threads woken, or why not.
+    wakeups: Outcome<(), Error>,
     late_cpus: u32,
     unsampled_cpus: BTreeSet<u32>,
     restarted_cpus: BTreeSet<u32>,
@@ -117,14 +117,13 @@ impl Sampler {
         let finder = Finder::start(finder_maps(ebpf)?, sampling.stack_bytes.is_none());
         let reader = Reader::start(rings, &sampling.path, finder.sender())?;
         // After the reader, which reads their ring buffer with the samples'.
-        let wakeups = wakeups.then(|| {
+        let wakeups = Outcome::of(wakeups, || {
             let waker = watch_wakeups(ebpf, layout)?;
             attached.push(waker);
             Ok(())
         });
         Ok(Self {
-            period_ns: sampling.period_ns,
-            fault_period: sampling.fault_period,
+            sampling: sampling.clone(),
             sampled_cpus: events.keys().copied().collect(),
             events,
             attached,
@@ -172,7 +171,12 @@ impl Sampler {
             }
             // A CPU can show online before perf can sample on it, so one
             // that fails is tried again.
-            let Ok(of_cpu) = Events::open(ebpf, cpu, self.period_ns, self.fault_period) else {
+            let Sampling {
+                period_ns,
+                fault_period,
+                ..
+            } = self.sampling;
+            let Ok(of_cpu) = Events::open(ebpf, cpu, period_ns, fault_period) else {
                 self.unsampled_cpus.insert(cpu);
                 continue;
             };
@@ -190,7 +194,7 @@ impl Sampler {
     /// Detaches its programs, and adds them to `ran`.
     pub(super) fn detach(&mut self, ebpf: &mut Ebpf, ran: &mut Vec<Program>) -> Result<(), Error> {
         ran.push(SAMPLER);
-        ran.extend(self.fault_period.map(|_| FAULT_SAMPLER));
+        ran.extend(self.sampling.fault_period.map(|_| FAULT_SAMPLER));
         ran.extend(WALKERS.map(|(_, walker)| walker));
         for (of_cpu, _) in std::mem::take(&mut self.events).into_values() {
             detach(ebpf, of_cpu.clock)?;
@@ -206,15 +210,12 @@ impl Sampler {
 
     /// What it sampled, and the wakeups that found their ring buffer full,
     /// or why it saw none, once detached.
-    pub(super) fn read(
-        self,
-        ebpf: &mut Ebpf,
-    ) -> Result<(Samples, Option<Result<u64, Error>>), Error> {
+    pub(super) fn read(self, ebpf: &mut Ebpf) -> Result<(Samples, Outcome<u64, Error>), Error> {
         self.reader.finish()?;
         let samples = Samples {
+            sampling: self.sampling,
             dropped: sum(ebpf, "DROPPED")?,
             interpreters: self.finder.finish(),
-            fault_period: self.fault_period,
             late_cpus: self.late_cpus,
             unsampled_cpus: self.unsampled_cpus.len() as u32,
             restarted_cpus: self.restarted_cpus.len() as u32,
@@ -223,9 +224,9 @@ impl Sampler {
         };
         // After the reader, which has the last of them.
         let wakeups = match self.wakeups {
-            Some(Ok(())) => Some(Ok(sum(ebpf, "WAKEUPS_DROPPED")?)),
-            Some(Err(error)) => Some(Err(error)),
-            None => None,
+            Outcome::Ran(()) => Outcome::Ran(sum(ebpf, "WAKEUPS_DROPPED")?),
+            Outcome::Failed(error) => Outcome::Failed(error),
+            Outcome::NotAsked => Outcome::NotAsked,
         };
         Ok((samples, wakeups))
     }
