@@ -668,6 +668,30 @@ fn rejects_overlapping_jit_symbols() {
 }
 
 #[test]
+fn rejects_system_symbols_out_of_order() {
+    let dir = scratch("system_symbols_out_of_order");
+    let unsorted = |recording: Recording| match recording.write(&dir).unwrap_err() {
+        Error::Invalid { reason, .. } => {
+            assert!(reason.contains("system symbol 1 is not after"), "{reason}");
+        }
+        error => panic!("{error}"),
+    };
+    let mut overlapping = example();
+    overlapping.system_symbols[0].end = 0x26c41;
+    unsorted(overlapping);
+    let mut image_before = example();
+    image_before.system_symbols[1].path = "/usr/lib/dyld".into();
+    unsorted(image_before);
+
+    // A later image's addresses start over.
+    let mut next_image = example();
+    next_image.system_symbols[1].path = "/usr/lib/system/libsystem_m.dylib".into();
+    next_image.system_symbols[1].start = 0x10;
+    next_image.system_symbols[1].end = 0x20;
+    next_image.write(&dir).unwrap();
+}
+
+#[test]
 fn will_not_write_memory_readings_out_of_order() {
     let dir = scratch("memory_out_of_order");
     let mut recording = example();

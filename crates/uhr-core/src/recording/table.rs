@@ -14,7 +14,7 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::WriterProperties;
 
-use super::{Error, Result};
+use super::{Error, Recording, Result};
 
 pub(crate) struct Column {
     name: &'static str,
@@ -23,57 +23,107 @@ pub(crate) struct Column {
 }
 
 impl Column {
-    pub fn u32(name: &'static str, values: Vec<u32>) -> Self {
-        Self::new(name, Arc::new(UInt32Array::from(values)), false)
+    pub fn u32(name: &'static str, values: impl IntoIterator<Item = u32>) -> Self {
+        Self::new(name, UInt32Array::from_iter_values(values), false)
     }
 
-    pub fn u64(name: &'static str, values: Vec<u64>) -> Self {
-        Self::new(name, Arc::new(UInt64Array::from(values)), false)
+    pub fn u64(name: &'static str, values: impl IntoIterator<Item = u64>) -> Self {
+        Self::new(name, UInt64Array::from_iter_values(values), false)
     }
 
-    pub fn optional_u32(name: &'static str, values: Vec<Option<u32>>) -> Self {
-        Self::new(name, Arc::new(UInt32Array::from(values)), true)
+    pub fn optional_u32(name: &'static str, values: impl IntoIterator<Item = Option<u32>>) -> Self {
+        Self::new(name, values.into_iter().collect::<UInt32Array>(), true)
     }
 
-    pub fn optional_u64(name: &'static str, values: Vec<Option<u64>>) -> Self {
-        Self::new(name, Arc::new(UInt64Array::from(values)), true)
+    pub fn optional_u64(name: &'static str, values: impl IntoIterator<Item = Option<u64>>) -> Self {
+        Self::new(name, values.into_iter().collect::<UInt64Array>(), true)
     }
 
-    pub fn string(name: &'static str, values: Vec<&str>) -> Self {
-        Self::new(name, Arc::new(StringArray::from(values)), false)
+    pub fn string<'a>(name: &'static str, values: impl IntoIterator<Item = &'a str>) -> Self {
+        Self::new(name, StringArray::from_iter_values(values), false)
     }
 
-    pub fn optional_string(name: &'static str, values: Vec<Option<&str>>) -> Self {
-        Self::new(name, Arc::new(StringArray::from(values)), true)
+    pub fn optional_string<'a>(
+        name: &'static str,
+        values: impl IntoIterator<Item = Option<&'a str>>,
+    ) -> Self {
+        Self::new(name, values.into_iter().collect::<StringArray>(), true)
     }
 
-    pub fn bool(name: &'static str, values: Vec<bool>) -> Self {
-        Self::new(name, Arc::new(BooleanArray::from(values)), false)
+    pub fn bool(name: &'static str, values: impl IntoIterator<Item = bool>) -> Self {
+        let values: Vec<bool> = values.into_iter().collect();
+        Self::new(name, BooleanArray::from(values), false)
     }
 
-    pub fn u32_lists(name: &'static str, lists: &[Vec<u32>]) -> Self {
+    /// The ids of a table whose rows others refer to: each row's place.
+    pub fn ids(name: &'static str, rows: usize) -> Self {
+        Self::u32(name, 0..rows as u32)
+    }
+
+    pub fn u32_lists<'a>(name: &'static str, lists: impl IntoIterator<Item = &'a [u32]>) -> Self {
         Self::lists::<UInt32Type>(name, lists)
     }
 
-    pub fn u64_lists(name: &'static str, lists: &[Vec<u64>]) -> Self {
+    pub fn u64_lists<'a>(name: &'static str, lists: impl IntoIterator<Item = &'a [u64]>) -> Self {
         Self::lists::<UInt64Type>(name, lists)
     }
 
-    fn lists<T: ArrowPrimitiveType>(name: &'static str, lists: &[Vec<T::Native>]) -> Self {
+    fn lists<'a, T: ArrowPrimitiveType>(
+        name: &'static str,
+        lists: impl IntoIterator<Item = &'a [T::Native]>,
+    ) -> Self {
+        let lists: Vec<&[T::Native]> = lists.into_iter().collect();
         let item = Arc::new(Field::new("item", T::DATA_TYPE, false));
-        let offsets = OffsetBuffer::from_lengths(lists.iter().map(Vec::len));
-        let values = PrimitiveArray::<T>::from_iter_values(lists.iter().flatten().copied());
+        let offsets = OffsetBuffer::from_lengths(lists.iter().map(|list| list.len()));
+        let values =
+            PrimitiveArray::<T>::from_iter_values(lists.iter().copied().flatten().copied());
         let array = ListArray::new(item, offsets, Arc::new(values), None);
-        Self::new(name, Arc::new(array), false)
+        Self::new(name, array, false)
     }
 
-    fn new(name: &'static str, array: ArrayRef, nullable: bool) -> Self {
+    fn new(name: &'static str, array: impl Array + 'static, nullable: bool) -> Self {
         Self {
             name,
-            array,
+            array: Arc::new(array),
             nullable,
         }
     }
+}
+
+/// The rows of one table file of a recording: the file's name, and its
+/// columns as they are written and as they are read back.
+pub(crate) trait Rows: Sized {
+    const FILE: &'static str;
+
+    /// Whether the table was added to the format since recordings were
+    /// first written: a recording without its file reads as having no rows.
+    const ADDED: bool = false;
+
+    fn columns(rows: &[Self]) -> Vec<Column>;
+
+    fn read(table: &Table) -> Result<Vec<Self>>;
+
+    /// Why the rows break the format, if they do, in the recording they
+    /// are of.
+    fn check(_rows: &[Self], _recording: &Recording) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+pub(crate) fn write_rows<R: Rows>(dir: &Path, rows: &[R]) -> Result<()> {
+    write(&dir.join(R::FILE), R::columns(rows))
+}
+
+pub(crate) fn check_rows<R: Rows>(rows: &[R], recording: &Recording) -> Result<(), String> {
+    R::check(rows, recording)
+}
+
+pub(crate) fn read_rows<R: Rows>(dir: &Path) -> Result<Vec<R>> {
+    let path = dir.join(R::FILE);
+    if R::ADDED && !path.exists() {
+        return Ok(Vec::new());
+    }
+    R::read(&Table::read(&path)?)
 }
 
 pub(crate) fn write(path: &Path, columns: Vec<Column>) -> Result<()> {
@@ -168,6 +218,15 @@ impl Table {
         let array = self.array::<BooleanArray>(column)?;
         self.check_no_nulls(column, array)?;
         Ok(array.iter().flatten().collect())
+    }
+
+    /// Checks the ids of a table whose rows others refer to.
+    pub fn check_ids(&self, column: &str) -> Result<()> {
+        let ids = self.u32(column)?;
+        if ids.iter().enumerate().any(|(i, &id)| id as usize != i) {
+            return Err(self.invalid(format!("{column} must count up from 0 in row order")));
+        }
+        Ok(())
     }
 
     pub fn u32_lists(&self, column: &str) -> Result<Vec<Vec<u32>>> {

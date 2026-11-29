@@ -13,25 +13,9 @@ use serde::{Deserialize, Serialize};
 
 pub use interner::Interner;
 pub use manifest::*;
-use table::{Column, Table};
+use table::{Column, Rows, Table, check_rows, read_rows, write_rows};
 
 const MANIFEST: &str = "manifest.json";
-const THREADS: &str = "threads.parquet";
-const THREAD_NAMES: &str = "thread_names.parquet";
-const MAPPINGS: &str = "mappings.parquet";
-const FRAMES: &str = "frames.parquet";
-const STACKS: &str = "stacks.parquet";
-const SAMPLES: &str = "samples.parquet";
-const KERNEL_SYMBOLS: &str = "kernel_symbols.parquet";
-const JIT_SYMBOLS: &str = "jit_symbols.parquet";
-const INTERPRETED_CODE: &str = "interpreted_code.parquet";
-const SYSCALL_CALLS: &str = "syscall_calls.parquet";
-const OFF_CPU: &str = "off_cpu.parquet";
-const MEMORY: &str = "memory.parquet";
-const PAGE_FAULTS: &str = "page_faults.parquet";
-const REGIONS: &str = "regions.parquet";
-const REGION_MEMORY: &str = "region_memory.parquet";
-const SYSTEM_SYMBOLS: &str = "system_symbols.parquet";
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -166,6 +150,44 @@ pub struct Thread {
     pub main: bool,
 }
 
+impl Rows for Thread {
+    const FILE: &'static str = "threads.parquet";
+
+    fn columns(rows: &[Self]) -> Vec<Column> {
+        vec![
+            Column::u32("pid", rows.iter().map(|t| t.pid)),
+            Column::u32("tid", rows.iter().map(|t| t.tid)),
+            Column::optional_u32("parent_pid", rows.iter().map(|t| t.parent_pid)),
+            Column::optional_u32("parent_tid", rows.iter().map(|t| t.parent_tid)),
+            Column::optional_u64("start_ns", rows.iter().map(|t| t.start_ns)),
+            Column::optional_u64("end_ns", rows.iter().map(|t| t.end_ns)),
+            Column::bool("main", rows.iter().map(|t| t.main)),
+        ]
+    }
+
+    fn read(table: &Table) -> Result<Vec<Self>> {
+        let pid = table.u32("pid")?;
+        let tid = table.u32("tid")?;
+        let parent_pid = table.optional_u32("parent_pid")?;
+        let parent_tid = table.optional_u32("parent_tid")?;
+        let start_ns = table.optional_u64("start_ns")?;
+        let end_ns = table.optional_u64("end_ns")?;
+        let main = table.added_bool("main")?;
+        Ok((0..table.len())
+            .map(|i| Thread {
+                pid: pid[i],
+                tid: tid[i],
+                parent_pid: parent_pid[i],
+                parent_tid: parent_tid[i],
+                start_ns: start_ns[i],
+                end_ns: end_ns[i],
+                // Recordings from before the column are of Linux.
+                main: main[i].unwrap_or(pid[i] == tid[i]),
+            })
+            .collect())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadName {
     pub pid: u32,
@@ -173,6 +195,34 @@ pub struct ThreadName {
     /// `None` if the name was set before the recording.
     pub time_ns: Option<u64>,
     pub name: String,
+}
+
+impl Rows for ThreadName {
+    const FILE: &'static str = "thread_names.parquet";
+
+    fn columns(rows: &[Self]) -> Vec<Column> {
+        vec![
+            Column::u32("pid", rows.iter().map(|n| n.pid)),
+            Column::u32("tid", rows.iter().map(|n| n.tid)),
+            Column::optional_u64("time_ns", rows.iter().map(|n| n.time_ns)),
+            Column::string("name", rows.iter().map(|n| n.name.as_str())),
+        ]
+    }
+
+    fn read(table: &Table) -> Result<Vec<Self>> {
+        let pid = table.u32("pid")?;
+        let tid = table.u32("tid")?;
+        let time_ns = table.optional_u64("time_ns")?;
+        let mut name = table.string("name")?;
+        Ok((0..table.len())
+            .map(|i| ThreadName {
+                pid: pid[i],
+                tid: tid[i],
+                time_ns: time_ns[i],
+                name: std::mem::take(&mut name[i]),
+            })
+            .collect())
+    }
 }
 
 /// The path of the kernel's own mapping. A module's is its name in
@@ -192,6 +242,54 @@ pub struct Mapping {
     pub path: String,
     pub build_id: Option<String>,
     pub time_ns: Option<u64>,
+}
+
+impl Rows for Mapping {
+    const FILE: &'static str = "mappings.parquet";
+
+    fn columns(rows: &[Self]) -> Vec<Column> {
+        vec![
+            Column::ids("mapping_id", rows.len()),
+            Column::optional_u32("pid", rows.iter().map(|m| m.pid)),
+            Column::u64("start", rows.iter().map(|m| m.start)),
+            Column::u64("end", rows.iter().map(|m| m.end)),
+            Column::u64("file_offset", rows.iter().map(|m| m.file_offset)),
+            Column::string("path", rows.iter().map(|m| m.path.as_str())),
+            Column::optional_string("build_id", rows.iter().map(|m| m.build_id.as_deref())),
+            Column::optional_u64("time_ns", rows.iter().map(|m| m.time_ns)),
+        ]
+    }
+
+    fn read(table: &Table) -> Result<Vec<Self>> {
+        table.check_ids("mapping_id")?;
+        let pid = table.optional_u32("pid")?;
+        let start = table.u64("start")?;
+        let end = table.u64("end")?;
+        let file_offset = table.u64("file_offset")?;
+        let mut path = table.string("path")?;
+        let mut build_id = table.optional_string("build_id")?;
+        let time_ns = table.optional_u64("time_ns")?;
+        Ok((0..table.len())
+            .map(|i| Mapping {
+                pid: pid[i],
+                start: start[i],
+                end: end[i],
+                file_offset: file_offset[i],
+                path: std::mem::take(&mut path[i]),
+                build_id: build_id[i].take(),
+                time_ns: time_ns[i],
+            })
+            .collect())
+    }
+
+    fn check(rows: &[Self], _: &Recording) -> Result<(), String> {
+        for (id, mapping) in rows.iter().enumerate() {
+            if mapping.start >= mapping.end {
+                return Err(format!("mapping {id} has start >= end"));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -254,6 +352,97 @@ impl Origin {
     }
 }
 
+impl Rows for Frame {
+    const FILE: &'static str = "frames.parquet";
+
+    fn columns(rows: &[Self]) -> Vec<Column> {
+        let interpreted = || rows.iter().map(|f| f.interpreted);
+        vec![
+            Column::ids("frame_id", rows.len()),
+            Column::string("origin", rows.iter().map(|f| f.origin.as_str())),
+            Column::u64("address", rows.iter().map(|f| f.address)),
+            Column::optional_u32("mapping_id", rows.iter().map(|f| f.mapping)),
+            Column::optional_u64("file_offset", rows.iter().map(|f| f.file_offset)),
+            Column::bool("return_address", rows.iter().map(|f| f.return_address)),
+            Column::optional_u32("code_id", interpreted().map(|i| Some(i?.code))),
+            Column::optional_u32("line", interpreted().map(|i| i?.line)),
+        ]
+    }
+
+    fn read(table: &Table) -> Result<Vec<Self>> {
+        table.check_ids("frame_id")?;
+        let origin = table.string("origin")?;
+        let address = table.u64("address")?;
+        let mapping = table.optional_u32("mapping_id")?;
+        let file_offset = table.optional_u64("file_offset")?;
+        let return_address = table.bool("return_address")?;
+        let code = table.optional_u32("code_id")?;
+        let line = table.optional_u32("line")?;
+        (0..table.len())
+            .map(|i| {
+                Ok(Frame {
+                    origin: Origin::parse(&origin[i]).map_err(|reason| table.invalid(reason))?,
+                    address: address[i],
+                    mapping: mapping[i],
+                    file_offset: file_offset[i],
+                    return_address: return_address[i],
+                    interpreted: code[i].map(|code| Interpreted {
+                        code,
+                        line: line[i],
+                    }),
+                })
+            })
+            .collect()
+    }
+
+    fn check(rows: &[Self], recording: &Recording) -> Result<(), String> {
+        for (id, frame) in rows.iter().enumerate() {
+            if let Some(mapping) = frame.mapping {
+                check_id("frame", id, "mapping", mapping, recording.mappings.len())?;
+            }
+            if (frame.origin == Origin::Interpreted) != frame.interpreted.is_some() {
+                return Err(format!(
+                    "frame {id} must have interpreted code if and only if it is interpreted"
+                ));
+            }
+            if let Some(interpreted) = frame.interpreted {
+                let code = recording.interpreted_code.len();
+                check_id("frame", id, "interpreted code", interpreted.code, code)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A stack: the ids of its frames, leaf first.
+impl Rows for Vec<u32> {
+    const FILE: &'static str = "stacks.parquet";
+
+    fn columns(rows: &[Self]) -> Vec<Column> {
+        vec![
+            Column::ids("stack_id", rows.len()),
+            Column::u32_lists("frame_ids", rows.iter().map(Vec::as_slice)),
+        ]
+    }
+
+    fn read(table: &Table) -> Result<Vec<Self>> {
+        table.check_ids("stack_id")?;
+        table.u32_lists("frame_ids")
+    }
+
+    fn check(rows: &[Self], recording: &Recording) -> Result<(), String> {
+        for (id, stack) in rows.iter().enumerate() {
+            if stack.is_empty() {
+                return Err(format!("stack {id} has no frames"));
+            }
+            for &frame in stack {
+                check_id("stack", id, "frame", frame, recording.frames.len())?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Code a runtime compiled, as its perf map named it while recording. Only
 /// the code frames fall in is kept: the map can be gone later, or belong to
 /// a later process with the same pid.
@@ -264,6 +453,39 @@ pub struct JitSymbol {
     /// Exclusive.
     pub end: u64,
     pub name: String,
+}
+
+impl Rows for JitSymbol {
+    const FILE: &'static str = "jit_symbols.parquet";
+
+    fn columns(rows: &[Self]) -> Vec<Column> {
+        vec![
+            Column::u32("pid", rows.iter().map(|s| s.pid)),
+            Column::u64("start", rows.iter().map(|s| s.start)),
+            Column::u64("end", rows.iter().map(|s| s.end)),
+            Column::string("name", rows.iter().map(|s| s.name.as_str())),
+        ]
+    }
+
+    fn read(table: &Table) -> Result<Vec<Self>> {
+        let pid = table.u32("pid")?;
+        let start = table.u64("start")?;
+        let end = table.u64("end")?;
+        let mut name = table.string("name")?;
+        Ok((0..table.len())
+            .map(|i| JitSymbol {
+                pid: pid[i],
+                start: start[i],
+                end: end[i],
+                name: std::mem::take(&mut name[i]),
+            })
+            .collect())
+    }
+
+    fn check(rows: &[Self], _: &Recording) -> Result<(), String> {
+        let unsorted = "is not after the one before it in pid and address";
+        check_ranges("JIT symbol", rows, |s| (s.pid, s.start, s.end), unsorted)
+    }
 }
 
 /// Code an interpreter ran, as uhr read it from the process's memory while
@@ -279,6 +501,45 @@ pub struct InterpretedCode {
     pub file: Option<String>,
     pub first_line: Option<u32>,
     pub first_column: Option<u32>,
+}
+
+impl Rows for InterpretedCode {
+    const FILE: &'static str = "interpreted_code.parquet";
+
+    fn columns(rows: &[Self]) -> Vec<Column> {
+        vec![
+            Column::ids("code_id", rows.len()),
+            Column::u32("pid", rows.iter().map(|c| c.pid)),
+            Column::string("runtime", rows.iter().map(|c| c.runtime.as_str())),
+            Column::u64("address", rows.iter().map(|c| c.address)),
+            Column::optional_string("name", rows.iter().map(|c| c.name.as_deref())),
+            Column::optional_string("file", rows.iter().map(|c| c.file.as_deref())),
+            Column::optional_u32("first_line", rows.iter().map(|c| c.first_line)),
+            Column::optional_u32("first_column", rows.iter().map(|c| c.first_column)),
+        ]
+    }
+
+    fn read(table: &Table) -> Result<Vec<Self>> {
+        table.check_ids("code_id")?;
+        let pid = table.u32("pid")?;
+        let mut runtime = table.string("runtime")?;
+        let address = table.u64("address")?;
+        let mut name = table.optional_string("name")?;
+        let mut file = table.optional_string("file")?;
+        let first_line = table.optional_u32("first_line")?;
+        let first_column = table.optional_u32("first_column")?;
+        Ok((0..table.len())
+            .map(|i| InterpretedCode {
+                pid: pid[i],
+                runtime: std::mem::take(&mut runtime[i]),
+                address: address[i],
+                name: name[i].take(),
+                file: file[i].take(),
+                first_line: first_line[i],
+                first_column: first_column[i],
+            })
+            .collect())
+    }
 }
 
 /// The calls a thread made to one syscall, under one name, that returned in
@@ -313,6 +574,68 @@ pub struct SyscallCalls {
     pub unfinished_ns: Option<u64>,
 }
 
+impl Rows for SyscallCalls {
+    const FILE: &'static str = "syscall_calls.parquet";
+
+    fn columns(rows: &[Self]) -> Vec<Column> {
+        vec![
+            Column::u32("pid", rows.iter().map(|c| c.pid)),
+            Column::u32("tid", rows.iter().map(|c| c.tid)),
+            Column::optional_string("thread_name", rows.iter().map(|c| c.thread_name.as_deref())),
+            Column::u32("number", rows.iter().map(|c| c.number)),
+            Column::optional_string("name", rows.iter().map(|c| c.name.as_deref())),
+            Column::optional_u64(
+                "interval_start_ns",
+                rows.iter().map(|c| c.interval_start_ns),
+            ),
+            Column::u64("calls", rows.iter().map(|c| c.calls)),
+            Column::u64("time_ns", rows.iter().map(|c| c.time_ns)),
+            Column::u64_lists("latency", rows.iter().map(|c| c.latency.as_slice())),
+            Column::optional_u64("unfinished_ns", rows.iter().map(|c| c.unfinished_ns)),
+        ]
+    }
+
+    fn read(table: &Table) -> Result<Vec<Self>> {
+        let pid = table.u32("pid")?;
+        let tid = table.u32("tid")?;
+        let mut thread_name = table.added_string("thread_name")?;
+        let number = table.u32("number")?;
+        let mut name = table.optional_string("name")?;
+        let interval_start_ns = table.added_u64("interval_start_ns")?;
+        let calls = table.u64("calls")?;
+        let time_ns = table.u64("time_ns")?;
+        let mut latency = table.u64_lists("latency")?;
+        let unfinished_ns = table.optional_u64("unfinished_ns")?;
+        Ok((0..table.len())
+            .map(|i| SyscallCalls {
+                pid: pid[i],
+                tid: tid[i],
+                thread_name: thread_name[i].take(),
+                number: number[i],
+                name: name[i].take(),
+                interval_start_ns: interval_start_ns[i],
+                calls: calls[i],
+                time_ns: time_ns[i],
+                latency: std::mem::take(&mut latency[i]),
+                unfinished_ns: unfinished_ns[i],
+            })
+            .collect())
+    }
+
+    fn check(rows: &[Self], _: &Recording) -> Result<(), String> {
+        for (index, calls) in rows.iter().enumerate() {
+            let by_latency: u64 = calls.latency.iter().sum();
+            if by_latency != calls.calls {
+                return Err(format!(
+                    "syscall calls {index} has {} calls, but {by_latency} by latency",
+                    calls.calls
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// How much memory a process had when it was read, in the kernel's counts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemoryReading {
@@ -337,6 +660,50 @@ pub struct MemoryReading {
 impl MemoryReading {
     pub fn rss_bytes(&self) -> u64 {
         self.rss_anon_bytes + self.rss_file_bytes + self.rss_shmem_bytes
+    }
+}
+
+impl Rows for MemoryReading {
+    const FILE: &'static str = "memory.parquet";
+
+    fn columns(rows: &[Self]) -> Vec<Column> {
+        vec![
+            Column::u64("time_ns", rows.iter().map(|m| m.time_ns)),
+            Column::u32("pid", rows.iter().map(|m| m.pid)),
+            Column::u64("rss_anon_bytes", rows.iter().map(|m| m.rss_anon_bytes)),
+            Column::u64("rss_file_bytes", rows.iter().map(|m| m.rss_file_bytes)),
+            Column::u64("rss_shmem_bytes", rows.iter().map(|m| m.rss_shmem_bytes)),
+            Column::u64("swap_bytes", rows.iter().map(|m| m.swap_bytes)),
+            Column::u64("peak_rss_bytes", rows.iter().map(|m| m.peak_rss_bytes)),
+            Column::optional_u64("footprint_bytes", rows.iter().map(|m| m.footprint_bytes)),
+        ]
+    }
+
+    fn read(table: &Table) -> Result<Vec<Self>> {
+        let time_ns = table.u64("time_ns")?;
+        let pid = table.u32("pid")?;
+        let rss_anon_bytes = table.u64("rss_anon_bytes")?;
+        let rss_file_bytes = table.u64("rss_file_bytes")?;
+        let rss_shmem_bytes = table.u64("rss_shmem_bytes")?;
+        let swap_bytes = table.u64("swap_bytes")?;
+        let peak_rss_bytes = table.u64("peak_rss_bytes")?;
+        let footprint_bytes = table.added_u64("footprint_bytes")?;
+        Ok((0..table.len())
+            .map(|i| MemoryReading {
+                time_ns: time_ns[i],
+                pid: pid[i],
+                rss_anon_bytes: rss_anon_bytes[i],
+                rss_file_bytes: rss_file_bytes[i],
+                rss_shmem_bytes: rss_shmem_bytes[i],
+                swap_bytes: swap_bytes[i],
+                peak_rss_bytes: peak_rss_bytes[i],
+                footprint_bytes: footprint_bytes[i],
+            })
+            .collect())
+    }
+
+    fn check(rows: &[Self], _: &Recording) -> Result<(), String> {
+        check_times("memory reading", rows, |m| m.time_ns)
     }
 }
 
@@ -435,6 +802,107 @@ impl RegionKind {
     }
 }
 
+impl Rows for MemoryRegion {
+    const FILE: &'static str = "regions.parquet";
+
+    fn columns(rows: &[Self]) -> Vec<Column> {
+        vec![
+            Column::u32("pid", rows.iter().map(|r| r.pid)),
+            Column::u64("start", rows.iter().map(|r| r.start)),
+            Column::u64("end", rows.iter().map(|r| r.end)),
+            Column::string("permissions", rows.iter().map(|r| r.permissions.as_str())),
+            Column::u64("file_offset", rows.iter().map(|r| r.file_offset)),
+            Column::optional_string("path", rows.iter().map(|r| r.path.as_deref())),
+            Column::string("kind", rows.iter().map(|r| r.kind.as_str())),
+            Column::optional_u64("time_ns", rows.iter().map(|r| r.time_ns)),
+            Column::optional_u64("unmapped_ns", rows.iter().map(|r| r.unmapped_ns)),
+        ]
+    }
+
+    fn read(table: &Table) -> Result<Vec<Self>> {
+        let pid = table.u32("pid")?;
+        let start = table.u64("start")?;
+        let end = table.u64("end")?;
+        let mut permissions = table.string("permissions")?;
+        let file_offset = table.u64("file_offset")?;
+        let mut path = table.optional_string("path")?;
+        let kind = table.string("kind")?;
+        let time_ns = table.optional_u64("time_ns")?;
+        let unmapped_ns = table.optional_u64("unmapped_ns")?;
+        (0..table.len())
+            .map(|i| {
+                Ok(MemoryRegion {
+                    pid: pid[i],
+                    start: start[i],
+                    end: end[i],
+                    permissions: std::mem::take(&mut permissions[i]),
+                    file_offset: file_offset[i],
+                    path: path[i].take(),
+                    kind: RegionKind::parse(&kind[i]).map_err(|reason| table.invalid(reason))?,
+                    time_ns: time_ns[i],
+                    unmapped_ns: unmapped_ns[i],
+                })
+            })
+            .collect()
+    }
+
+    fn check(rows: &[Self], _: &Recording) -> Result<(), String> {
+        for (index, region) in rows.iter().enumerate() {
+            if region.start >= region.end {
+                return Err(format!("memory region {index} has start >= end"));
+            }
+            if let Some(unmapped) = region.unmapped_ns
+                && unmapped < region.time_ns.unwrap_or(0)
+            {
+                return Err(format!(
+                    "memory region {index} was unmapped before it was mapped"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Rows for RegionMemory {
+    const FILE: &'static str = "region_memory.parquet";
+
+    fn columns(rows: &[Self]) -> Vec<Column> {
+        vec![
+            Column::u64("time_ns", rows.iter().map(|r| r.time_ns)),
+            Column::u32("pid", rows.iter().map(|r| r.pid)),
+            Column::string("kind", rows.iter().map(|r| r.kind.as_str())),
+            Column::optional_string("name", rows.iter().map(|r| r.name.as_deref())),
+            Column::u64("rss_bytes", rows.iter().map(|r| r.rss_bytes)),
+            Column::u64("swap_bytes", rows.iter().map(|r| r.swap_bytes)),
+        ]
+    }
+
+    fn read(table: &Table) -> Result<Vec<Self>> {
+        let time_ns = table.u64("time_ns")?;
+        let pid = table.u32("pid")?;
+        let kind = table.string("kind")?;
+        let mut name = table.optional_string("name")?;
+        let rss_bytes = table.u64("rss_bytes")?;
+        let swap_bytes = table.u64("swap_bytes")?;
+        (0..table.len())
+            .map(|i| {
+                Ok(RegionMemory {
+                    time_ns: time_ns[i],
+                    pid: pid[i],
+                    kind: RegionKind::parse(&kind[i]).map_err(|reason| table.invalid(reason))?,
+                    name: name[i].take(),
+                    rss_bytes: rss_bytes[i],
+                    swap_bytes: swap_bytes[i],
+                })
+            })
+            .collect()
+    }
+
+    fn check(rows: &[Self], _: &Recording) -> Result<(), String> {
+        check_times("region memory reading", rows, |r| r.time_ns)
+    }
+}
+
 /// A function of the system's own code, which an update of the system
 /// replaces, as the image's file or the dyld shared cache had it while
 /// recording. Only the ones frames fall in are kept.
@@ -452,6 +920,48 @@ pub struct SystemSymbol {
     pub name: Option<String>,
 }
 
+impl Rows for SystemSymbol {
+    const FILE: &'static str = "system_symbols.parquet";
+    const ADDED: bool = true;
+
+    fn columns(rows: &[Self]) -> Vec<Column> {
+        vec![
+            Column::string("path", rows.iter().map(|s| s.path.as_str())),
+            Column::optional_string("build_id", rows.iter().map(|s| s.build_id.as_deref())),
+            Column::u64("start", rows.iter().map(|s| s.start)),
+            Column::u64("end", rows.iter().map(|s| s.end)),
+            Column::optional_string("name", rows.iter().map(|s| s.name.as_deref())),
+        ]
+    }
+
+    fn read(table: &Table) -> Result<Vec<Self>> {
+        let mut path = table.string("path")?;
+        let mut build_id = table.optional_string("build_id")?;
+        let start = table.u64("start")?;
+        let end = table.u64("end")?;
+        let mut name = table.optional_string("name")?;
+        Ok((0..table.len())
+            .map(|i| SystemSymbol {
+                path: std::mem::take(&mut path[i]),
+                build_id: build_id[i].take(),
+                start: start[i],
+                end: end[i],
+                name: name[i].take(),
+            })
+            .collect())
+    }
+
+    fn check(rows: &[Self], _: &Recording) -> Result<(), String> {
+        let unsorted = "is not after the one before it in image and address";
+        check_ranges(
+            "system symbol",
+            rows,
+            |s| ((s.path.as_str(), s.build_id.as_deref()), s.start, s.end),
+            unsorted,
+        )
+    }
+}
+
 /// A kernel function or BPF program, as the kernel listed it while
 /// recording. Only the ones kernel frames fall in are kept: the kernel
 /// moves on every boot, so its symbols cannot be read again later.
@@ -463,6 +973,39 @@ pub struct KernelSymbol {
     pub name: String,
     /// `None` for the kernel itself, as in `ext4` for a module, or `bpf`.
     pub module: Option<String>,
+}
+
+impl Rows for KernelSymbol {
+    const FILE: &'static str = "kernel_symbols.parquet";
+
+    fn columns(rows: &[Self]) -> Vec<Column> {
+        vec![
+            Column::u64("start", rows.iter().map(|s| s.start)),
+            Column::u64("end", rows.iter().map(|s| s.end)),
+            Column::string("name", rows.iter().map(|s| s.name.as_str())),
+            Column::optional_string("module", rows.iter().map(|s| s.module.as_deref())),
+        ]
+    }
+
+    fn read(table: &Table) -> Result<Vec<Self>> {
+        let start = table.u64("start")?;
+        let end = table.u64("end")?;
+        let mut name = table.string("name")?;
+        let mut module = table.optional_string("module")?;
+        Ok((0..table.len())
+            .map(|i| KernelSymbol {
+                start: start[i],
+                end: end[i],
+                name: std::mem::take(&mut name[i]),
+                module: module[i].take(),
+            })
+            .collect())
+    }
+
+    fn check(rows: &[Self], _: &Recording) -> Result<(), String> {
+        let unsorted = "starts before the one before it ends";
+        check_ranges("kernel symbol", rows, |s| ((), s.start, s.end), unsorted)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -520,6 +1063,104 @@ impl Mode {
             "unknown" => Mode::Unknown,
             _ => return Err(format!("unknown mode {value:?}")),
         })
+    }
+}
+
+impl Rows for Sample {
+    const FILE: &'static str = "samples.parquet";
+
+    fn columns(rows: &[Self]) -> Vec<Column> {
+        vec![
+            Column::u64("time_ns", rows.iter().map(|s| s.time_ns)),
+            Column::u32("pid", rows.iter().map(|s| s.pid)),
+            Column::u32("tid", rows.iter().map(|s| s.tid)),
+            Column::optional_u32("cpu", rows.iter().map(|s| s.cpu)),
+            Column::string("mode", rows.iter().map(|s| s.mode.as_str())),
+            Column::optional_u32("stack_id", rows.iter().map(|s| s.stack)),
+            Column::u64("cpu_ns", rows.iter().map(|s| s.cpu_ns)),
+        ]
+    }
+
+    fn read(table: &Table) -> Result<Vec<Self>> {
+        let time_ns = table.u64("time_ns")?;
+        let pid = table.u32("pid")?;
+        let tid = table.u32("tid")?;
+        let cpu = table.optional_u32("cpu")?;
+        let mode = table.string("mode")?;
+        let stack = table.optional_u32("stack_id")?;
+        let cpu_ns = table.u64("cpu_ns")?;
+        (0..table.len())
+            .map(|i| {
+                Ok(Sample {
+                    time_ns: time_ns[i],
+                    pid: pid[i],
+                    tid: tid[i],
+                    cpu: cpu[i],
+                    mode: Mode::parse(&mode[i]).map_err(|reason| table.invalid(reason))?,
+                    stack: stack[i],
+                    cpu_ns: cpu_ns[i],
+                })
+            })
+            .collect()
+    }
+
+    fn check(rows: &[Self], recording: &Recording) -> Result<(), String> {
+        for (index, sample) in rows.iter().enumerate() {
+            if let Some(stack) = sample.stack {
+                check_id("sample", index, "stack", stack, recording.stacks.len())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Rows for FaultSample {
+    const FILE: &'static str = "page_faults.parquet";
+
+    fn columns(rows: &[Self]) -> Vec<Column> {
+        vec![
+            Column::u64("time_ns", rows.iter().map(|f| f.time_ns)),
+            Column::u32("pid", rows.iter().map(|f| f.pid)),
+            Column::u32("tid", rows.iter().map(|f| f.tid)),
+            Column::optional_u32("cpu", rows.iter().map(|f| f.cpu)),
+            Column::string("mode", rows.iter().map(|f| f.mode.as_str())),
+            Column::u32("stack_id", rows.iter().map(|f| f.stack)),
+            Column::u64("faults", rows.iter().map(|f| f.faults)),
+            Column::u64("address", rows.iter().map(|f| f.address)),
+        ]
+    }
+
+    fn read(table: &Table) -> Result<Vec<Self>> {
+        let time_ns = table.u64("time_ns")?;
+        let pid = table.u32("pid")?;
+        let tid = table.u32("tid")?;
+        let cpu = table.optional_u32("cpu")?;
+        let mode = table.string("mode")?;
+        let stack = table.u32("stack_id")?;
+        let faults = table.u64("faults")?;
+        let address = table.u64("address")?;
+        (0..table.len())
+            .map(|i| {
+                Ok(FaultSample {
+                    time_ns: time_ns[i],
+                    pid: pid[i],
+                    tid: tid[i],
+                    cpu: cpu[i],
+                    mode: Mode::parse(&mode[i]).map_err(|reason| table.invalid(reason))?,
+                    stack: stack[i],
+                    faults: faults[i],
+                    address: address[i],
+                })
+            })
+            .collect()
+    }
+
+    fn check(rows: &[Self], recording: &Recording) -> Result<(), String> {
+        let stacks = recording.stacks.len();
+        for (index, sample) in rows.iter().enumerate() {
+            check_id("page-fault sample", index, "stack", sample.stack, stacks)?;
+        }
+        Ok(())
     }
 }
 
@@ -593,6 +1234,117 @@ impl ThreadState {
     }
 }
 
+impl Rows for OffCPUInterval {
+    const FILE: &'static str = "off_cpu.parquet";
+
+    fn columns(rows: &[Self]) -> Vec<Column> {
+        let wakeup = || rows.iter().map(|i| i.wakeup.as_ref());
+        let waker = || {
+            wakeup().map(|wakeup| match &wakeup?.waker {
+                Waker::Thread { pid, tid, name } => Some((*pid, *tid, name.as_str())),
+                Waker::Interrupt => None,
+            })
+        };
+        let woken_by = wakeup().map(|wakeup| match wakeup?.waker {
+            Waker::Thread { .. } => Some("thread"),
+            Waker::Interrupt => Some("interrupt"),
+        });
+        vec![
+            Column::u64("start_ns", rows.iter().map(|i| i.start_ns)),
+            Column::u64("end_ns", rows.iter().map(|i| i.end_ns)),
+            Column::u32("pid", rows.iter().map(|i| i.pid)),
+            Column::u32("tid", rows.iter().map(|i| i.tid)),
+            Column::string("state", rows.iter().map(|i| i.state.as_str())),
+            Column::optional_u32("stack_id", rows.iter().map(|i| i.stack)),
+            Column::optional_u64("woken_ns", wakeup().map(|wakeup| Some(wakeup?.time_ns))),
+            Column::optional_string("woken_by", woken_by),
+            Column::optional_u32("waker_pid", waker().map(|waker| Some(waker?.0))),
+            Column::optional_u32("waker_tid", waker().map(|waker| Some(waker?.1))),
+            Column::optional_string("waker_name", waker().map(|waker| Some(waker?.2))),
+            Column::optional_u32("waker_stack_id", wakeup().map(|wakeup| wakeup?.stack)),
+        ]
+    }
+
+    fn read(table: &Table) -> Result<Vec<Self>> {
+        let start_ns = table.u64("start_ns")?;
+        let end_ns = table.u64("end_ns")?;
+        let pid = table.u32("pid")?;
+        let tid = table.u32("tid")?;
+        let state = table.string("state")?;
+        let stack = table.optional_u32("stack_id")?;
+        let woken_ns = table.added_u64("woken_ns")?;
+        let woken_by = table.added_string("woken_by")?;
+        let waker_pid = table.added_u32("waker_pid")?;
+        let waker_tid = table.added_u32("waker_tid")?;
+        let waker_name = table.added_string("waker_name")?;
+        let waker_stack = table.added_u32("waker_stack_id")?;
+        (0..table.len())
+            .map(|i| {
+                let waker = match (woken_by[i].as_deref(), waker_pid[i], waker_tid[i]) {
+                    (None, ..) => None,
+                    (Some("thread"), Some(pid), Some(tid)) => Some(Waker::Thread {
+                        pid,
+                        tid,
+                        name: waker_name[i].clone().unwrap_or_default(),
+                    }),
+                    (Some("interrupt"), None, None) => Some(Waker::Interrupt),
+                    (Some(by), ..) => {
+                        return Err(table
+                            .invalid(format!("woken by {by:?}, with waker ids that don't fit")));
+                    }
+                };
+                let wakeup = match (woken_ns[i], waker) {
+                    (Some(time_ns), Some(waker)) => Some(Wakeup {
+                        time_ns,
+                        waker,
+                        stack: waker_stack[i],
+                    }),
+                    (None, None) => None,
+                    _ => return Err(table.invalid("woken_ns and woken_by must be set together")),
+                };
+                Ok(OffCPUInterval {
+                    start_ns: start_ns[i],
+                    end_ns: end_ns[i],
+                    pid: pid[i],
+                    tid: tid[i],
+                    state: ThreadState::parse(&state[i]).map_err(|reason| table.invalid(reason))?,
+                    stack: stack[i],
+                    wakeup,
+                })
+            })
+            .collect()
+    }
+
+    fn check(rows: &[Self], recording: &Recording) -> Result<(), String> {
+        let stacks = recording.stacks.len();
+        for (index, interval) in rows.iter().enumerate() {
+            if interval.start_ns > interval.end_ns {
+                return Err(format!("off-CPU interval {index} ends before it starts"));
+            }
+            if let Some(stack) = interval.stack {
+                check_id("off-CPU interval", index, "stack", stack, stacks)?;
+            }
+            let Some(wakeup) = &interval.wakeup else {
+                continue;
+            };
+            if interval.state != ThreadState::Blocked {
+                return Err(format!(
+                    "off-CPU interval {index} was woken, but did not block"
+                ));
+            }
+            if !(interval.start_ns..=interval.end_ns).contains(&wakeup.time_ns) {
+                return Err(format!(
+                    "off-CPU interval {index} was woken outside its time off CPU"
+                ));
+            }
+            if let Some(stack) = wakeup.stack {
+                check_id("off-CPU interval", index, "waker stack", stack, stacks)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Recording {
     /// With every table empty.
     pub fn new(manifest: Manifest) -> Self {
@@ -621,7 +1373,7 @@ impl Recording {
     /// did not finish. Checks first what `read` checks, so a recording that
     /// could not be read back is never written.
     pub fn write(&self, dir: &Path) -> Result<()> {
-        self.check_references().map_err(|reason| Error::Invalid {
+        self.validate().map_err(|reason| Error::Invalid {
             path: dir.to_owned(),
             reason,
         })?;
@@ -637,32 +1389,29 @@ impl Recording {
     }
 
     pub fn read(dir: &Path) -> Result<Self> {
-        let manifest = read_manifest(dir)?;
         let recording = Self {
-            manifest,
-            threads: read_threads(dir)?,
-            thread_names: read_thread_names(dir)?,
-            mappings: read_mappings(dir)?,
-            frames: read_frames(dir)?,
-            stacks: read_stacks(dir)?,
-            samples: read_samples(dir)?,
-            page_faults: read_page_faults(dir)?,
-            off_cpu: read_off_cpu(dir)?,
-            kernel_symbols: read_kernel_symbols(dir)?,
-            jit_symbols: read_jit_symbols(dir)?,
-            interpreted_code: read_interpreted_code(dir)?,
-            syscall_calls: read_syscall_calls(dir)?,
-            memory: read_memory(dir)?,
-            regions: read_regions(dir)?,
-            region_memory: read_region_memory(dir)?,
-            system_symbols: read_system_symbols(dir)?,
+            manifest: read_manifest(dir)?,
+            threads: read_rows(dir)?,
+            thread_names: read_rows(dir)?,
+            mappings: read_rows(dir)?,
+            frames: read_rows(dir)?,
+            stacks: read_rows(dir)?,
+            samples: read_rows(dir)?,
+            page_faults: read_rows(dir)?,
+            off_cpu: read_rows(dir)?,
+            kernel_symbols: read_rows(dir)?,
+            jit_symbols: read_rows(dir)?,
+            interpreted_code: read_rows(dir)?,
+            syscall_calls: read_rows(dir)?,
+            memory: read_rows(dir)?,
+            regions: read_rows(dir)?,
+            region_memory: read_rows(dir)?,
+            system_symbols: read_rows(dir)?,
         };
-        recording
-            .check_references()
-            .map_err(|reason| Error::Invalid {
-                path: dir.to_owned(),
-                reason,
-            })?;
+        recording.validate().map_err(|reason| Error::Invalid {
+            path: dir.to_owned(),
+            reason,
+        })?;
         Ok(recording)
     }
 
@@ -757,489 +1506,44 @@ impl Recording {
     }
 
     fn write_tables(&self, dir: &Path) -> Result<()> {
-        let threads = &self.threads;
-        table::write(
-            &dir.join(THREADS),
-            vec![
-                Column::u32("pid", threads.iter().map(|t| t.pid).collect()),
-                Column::u32("tid", threads.iter().map(|t| t.tid).collect()),
-                Column::optional_u32("parent_pid", threads.iter().map(|t| t.parent_pid).collect()),
-                Column::optional_u32("parent_tid", threads.iter().map(|t| t.parent_tid).collect()),
-                Column::optional_u64("start_ns", threads.iter().map(|t| t.start_ns).collect()),
-                Column::optional_u64("end_ns", threads.iter().map(|t| t.end_ns).collect()),
-                Column::bool("main", threads.iter().map(|t| t.main).collect()),
-            ],
-        )?;
-
-        let names = &self.thread_names;
-        table::write(
-            &dir.join(THREAD_NAMES),
-            vec![
-                Column::u32("pid", names.iter().map(|n| n.pid).collect()),
-                Column::u32("tid", names.iter().map(|n| n.tid).collect()),
-                Column::optional_u64("time_ns", names.iter().map(|n| n.time_ns).collect()),
-                Column::string("name", names.iter().map(|n| n.name.as_str()).collect()),
-            ],
-        )?;
-
-        let mappings = &self.mappings;
-        table::write(
-            &dir.join(MAPPINGS),
-            vec![
-                Column::u32("mapping_id", ids(mappings.len())),
-                Column::optional_u32("pid", mappings.iter().map(|m| m.pid).collect()),
-                Column::u64("start", mappings.iter().map(|m| m.start).collect()),
-                Column::u64("end", mappings.iter().map(|m| m.end).collect()),
-                Column::u64(
-                    "file_offset",
-                    mappings.iter().map(|m| m.file_offset).collect(),
-                ),
-                Column::string("path", mappings.iter().map(|m| m.path.as_str()).collect()),
-                Column::optional_string(
-                    "build_id",
-                    mappings.iter().map(|m| m.build_id.as_deref()).collect(),
-                ),
-                Column::optional_u64("time_ns", mappings.iter().map(|m| m.time_ns).collect()),
-            ],
-        )?;
-
-        let frames = &self.frames;
-        table::write(
-            &dir.join(FRAMES),
-            vec![
-                Column::u32("frame_id", ids(frames.len())),
-                Column::string("origin", frames.iter().map(|f| f.origin.as_str()).collect()),
-                Column::u64("address", frames.iter().map(|f| f.address).collect()),
-                Column::optional_u32("mapping_id", frames.iter().map(|f| f.mapping).collect()),
-                Column::optional_u64(
-                    "file_offset",
-                    frames.iter().map(|f| f.file_offset).collect(),
-                ),
-                Column::bool(
-                    "return_address",
-                    frames.iter().map(|f| f.return_address).collect(),
-                ),
-                Column::optional_u32(
-                    "code_id",
-                    frames
-                        .iter()
-                        .map(|f| f.interpreted.map(|i| i.code))
-                        .collect(),
-                ),
-                Column::optional_u32(
-                    "line",
-                    frames
-                        .iter()
-                        .map(|f| f.interpreted.and_then(|i| i.line))
-                        .collect(),
-                ),
-            ],
-        )?;
-
-        table::write(
-            &dir.join(STACKS),
-            vec![
-                Column::u32("stack_id", ids(self.stacks.len())),
-                Column::u32_lists("frame_ids", &self.stacks),
-            ],
-        )?;
-
-        let samples = &self.samples;
-        table::write(
-            &dir.join(SAMPLES),
-            vec![
-                Column::u64("time_ns", samples.iter().map(|s| s.time_ns).collect()),
-                Column::u32("pid", samples.iter().map(|s| s.pid).collect()),
-                Column::u32("tid", samples.iter().map(|s| s.tid).collect()),
-                Column::optional_u32("cpu", samples.iter().map(|s| s.cpu).collect()),
-                Column::string("mode", samples.iter().map(|s| s.mode.as_str()).collect()),
-                Column::optional_u32("stack_id", samples.iter().map(|s| s.stack).collect()),
-                Column::u64("cpu_ns", samples.iter().map(|s| s.cpu_ns).collect()),
-            ],
-        )?;
-
-        let faults = &self.page_faults;
-        table::write(
-            &dir.join(PAGE_FAULTS),
-            vec![
-                Column::u64("time_ns", faults.iter().map(|f| f.time_ns).collect()),
-                Column::u32("pid", faults.iter().map(|f| f.pid).collect()),
-                Column::u32("tid", faults.iter().map(|f| f.tid).collect()),
-                Column::optional_u32("cpu", faults.iter().map(|f| f.cpu).collect()),
-                Column::string("mode", faults.iter().map(|f| f.mode.as_str()).collect()),
-                Column::u32("stack_id", faults.iter().map(|f| f.stack).collect()),
-                Column::u64("faults", faults.iter().map(|f| f.faults).collect()),
-                Column::u64("address", faults.iter().map(|f| f.address).collect()),
-            ],
-        )?;
-
-        let off_cpu = &self.off_cpu;
-        table::write(
-            &dir.join(OFF_CPU),
-            vec![
-                Column::u64("start_ns", off_cpu.iter().map(|i| i.start_ns).collect()),
-                Column::u64("end_ns", off_cpu.iter().map(|i| i.end_ns).collect()),
-                Column::u32("pid", off_cpu.iter().map(|i| i.pid).collect()),
-                Column::u32("tid", off_cpu.iter().map(|i| i.tid).collect()),
-                Column::string("state", off_cpu.iter().map(|i| i.state.as_str()).collect()),
-                Column::optional_u32("stack_id", off_cpu.iter().map(|i| i.stack).collect()),
-                Column::optional_u64(
-                    "woken_ns",
-                    off_cpu
-                        .iter()
-                        .map(|i| Some(i.wakeup.as_ref()?.time_ns))
-                        .collect(),
-                ),
-                Column::optional_string(
-                    "woken_by",
-                    off_cpu
-                        .iter()
-                        .map(|i| match i.wakeup.as_ref()?.waker {
-                            Waker::Thread { .. } => Some("thread"),
-                            Waker::Interrupt => Some("interrupt"),
-                        })
-                        .collect(),
-                ),
-                Column::optional_u32(
-                    "waker_pid",
-                    off_cpu.iter().map(|i| Some(waker(i)?.0)).collect(),
-                ),
-                Column::optional_u32(
-                    "waker_tid",
-                    off_cpu.iter().map(|i| Some(waker(i)?.1)).collect(),
-                ),
-                Column::optional_string(
-                    "waker_name",
-                    off_cpu.iter().map(|i| Some(waker(i)?.2)).collect(),
-                ),
-                Column::optional_u32(
-                    "waker_stack_id",
-                    off_cpu.iter().map(|i| i.wakeup.as_ref()?.stack).collect(),
-                ),
-            ],
-        )?;
-
-        let symbols = &self.kernel_symbols;
-        table::write(
-            &dir.join(KERNEL_SYMBOLS),
-            vec![
-                Column::u64("start", symbols.iter().map(|s| s.start).collect()),
-                Column::u64("end", symbols.iter().map(|s| s.end).collect()),
-                Column::string("name", symbols.iter().map(|s| s.name.as_str()).collect()),
-                Column::optional_string(
-                    "module",
-                    symbols.iter().map(|s| s.module.as_deref()).collect(),
-                ),
-            ],
-        )?;
-
-        let symbols = &self.jit_symbols;
-        table::write(
-            &dir.join(JIT_SYMBOLS),
-            vec![
-                Column::u32("pid", symbols.iter().map(|s| s.pid).collect()),
-                Column::u64("start", symbols.iter().map(|s| s.start).collect()),
-                Column::u64("end", symbols.iter().map(|s| s.end).collect()),
-                Column::string("name", symbols.iter().map(|s| s.name.as_str()).collect()),
-            ],
-        )?;
-
-        let code = &self.interpreted_code;
-        table::write(
-            &dir.join(INTERPRETED_CODE),
-            vec![
-                Column::u32("code_id", ids(code.len())),
-                Column::u32("pid", code.iter().map(|c| c.pid).collect()),
-                Column::string("runtime", code.iter().map(|c| c.runtime.as_str()).collect()),
-                Column::u64("address", code.iter().map(|c| c.address).collect()),
-                Column::optional_string("name", code.iter().map(|c| c.name.as_deref()).collect()),
-                Column::optional_string("file", code.iter().map(|c| c.file.as_deref()).collect()),
-                Column::optional_u32("first_line", code.iter().map(|c| c.first_line).collect()),
-                Column::optional_u32(
-                    "first_column",
-                    code.iter().map(|c| c.first_column).collect(),
-                ),
-            ],
-        )?;
-
-        let calls = &self.syscall_calls;
-        let latency: Vec<Vec<u64>> = calls.iter().map(|c| c.latency.clone()).collect();
-        table::write(
-            &dir.join(SYSCALL_CALLS),
-            vec![
-                Column::u32("pid", calls.iter().map(|c| c.pid).collect()),
-                Column::u32("tid", calls.iter().map(|c| c.tid).collect()),
-                Column::optional_string(
-                    "thread_name",
-                    calls.iter().map(|c| c.thread_name.as_deref()).collect(),
-                ),
-                Column::u32("number", calls.iter().map(|c| c.number).collect()),
-                Column::optional_string("name", calls.iter().map(|c| c.name.as_deref()).collect()),
-                Column::optional_u64(
-                    "interval_start_ns",
-                    calls.iter().map(|c| c.interval_start_ns).collect(),
-                ),
-                Column::u64("calls", calls.iter().map(|c| c.calls).collect()),
-                Column::u64("time_ns", calls.iter().map(|c| c.time_ns).collect()),
-                Column::u64_lists("latency", &latency),
-                Column::optional_u64(
-                    "unfinished_ns",
-                    calls.iter().map(|c| c.unfinished_ns).collect(),
-                ),
-            ],
-        )?;
-
-        let memory = &self.memory;
-        table::write(
-            &dir.join(MEMORY),
-            vec![
-                Column::u64("time_ns", memory.iter().map(|m| m.time_ns).collect()),
-                Column::u32("pid", memory.iter().map(|m| m.pid).collect()),
-                Column::u64(
-                    "rss_anon_bytes",
-                    memory.iter().map(|m| m.rss_anon_bytes).collect(),
-                ),
-                Column::u64(
-                    "rss_file_bytes",
-                    memory.iter().map(|m| m.rss_file_bytes).collect(),
-                ),
-                Column::u64(
-                    "rss_shmem_bytes",
-                    memory.iter().map(|m| m.rss_shmem_bytes).collect(),
-                ),
-                Column::u64("swap_bytes", memory.iter().map(|m| m.swap_bytes).collect()),
-                Column::u64(
-                    "peak_rss_bytes",
-                    memory.iter().map(|m| m.peak_rss_bytes).collect(),
-                ),
-                Column::optional_u64(
-                    "footprint_bytes",
-                    memory.iter().map(|m| m.footprint_bytes).collect(),
-                ),
-            ],
-        )?;
-
-        let regions = &self.regions;
-        table::write(
-            &dir.join(REGIONS),
-            vec![
-                Column::u32("pid", regions.iter().map(|r| r.pid).collect()),
-                Column::u64("start", regions.iter().map(|r| r.start).collect()),
-                Column::u64("end", regions.iter().map(|r| r.end).collect()),
-                Column::string(
-                    "permissions",
-                    regions.iter().map(|r| r.permissions.as_str()).collect(),
-                ),
-                Column::u64(
-                    "file_offset",
-                    regions.iter().map(|r| r.file_offset).collect(),
-                ),
-                Column::optional_string(
-                    "path",
-                    regions.iter().map(|r| r.path.as_deref()).collect(),
-                ),
-                Column::string("kind", regions.iter().map(|r| r.kind.as_str()).collect()),
-                Column::optional_u64("time_ns", regions.iter().map(|r| r.time_ns).collect()),
-                Column::optional_u64(
-                    "unmapped_ns",
-                    regions.iter().map(|r| r.unmapped_ns).collect(),
-                ),
-            ],
-        )?;
-
-        let symbols = &self.system_symbols;
-        table::write(
-            &dir.join(SYSTEM_SYMBOLS),
-            vec![
-                Column::string("path", symbols.iter().map(|s| s.path.as_str()).collect()),
-                Column::optional_string(
-                    "build_id",
-                    symbols.iter().map(|s| s.build_id.as_deref()).collect(),
-                ),
-                Column::u64("start", symbols.iter().map(|s| s.start).collect()),
-                Column::u64("end", symbols.iter().map(|s| s.end).collect()),
-                Column::optional_string(
-                    "name",
-                    symbols.iter().map(|s| s.name.as_deref()).collect(),
-                ),
-            ],
-        )?;
-
-        let readings = &self.region_memory;
-        table::write(
-            &dir.join(REGION_MEMORY),
-            vec![
-                Column::u64("time_ns", readings.iter().map(|r| r.time_ns).collect()),
-                Column::u32("pid", readings.iter().map(|r| r.pid).collect()),
-                Column::string("kind", readings.iter().map(|r| r.kind.as_str()).collect()),
-                Column::optional_string(
-                    "name",
-                    readings.iter().map(|r| r.name.as_deref()).collect(),
-                ),
-                Column::u64("rss_bytes", readings.iter().map(|r| r.rss_bytes).collect()),
-                Column::u64(
-                    "swap_bytes",
-                    readings.iter().map(|r| r.swap_bytes).collect(),
-                ),
-            ],
-        )
+        write_rows(dir, &self.threads)?;
+        write_rows(dir, &self.thread_names)?;
+        write_rows(dir, &self.mappings)?;
+        write_rows(dir, &self.frames)?;
+        write_rows(dir, &self.stacks)?;
+        write_rows(dir, &self.samples)?;
+        write_rows(dir, &self.page_faults)?;
+        write_rows(dir, &self.off_cpu)?;
+        write_rows(dir, &self.kernel_symbols)?;
+        write_rows(dir, &self.jit_symbols)?;
+        write_rows(dir, &self.interpreted_code)?;
+        write_rows(dir, &self.syscall_calls)?;
+        write_rows(dir, &self.memory)?;
+        write_rows(dir, &self.regions)?;
+        write_rows(dir, &self.system_symbols)?;
+        write_rows(dir, &self.region_memory)
     }
 
-    fn check_references(&self) -> Result<(), String> {
-        for (id, mapping) in self.mappings.iter().enumerate() {
-            if mapping.start >= mapping.end {
-                return Err(format!("mapping {id} has start >= end"));
-            }
-        }
-        for (id, frame) in self.frames.iter().enumerate() {
-            if let Some(mapping) = frame.mapping {
-                check_id("frame", id, "mapping", mapping, self.mappings.len())?;
-            }
-            if (frame.origin == Origin::Interpreted) != frame.interpreted.is_some() {
-                return Err(format!(
-                    "frame {id} must have interpreted code if and only if it is interpreted"
-                ));
-            }
-            if let Some(interpreted) = frame.interpreted {
-                let code = interpreted.code;
-                check_id(
-                    "frame",
-                    id,
-                    "interpreted code",
-                    code,
-                    self.interpreted_code.len(),
-                )?;
-            }
-        }
-        for (id, stack) in self.stacks.iter().enumerate() {
-            if stack.is_empty() {
-                return Err(format!("stack {id} has no frames"));
-            }
-            for &frame in stack {
-                check_id("stack", id, "frame", frame, self.frames.len())?;
-            }
-        }
-        for (index, sample) in self.samples.iter().enumerate() {
-            if let Some(stack) = sample.stack {
-                check_id("sample", index, "stack", stack, self.stacks.len())?;
-            }
-        }
-        for (index, sample) in self.page_faults.iter().enumerate() {
-            check_id(
-                "page-fault sample",
-                index,
-                "stack",
-                sample.stack,
-                self.stacks.len(),
-            )?;
-        }
-        for (index, interval) in self.off_cpu.iter().enumerate() {
-            if interval.start_ns > interval.end_ns {
-                return Err(format!("off-CPU interval {index} ends before it starts"));
-            }
-            if let Some(stack) = interval.stack {
-                check_id("off-CPU interval", index, "stack", stack, self.stacks.len())?;
-            }
-            if let Some(wakeup) = &interval.wakeup {
-                if interval.state != ThreadState::Blocked {
-                    return Err(format!(
-                        "off-CPU interval {index} was woken, but did not block"
-                    ));
-                }
-                if !(interval.start_ns..=interval.end_ns).contains(&wakeup.time_ns) {
-                    return Err(format!(
-                        "off-CPU interval {index} was woken outside its time off CPU"
-                    ));
-                }
-                if let Some(stack) = wakeup.stack {
-                    check_id(
-                        "off-CPU interval",
-                        index,
-                        "waker stack",
-                        stack,
-                        self.stacks.len(),
-                    )?;
-                }
-            }
-        }
-        for (index, symbol) in self.kernel_symbols.iter().enumerate() {
-            if symbol.start >= symbol.end {
-                return Err(format!("kernel symbol {index} has start >= end"));
-            }
-            if index > 0 && self.kernel_symbols[index - 1].end > symbol.start {
-                return Err(format!(
-                    "kernel symbol {index} starts before the one before it ends"
-                ));
-            }
-        }
-        for (index, symbol) in self.system_symbols.iter().enumerate() {
-            if symbol.start >= symbol.end {
-                return Err(format!("system symbol {index} has start >= end"));
-            }
-            if let Some(before) = index.checked_sub(1).map(|i| &self.system_symbols[i]) {
-                let key = |s: &SystemSymbol| (s.path.clone(), s.build_id.clone());
-                if (key(before), before.end) > (key(symbol), symbol.start) {
-                    return Err(format!(
-                        "system symbol {index} is not after the one before it in image and \
-                         address"
-                    ));
-                }
-            }
-        }
-        for (index, symbol) in self.jit_symbols.iter().enumerate() {
-            if symbol.start >= symbol.end {
-                return Err(format!("JIT symbol {index} has start >= end"));
-            }
-            if let Some(before) = index.checked_sub(1).map(|i| &self.jit_symbols[i])
-                && (before.pid, before.end) > (symbol.pid, symbol.start)
-            {
-                return Err(format!(
-                    "JIT symbol {index} is not after the one before it in pid and address"
-                ));
-            }
-        }
-        for (index, calls) in self.syscall_calls.iter().enumerate() {
-            if calls.latency.iter().sum::<u64>() != calls.calls {
-                return Err(format!(
-                    "syscall calls {index} has {} calls, but {} by latency",
-                    calls.calls,
-                    calls.latency.iter().sum::<u64>()
-                ));
-            }
-        }
-        for (index, region) in self.regions.iter().enumerate() {
-            if region.start >= region.end {
-                return Err(format!("memory region {index} has start >= end"));
-            }
-            if let Some(unmapped) = region.unmapped_ns
-                && unmapped < region.time_ns.unwrap_or(0)
-            {
-                return Err(format!(
-                    "memory region {index} was unmapped before it was mapped"
-                ));
-            }
-        }
-        if let Some(index) = self
-            .region_memory
-            .windows(2)
-            .position(|pair| pair[0].time_ns > pair[1].time_ns)
-        {
-            return Err(format!(
-                "region memory reading {} comes before the one before it",
-                index + 1
-            ));
-        }
-        if let Some(index) = self
-            .memory
-            .windows(2)
-            .position(|pair| pair[0].time_ns > pair[1].time_ns)
-        {
-            return Err(format!(
-                "memory reading {} comes before the one before it",
-                index + 1
-            ));
-        }
-        Ok(())
+    /// Why the tables break the format, if they do: a row refers to one
+    /// that is not there, covers no range or no time, is out of the order
+    /// its table keeps, or has parts that do not add up.
+    fn validate(&self) -> Result<(), String> {
+        check_rows(&self.threads, self)?;
+        check_rows(&self.thread_names, self)?;
+        check_rows(&self.mappings, self)?;
+        check_rows(&self.frames, self)?;
+        check_rows(&self.stacks, self)?;
+        check_rows(&self.samples, self)?;
+        check_rows(&self.page_faults, self)?;
+        check_rows(&self.off_cpu, self)?;
+        check_rows(&self.kernel_symbols, self)?;
+        check_rows(&self.system_symbols, self)?;
+        check_rows(&self.jit_symbols, self)?;
+        check_rows(&self.interpreted_code, self)?;
+        check_rows(&self.syscall_calls, self)?;
+        check_rows(&self.regions, self)?;
+        check_rows(&self.region_memory, self)?;
+        check_rows(&self.memory, self)
     }
 }
 
@@ -1269,211 +1573,6 @@ pub fn read_manifest(dir: &Path) -> Result<Manifest> {
     serde_json::from_slice(&text).map_err(Error::manifest("parsing", &path))
 }
 
-fn read_threads(dir: &Path) -> Result<Vec<Thread>> {
-    let table = Table::read(&dir.join(THREADS))?;
-    let pid = table.u32("pid")?;
-    let tid = table.u32("tid")?;
-    let parent_pid = table.optional_u32("parent_pid")?;
-    let parent_tid = table.optional_u32("parent_tid")?;
-    let start_ns = table.optional_u64("start_ns")?;
-    let end_ns = table.optional_u64("end_ns")?;
-    let main = table.added_bool("main")?;
-    Ok((0..table.len())
-        .map(|i| Thread {
-            pid: pid[i],
-            tid: tid[i],
-            parent_pid: parent_pid[i],
-            parent_tid: parent_tid[i],
-            start_ns: start_ns[i],
-            end_ns: end_ns[i],
-            // Recordings from before the column are of Linux.
-            main: main[i].unwrap_or(pid[i] == tid[i]),
-        })
-        .collect())
-}
-
-fn read_thread_names(dir: &Path) -> Result<Vec<ThreadName>> {
-    let table = Table::read(&dir.join(THREAD_NAMES))?;
-    let pid = table.u32("pid")?;
-    let tid = table.u32("tid")?;
-    let time_ns = table.optional_u64("time_ns")?;
-    let mut name = table.string("name")?;
-    Ok((0..table.len())
-        .map(|i| ThreadName {
-            pid: pid[i],
-            tid: tid[i],
-            time_ns: time_ns[i],
-            name: std::mem::take(&mut name[i]),
-        })
-        .collect())
-}
-
-fn read_mappings(dir: &Path) -> Result<Vec<Mapping>> {
-    let table = Table::read(&dir.join(MAPPINGS))?;
-    check_ids(&table, "mapping_id")?;
-    let pid = table.optional_u32("pid")?;
-    let start = table.u64("start")?;
-    let end = table.u64("end")?;
-    let file_offset = table.u64("file_offset")?;
-    let mut path = table.string("path")?;
-    let mut build_id = table.optional_string("build_id")?;
-    let time_ns = table.optional_u64("time_ns")?;
-    Ok((0..table.len())
-        .map(|i| Mapping {
-            pid: pid[i],
-            start: start[i],
-            end: end[i],
-            file_offset: file_offset[i],
-            path: std::mem::take(&mut path[i]),
-            build_id: build_id[i].take(),
-            time_ns: time_ns[i],
-        })
-        .collect())
-}
-
-fn read_frames(dir: &Path) -> Result<Vec<Frame>> {
-    let table = Table::read(&dir.join(FRAMES))?;
-    check_ids(&table, "frame_id")?;
-    let origin = table.string("origin")?;
-    let address = table.u64("address")?;
-    let mapping = table.optional_u32("mapping_id")?;
-    let file_offset = table.optional_u64("file_offset")?;
-    let return_address = table.bool("return_address")?;
-    let code = table.optional_u32("code_id")?;
-    let line = table.optional_u32("line")?;
-    (0..table.len())
-        .map(|i| {
-            Ok(Frame {
-                origin: Origin::parse(&origin[i]).map_err(|reason| table.invalid(reason))?,
-                address: address[i],
-                mapping: mapping[i],
-                file_offset: file_offset[i],
-                return_address: return_address[i],
-                interpreted: code[i].map(|code| Interpreted {
-                    code,
-                    line: line[i],
-                }),
-            })
-        })
-        .collect()
-}
-
-fn read_stacks(dir: &Path) -> Result<Vec<Vec<u32>>> {
-    let table = Table::read(&dir.join(STACKS))?;
-    check_ids(&table, "stack_id")?;
-    table.u32_lists("frame_ids")
-}
-
-fn read_samples(dir: &Path) -> Result<Vec<Sample>> {
-    let table = Table::read(&dir.join(SAMPLES))?;
-    let time_ns = table.u64("time_ns")?;
-    let pid = table.u32("pid")?;
-    let tid = table.u32("tid")?;
-    let cpu = table.optional_u32("cpu")?;
-    let mode = table.string("mode")?;
-    let stack = table.optional_u32("stack_id")?;
-    let cpu_ns = table.u64("cpu_ns")?;
-    (0..table.len())
-        .map(|i| {
-            Ok(Sample {
-                time_ns: time_ns[i],
-                pid: pid[i],
-                tid: tid[i],
-                cpu: cpu[i],
-                mode: Mode::parse(&mode[i]).map_err(|reason| table.invalid(reason))?,
-                stack: stack[i],
-                cpu_ns: cpu_ns[i],
-            })
-        })
-        .collect()
-}
-
-fn read_page_faults(dir: &Path) -> Result<Vec<FaultSample>> {
-    let table = Table::read(&dir.join(PAGE_FAULTS))?;
-    let time_ns = table.u64("time_ns")?;
-    let pid = table.u32("pid")?;
-    let tid = table.u32("tid")?;
-    let cpu = table.optional_u32("cpu")?;
-    let mode = table.string("mode")?;
-    let stack = table.u32("stack_id")?;
-    let faults = table.u64("faults")?;
-    let address = table.u64("address")?;
-    (0..table.len())
-        .map(|i| {
-            Ok(FaultSample {
-                time_ns: time_ns[i],
-                pid: pid[i],
-                tid: tid[i],
-                cpu: cpu[i],
-                mode: Mode::parse(&mode[i]).map_err(|reason| table.invalid(reason))?,
-                stack: stack[i],
-                faults: faults[i],
-                address: address[i],
-            })
-        })
-        .collect()
-}
-
-fn read_off_cpu(dir: &Path) -> Result<Vec<OffCPUInterval>> {
-    let table = Table::read(&dir.join(OFF_CPU))?;
-    let start_ns = table.u64("start_ns")?;
-    let end_ns = table.u64("end_ns")?;
-    let pid = table.u32("pid")?;
-    let tid = table.u32("tid")?;
-    let state = table.string("state")?;
-    let stack = table.optional_u32("stack_id")?;
-    let woken_ns = table.added_u64("woken_ns")?;
-    let woken_by = table.added_string("woken_by")?;
-    let waker_pid = table.added_u32("waker_pid")?;
-    let waker_tid = table.added_u32("waker_tid")?;
-    let waker_name = table.added_string("waker_name")?;
-    let waker_stack = table.added_u32("waker_stack_id")?;
-    (0..table.len())
-        .map(|i| {
-            let waker = match (woken_by[i].as_deref(), waker_pid[i], waker_tid[i]) {
-                (None, ..) => None,
-                (Some("thread"), Some(pid), Some(tid)) => Some(Waker::Thread {
-                    pid,
-                    tid,
-                    name: waker_name[i].clone().unwrap_or_default(),
-                }),
-                (Some("interrupt"), None, None) => Some(Waker::Interrupt),
-                (Some(by), ..) => {
-                    return Err(
-                        table.invalid(format!("woken by {by:?}, with waker ids that don't fit"))
-                    );
-                }
-            };
-            let wakeup = match (woken_ns[i], waker) {
-                (Some(time_ns), Some(waker)) => Some(Wakeup {
-                    time_ns,
-                    waker,
-                    stack: waker_stack[i],
-                }),
-                (None, None) => None,
-                _ => return Err(table.invalid("woken_ns and woken_by must be set together")),
-            };
-            Ok(OffCPUInterval {
-                start_ns: start_ns[i],
-                end_ns: end_ns[i],
-                pid: pid[i],
-                tid: tid[i],
-                state: ThreadState::parse(&state[i]).map_err(|reason| table.invalid(reason))?,
-                stack: stack[i],
-                wakeup,
-            })
-        })
-        .collect()
-}
-
-/// The thread that woke `interval`, and its name.
-fn waker(interval: &OffCPUInterval) -> Option<(u32, u32, &str)> {
-    match &interval.wakeup.as_ref()?.waker {
-        Waker::Thread { pid, tid, name } => Some((*pid, *tid, name.as_str())),
-        Waker::Interrupt => None,
-    }
-}
-
 /// The tag and name of a BPF program, from its kernel symbol
 /// `bpf_prog_<tag>` or `bpf_prog_<tag>_<name>`. The name tells apart
 /// functions with the same instructions.
@@ -1485,198 +1584,6 @@ pub(crate) fn bpf_program(name: &str) -> Option<&str> {
     tagged.then_some(program)
 }
 
-fn read_kernel_symbols(dir: &Path) -> Result<Vec<KernelSymbol>> {
-    let table = Table::read(&dir.join(KERNEL_SYMBOLS))?;
-    let start = table.u64("start")?;
-    let end = table.u64("end")?;
-    let mut name = table.string("name")?;
-    let mut module = table.optional_string("module")?;
-    Ok((0..table.len())
-        .map(|i| KernelSymbol {
-            start: start[i],
-            end: end[i],
-            name: std::mem::take(&mut name[i]),
-            module: module[i].take(),
-        })
-        .collect())
-}
-
-fn read_jit_symbols(dir: &Path) -> Result<Vec<JitSymbol>> {
-    let table = Table::read(&dir.join(JIT_SYMBOLS))?;
-    let pid = table.u32("pid")?;
-    let start = table.u64("start")?;
-    let end = table.u64("end")?;
-    let mut name = table.string("name")?;
-    Ok((0..table.len())
-        .map(|i| JitSymbol {
-            pid: pid[i],
-            start: start[i],
-            end: end[i],
-            name: std::mem::take(&mut name[i]),
-        })
-        .collect())
-}
-
-fn read_interpreted_code(dir: &Path) -> Result<Vec<InterpretedCode>> {
-    let table = Table::read(&dir.join(INTERPRETED_CODE))?;
-    check_ids(&table, "code_id")?;
-    let pid = table.u32("pid")?;
-    let mut runtime = table.string("runtime")?;
-    let address = table.u64("address")?;
-    let mut name = table.optional_string("name")?;
-    let mut file = table.optional_string("file")?;
-    let first_line = table.optional_u32("first_line")?;
-    let first_column = table.optional_u32("first_column")?;
-    Ok((0..table.len())
-        .map(|i| InterpretedCode {
-            pid: pid[i],
-            runtime: std::mem::take(&mut runtime[i]),
-            address: address[i],
-            name: name[i].take(),
-            file: file[i].take(),
-            first_line: first_line[i],
-            first_column: first_column[i],
-        })
-        .collect())
-}
-
-fn read_syscall_calls(dir: &Path) -> Result<Vec<SyscallCalls>> {
-    let table = Table::read(&dir.join(SYSCALL_CALLS))?;
-    let pid = table.u32("pid")?;
-    let tid = table.u32("tid")?;
-    let mut thread_name = table.added_string("thread_name")?;
-    let number = table.u32("number")?;
-    let mut name = table.optional_string("name")?;
-    let interval_start_ns = table.added_u64("interval_start_ns")?;
-    let calls = table.u64("calls")?;
-    let time_ns = table.u64("time_ns")?;
-    let mut latency = table.u64_lists("latency")?;
-    let unfinished_ns = table.optional_u64("unfinished_ns")?;
-    Ok((0..table.len())
-        .map(|i| SyscallCalls {
-            pid: pid[i],
-            tid: tid[i],
-            thread_name: thread_name[i].take(),
-            number: number[i],
-            name: name[i].take(),
-            interval_start_ns: interval_start_ns[i],
-            calls: calls[i],
-            time_ns: time_ns[i],
-            latency: std::mem::take(&mut latency[i]),
-            unfinished_ns: unfinished_ns[i],
-        })
-        .collect())
-}
-
-fn read_memory(dir: &Path) -> Result<Vec<MemoryReading>> {
-    let table = Table::read(&dir.join(MEMORY))?;
-    let time_ns = table.u64("time_ns")?;
-    let pid = table.u32("pid")?;
-    let rss_anon_bytes = table.u64("rss_anon_bytes")?;
-    let rss_file_bytes = table.u64("rss_file_bytes")?;
-    let rss_shmem_bytes = table.u64("rss_shmem_bytes")?;
-    let swap_bytes = table.u64("swap_bytes")?;
-    let peak_rss_bytes = table.u64("peak_rss_bytes")?;
-    let footprint_bytes = table.added_u64("footprint_bytes")?;
-    Ok((0..table.len())
-        .map(|i| MemoryReading {
-            time_ns: time_ns[i],
-            pid: pid[i],
-            rss_anon_bytes: rss_anon_bytes[i],
-            rss_file_bytes: rss_file_bytes[i],
-            rss_shmem_bytes: rss_shmem_bytes[i],
-            swap_bytes: swap_bytes[i],
-            peak_rss_bytes: peak_rss_bytes[i],
-            footprint_bytes: footprint_bytes[i],
-        })
-        .collect())
-}
-
-fn read_regions(dir: &Path) -> Result<Vec<MemoryRegion>> {
-    let table = Table::read(&dir.join(REGIONS))?;
-    let pid = table.u32("pid")?;
-    let start = table.u64("start")?;
-    let end = table.u64("end")?;
-    let mut permissions = table.string("permissions")?;
-    let file_offset = table.u64("file_offset")?;
-    let mut path = table.optional_string("path")?;
-    let kind = table.string("kind")?;
-    let time_ns = table.optional_u64("time_ns")?;
-    let unmapped_ns = table.optional_u64("unmapped_ns")?;
-    (0..table.len())
-        .map(|i| {
-            Ok(MemoryRegion {
-                pid: pid[i],
-                start: start[i],
-                end: end[i],
-                permissions: std::mem::take(&mut permissions[i]),
-                file_offset: file_offset[i],
-                path: path[i].take(),
-                kind: RegionKind::parse(&kind[i]).map_err(|reason| table.invalid(reason))?,
-                time_ns: time_ns[i],
-                unmapped_ns: unmapped_ns[i],
-            })
-        })
-        .collect()
-}
-
-/// Recordings from before the table have none.
-fn read_system_symbols(dir: &Path) -> Result<Vec<SystemSymbol>> {
-    let path = dir.join(SYSTEM_SYMBOLS);
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let table = Table::read(&path)?;
-    let mut path = table.string("path")?;
-    let mut build_id = table.optional_string("build_id")?;
-    let start = table.u64("start")?;
-    let end = table.u64("end")?;
-    let mut name = table.optional_string("name")?;
-    Ok((0..table.len())
-        .map(|i| SystemSymbol {
-            path: std::mem::take(&mut path[i]),
-            build_id: build_id[i].take(),
-            start: start[i],
-            end: end[i],
-            name: name[i].take(),
-        })
-        .collect())
-}
-
-fn read_region_memory(dir: &Path) -> Result<Vec<RegionMemory>> {
-    let table = Table::read(&dir.join(REGION_MEMORY))?;
-    let time_ns = table.u64("time_ns")?;
-    let pid = table.u32("pid")?;
-    let kind = table.string("kind")?;
-    let mut name = table.optional_string("name")?;
-    let rss_bytes = table.u64("rss_bytes")?;
-    let swap_bytes = table.u64("swap_bytes")?;
-    (0..table.len())
-        .map(|i| {
-            Ok(RegionMemory {
-                time_ns: time_ns[i],
-                pid: pid[i],
-                kind: RegionKind::parse(&kind[i]).map_err(|reason| table.invalid(reason))?,
-                name: name[i].take(),
-                rss_bytes: rss_bytes[i],
-                swap_bytes: swap_bytes[i],
-            })
-        })
-        .collect()
-}
-
-fn ids(len: usize) -> Vec<u32> {
-    (0..len as u32).collect()
-}
-
-fn check_ids(table: &Table, column: &str) -> Result<()> {
-    let ids = table.u32(column)?;
-    if ids.iter().enumerate().any(|(i, &id)| id as usize != i) {
-        return Err(table.invalid(format!("{column} must count up from 0 in row order")));
-    }
-    Ok(())
-}
-
 fn check_id(kind: &str, index: usize, target: &str, id: u32, len: usize) -> Result<(), String> {
     if id as usize >= len {
         return Err(format!(
@@ -1684,4 +1591,43 @@ fn check_id(kind: &str, index: usize, target: &str, id: u32, len: usize) -> Resu
         ));
     }
     Ok(())
+}
+
+/// Checks ranges that are looked up by address, which `name` says the kind
+/// of: each covers addresses, and they are sorted by their key, start and
+/// end, as `place` gives them, without overlap under one key. `unsorted`
+/// is what one that breaks the order is said to do.
+fn check_ranges<'a, T, K: PartialOrd>(
+    name: &str,
+    ranges: &'a [T],
+    place: impl Fn(&'a T) -> (K, u64, u64),
+    unsorted: &str,
+) -> Result<(), String> {
+    let mut before: Option<(K, u64)> = None;
+    for (index, range) in ranges.iter().enumerate() {
+        let (key, start, end) = place(range);
+        if start >= end {
+            return Err(format!("{name} {index} has start >= end"));
+        }
+        let from = (key, start);
+        if before.is_some_and(|before| before > from) {
+            return Err(format!("{name} {index} {unsorted}"));
+        }
+        before = Some((from.0, end));
+    }
+    Ok(())
+}
+
+/// Checks that readings, which `name` says the kind of, are sorted by time.
+fn check_times<T>(name: &str, readings: &[T], time_ns: impl Fn(&T) -> u64) -> Result<(), String> {
+    match readings
+        .windows(2)
+        .position(|pair| time_ns(&pair[0]) > time_ns(&pair[1]))
+    {
+        Some(before) => Err(format!(
+            "{name} {} comes before the one before it",
+            before + 1
+        )),
+        None => Ok(()),
+    }
 }

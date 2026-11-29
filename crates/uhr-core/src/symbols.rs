@@ -1056,27 +1056,19 @@ impl Symbols {
     /// never sees a half-written file.
     fn write(&self, dir: &Path) -> Result<(), recording::Error> {
         let names_partial = dir.join(format!("{NAMES}.partial"));
+        let names = || self.names.iter().map(Option::as_ref);
         table::write(
             &names_partial,
             vec![
-                Column::u32("frame_id", (0..self.names.len() as u32).collect()),
-                Column::optional_u32("function_address", self.function_addresses.clone()),
-                Column::optional_string(
-                    "function",
-                    self.names
-                        .iter()
-                        .map(|n| n.as_ref().and_then(FrameName::symbol))
-                        .collect(),
-                ),
+                Column::ids("frame_id", self.names.len()),
+                Column::optional_u32("function_address", self.function_addresses.iter().copied()),
+                Column::optional_string("function", names().map(|n| n?.symbol())),
                 Column::optional_string(
                     "placeholder",
-                    self.names
-                        .iter()
-                        .map(|n| match n {
-                            Some(FrameName::Placeholder(name)) => Some(name.as_str()),
-                            _ => None,
-                        })
-                        .collect(),
+                    names().map(|n| match n {
+                        Some(FrameName::Placeholder(name)) => Some(name.as_str()),
+                        _ => None,
+                    }),
                 ),
             ],
         )?;
@@ -1085,19 +1077,10 @@ impl Symbols {
         table::write(
             &sources_partial,
             vec![
-                Column::string("path", sources.iter().map(|s| s.path.as_str()).collect()),
-                Column::optional_string(
-                    "build_id",
-                    sources.iter().map(|s| s.build_id.as_deref()).collect(),
-                ),
-                Column::string(
-                    "status",
-                    sources.iter().map(|s| s.status.as_str()).collect(),
-                ),
-                Column::optional_string(
-                    "detail",
-                    sources.iter().map(|s| s.detail.as_deref()).collect(),
-                ),
+                Column::string("path", sources.iter().map(|s| s.path.as_str())),
+                Column::optional_string("build_id", sources.iter().map(|s| s.build_id.as_deref())),
+                Column::string("status", sources.iter().map(|s| s.status.as_str())),
+                Column::optional_string("detail", sources.iter().map(|s| s.detail.as_deref())),
             ],
         )?;
         let inline_partial = dir.join(format!("{INLINE}.partial"));
@@ -1110,25 +1093,19 @@ impl Symbols {
         table::write(
             &inline_partial,
             vec![
-                Column::u32("frame_id", rows().map(|(frame, _)| frame as u32).collect()),
-                Column::u32(
-                    "depth",
-                    rows().map(|(_, (depth, _))| depth as u32).collect(),
-                ),
+                Column::u32("frame_id", rows().map(|(frame, _)| frame as u32)),
+                Column::u32("depth", rows().map(|(_, (depth, _))| depth as u32)),
                 Column::optional_string(
                     "function",
-                    rows().map(|(_, (_, f))| f.function.as_deref()).collect(),
+                    rows().map(|(_, (_, f))| f.function.as_deref()),
                 ),
-                Column::optional_string(
-                    "file",
-                    rows().map(|(_, (_, f))| f.file.as_deref()).collect(),
-                ),
-                Column::optional_u32("line", rows().map(|(_, (_, f))| f.line).collect()),
+                Column::optional_string("file", rows().map(|(_, (_, f))| f.file.as_deref())),
+                Column::optional_u32("line", rows().map(|(_, (_, f))| f.line)),
                 Column::optional_string(
                     "decl_file",
-                    rows().map(|(_, (_, f))| f.decl_file.as_deref()).collect(),
+                    rows().map(|(_, (_, f))| f.decl_file.as_deref()),
                 ),
-                Column::optional_u32("decl_line", rows().map(|(_, (_, f))| f.decl_line).collect()),
+                Column::optional_u32("decl_line", rows().map(|(_, (_, f))| f.decl_line)),
             ],
         )?;
         let inline = dir.join(INLINE);
