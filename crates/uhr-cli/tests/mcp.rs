@@ -148,66 +148,64 @@ fn unsymbolized(name: &str) -> PathBuf {
         time_ns: None,
         name: name.into(),
     };
-    let recording = Recording {
-        manifest: Manifest {
-            format_version: FORMAT_VERSION,
-            platform: Platform {
+    let manifest = Manifest {
+        start_ns: Some(0),
+        end_ns: Some(10 * MS),
+        streams: vec![Stream {
+            id: "perf".into(),
+            collector: Collector::Perf {
+                version: "6.8".into(),
+                sampling: Some(Sampling {
+                    event: "cpu-clock".into(),
+                    frequency_hz: 1000,
+                    requested_frequency_hz: 1000,
+                }),
+                page_faults: None,
+                context_switches: true,
+            },
+            signals: vec![
+                Signal::UserCPUSamples,
+                Signal::UserStacks,
+                Signal::KernelCPUSamples,
+                Signal::KernelStacks,
+                Signal::OffCPUTime,
+                Signal::OffCPUStacks,
+            ],
+            missing_signals: Vec::new(),
+            coverage: StreamCoverage {
+                lost_events: 0,
+                stacks: Some(StackCoverage {
+                    unwinding: Unwinding::FramePointers,
+                    stack_copy_bytes: None,
+                    samples: 3,
+                    page_fault_samples: None,
+                    off_cpu_intervals: Some(1),
+                    throttle_events: Some(0),
+                    max_stack_depth: 127,
+                    stacks_at_stack_limit: 0,
+                    stacks_cut_at_stack_copy: None,
+                    stacks_not_unwound: None,
+                    interpreters: Vec::new(),
+                }),
+                overhead_ns: None,
+                known_biases: vec!["Samples can land a few instructions late.".into()],
+            },
+        }],
+        ..Manifest::new(
+            Platform {
                 os: "linux".into(),
                 arch: "x86_64".into(),
             },
-            target: Target {
+            Target {
                 command: vec!["app".into()],
                 launched: true,
                 runtime_support: Some(Vec::new()),
                 exit: Some(Exit::Code(0)),
             },
-            clock: Clock::Monotonic,
-            start_ns: Some(0),
-            end_ns: Some(10 * MS),
-            wall_clock: None,
-            streams: vec![Stream {
-                id: "perf".into(),
-                collector: Collector::Perf {
-                    version: "6.8".into(),
-                    sampling: Some(Sampling {
-                        event: "cpu-clock".into(),
-                        frequency_hz: 1000,
-                        requested_frequency_hz: 1000,
-                    }),
-                    page_faults: None,
-                    context_switches: true,
-                },
-                signals: vec![
-                    Signal::UserCPUSamples,
-                    Signal::UserStacks,
-                    Signal::KernelCPUSamples,
-                    Signal::KernelStacks,
-                    Signal::OffCPUTime,
-                    Signal::OffCPUStacks,
-                ],
-                missing_signals: Vec::new(),
-                coverage: StreamCoverage {
-                    lost_events: 0,
-                    stacks: Some(StackCoverage {
-                        unwinding: Unwinding::FramePointers,
-                        stack_copy_bytes: None,
-                        samples: 3,
-                        page_fault_samples: None,
-                        off_cpu_intervals: Some(1),
-                        throttle_events: Some(0),
-                        max_stack_depth: 127,
-                        stacks_at_stack_limit: 0,
-                        stacks_cut_at_stack_copy: None,
-                        stacks_not_unwound: None,
-                        interpreters: Vec::new(),
-                    }),
-                    overhead_ns: None,
-                    known_biases: vec!["Samples can land a few instructions late.".into()],
-                },
-            }],
-            missing_signals: Vec::new(),
-            kernel_symbols: KernelSymbols::Saved,
-        },
+            KernelSymbols::Saved,
+        )
+    };
+    let recording = Recording {
         threads: vec![thread(1), thread(2)],
         thread_names: vec![thread_name(1, "app"), thread_name(2, "worker")],
         mappings: vec![Mapping {
@@ -231,7 +229,6 @@ fn unsymbolized(name: &str) -> PathBuf {
             .collect(),
         stacks: vec![vec![0, 2], vec![1, 2], vec![2]],
         samples: vec![sample(1, 1, 0, 6), sample(1, 7, 1, 3), sample(2, 1, 2, 1)],
-        page_faults: Vec::new(),
         off_cpu: vec![OffCPUInterval {
             start_ns: 2 * MS,
             end_ns: 8 * MS,
@@ -241,7 +238,6 @@ fn unsymbolized(name: &str) -> PathBuf {
             stack: Some(2),
             wakeup: None,
         }],
-        kernel_symbols: Vec::new(),
         jit_symbols: functions
             .iter()
             .enumerate()
@@ -252,12 +248,7 @@ fn unsymbolized(name: &str) -> PathBuf {
                 name: (*name).into(),
             })
             .collect(),
-        interpreted_code: Vec::new(),
-        syscall_calls: Vec::new(),
-        memory: Vec::new(),
-        regions: Vec::new(),
-        region_memory: Vec::new(),
-        system_symbols: Vec::new(),
+        ..Recording::new(manifest)
     };
     recording.write(&dir).unwrap();
     dir

@@ -76,29 +76,24 @@ fn recording() -> Recording {
             cpu_ns,
         })
         .collect();
-    Recording {
-        manifest: Manifest {
-            format_version: FORMAT_VERSION,
-            platform: Platform {
+    let manifest = Manifest {
+        start_ns: Some(0),
+        end_ns: Some(10),
+        ..Manifest::new(
+            Platform {
                 os: "linux".into(),
                 arch: "x86_64".into(),
             },
-            target: Target {
+            Target {
                 command: vec!["app".into()],
                 launched: true,
                 runtime_support: Some(Vec::new()),
                 exit: None,
             },
-            clock: Clock::Monotonic,
-            start_ns: Some(0),
-            end_ns: Some(10),
-            wall_clock: None,
-            streams: Vec::new(),
-            missing_signals: Vec::new(),
-            kernel_symbols: KernelSymbols::Saved,
-        },
-        threads: Vec::new(),
-        thread_names: Vec::new(),
+            KernelSymbols::Saved,
+        )
+    };
+    Recording {
         mappings: vec![Mapping {
             pid: Some(1),
             start: 0,
@@ -111,16 +106,7 @@ fn recording() -> Recording {
         frames,
         stacks: stacks.into_iter().map(|(stack, _)| stack).collect(),
         samples,
-        page_faults: Vec::new(),
-        off_cpu: Vec::new(),
-        kernel_symbols: Vec::new(),
-        jit_symbols: Vec::new(),
-        interpreted_code: Vec::new(),
-        syscall_calls: Vec::new(),
-        memory: Vec::new(),
-        regions: Vec::new(),
-        region_memory: Vec::new(),
-        system_symbols: Vec::new(),
+        ..Recording::new(manifest)
     }
 }
 

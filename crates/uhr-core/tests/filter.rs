@@ -27,34 +27,29 @@ fn name(tid: u32, time_ns: Option<u64>, name: &str) -> ThreadName {
 /// Each sample has a distinct power of two as its CPU time, so the total
 /// says which samples passed.
 fn recording() -> Recording {
-    Recording {
-        manifest: Manifest {
-            format_version: FORMAT_VERSION,
-            platform: Platform {
+    let manifest = Manifest {
+        start_ns: Some(1_000),
+        end_ns: Some(3_000),
+        ..Manifest::new(
+            Platform {
                 os: "linux".into(),
                 arch: "x86_64".into(),
             },
-            target: Target {
+            Target {
                 command: vec!["app".into()],
                 launched: true,
                 runtime_support: Some(Vec::new()),
                 exit: None,
             },
-            clock: Clock::Monotonic,
-            start_ns: Some(1_000),
-            end_ns: Some(3_000),
-            wall_clock: None,
-            streams: Vec::new(),
-            missing_signals: Vec::new(),
-            kernel_symbols: KernelSymbols::Saved,
-        },
-        threads: Vec::new(),
+            KernelSymbols::Saved,
+        )
+    };
+    Recording {
         thread_names: vec![
             name(1, None, "app"),
             name(2, Some(1_050), "app"),
             name(2, Some(1_200), "worker-1"),
         ],
-        mappings: Vec::new(),
         frames: vec![Frame {
             origin: Origin::Unresolved,
             address: 0x10,
@@ -71,16 +66,7 @@ fn recording() -> Recording {
             sample(2, 3, 3_000, Mode::Kernel, 8),
             sample(1, 2, 2_000, Mode::User, 16),
         ],
-        page_faults: Vec::new(),
-        off_cpu: Vec::new(),
-        kernel_symbols: Vec::new(),
-        jit_symbols: Vec::new(),
-        interpreted_code: Vec::new(),
-        syscall_calls: Vec::new(),
-        memory: Vec::new(),
-        regions: Vec::new(),
-        region_memory: Vec::new(),
-        system_symbols: Vec::new(),
+        ..Recording::new(manifest)
     }
 }
 

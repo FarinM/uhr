@@ -19,10 +19,9 @@ use tracing::{info, warn};
 use uhr_core::interrupts::Interrupts;
 use uhr_core::recording::staging::{self, Staging};
 use uhr_core::recording::{
-    self, Clock, ClockReading, Collector, Exit, FORMAT_VERSION, Frame, Interner, KernelSymbols,
-    MAX_FREQUENCY_HZ, Manifest, Mapping, MemoryReading, MissingSignal, Origin, Platform, Recording,
-    Sampling, Signal, StackCoverage, Stream, StreamCoverage, Thread, ThreadName, Unwinding,
-    WallClock,
+    self, ClockReading, Collector, Exit, Frame, Interner, KernelSymbols, MAX_FREQUENCY_HZ,
+    Manifest, Mapping, MemoryReading, MissingSignal, Origin, Platform, Recording, Sampling, Signal,
+    StackCoverage, Stream, StreamCoverage, Thread, ThreadName, Unwinding, WallClock,
 };
 use uhr_core::runtimes::stacks::Interpreters;
 use uhr_core::symbols;
@@ -1451,48 +1450,39 @@ impl Captured {
                 },
             });
         }
+        let platform = Platform {
+            os: env::consts::OS.into(),
+            arch: env::consts::ARCH.into(),
+        };
+        let target = recording::Target {
+            command: self.command,
+            launched: self.launched,
+            // uhr sets none of the variables that have runtimes name the
+            // code they compile, as their perf maps are for Linux.
+            runtime_support: self.launched.then(Vec::new),
+            exit: self.exit,
+        };
+        let kernel_symbols = KernelSymbols::Unavailable {
+            reason: "macOS keeps the kernel's symbols from other processes".into(),
+        };
+        let manifest = Manifest {
+            start_ns: self.start_ns,
+            end_ns: self.end_ns,
+            wall_clock: Some(wall_clock),
+            streams,
+            ..Manifest::new(platform, target, kernel_symbols)
+        };
         let recording = Recording {
-            manifest: Manifest {
-                format_version: FORMAT_VERSION,
-                platform: Platform {
-                    os: env::consts::OS.into(),
-                    arch: env::consts::ARCH.into(),
-                },
-                target: recording::Target {
-                    command: self.command,
-                    launched: self.launched,
-                    // uhr sets none of the variables that have runtimes
-                    // name the code they compile, as their perf maps are
-                    // for Linux.
-                    runtime_support: self.launched.then(Vec::new),
-                    exit: self.exit,
-                },
-                clock: Clock::Monotonic,
-                start_ns: self.start_ns,
-                end_ns: self.end_ns,
-                wall_clock: Some(wall_clock),
-                streams,
-                missing_signals: Vec::new(),
-                kernel_symbols: KernelSymbols::Unavailable {
-                    reason: "macOS keeps the kernel's symbols from other processes".into(),
-                },
-            },
             threads,
             thread_names,
             mappings,
             frames: frames.into_rows(),
             stacks: stacks.into_rows(),
             samples,
-            page_faults: Vec::new(),
             off_cpu,
-            kernel_symbols: Vec::new(),
-            jit_symbols: Vec::new(),
             interpreted_code: interpreted.code,
-            syscall_calls: Vec::new(),
             memory,
-            regions: Vec::new(),
-            region_memory: Vec::new(),
-            system_symbols: Vec::new(),
+            ..Recording::new(manifest)
         };
         (recording, system)
     }

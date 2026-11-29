@@ -24,6 +24,24 @@ pub struct Manifest {
     pub kernel_symbols: KernelSymbols,
 }
 
+impl Manifest {
+    /// Of this build's format, with no times and no streams yet.
+    pub fn new(platform: Platform, target: Target, kernel_symbols: KernelSymbols) -> Self {
+        Self {
+            format_version: FORMAT_VERSION,
+            platform,
+            target,
+            clock: Clock::Monotonic,
+            start_ns: None,
+            end_ns: None,
+            wall_clock: None,
+            streams: Vec::new(),
+            missing_signals: Vec::new(),
+            kernel_symbols,
+        }
+    }
+}
+
 /// The system the target ran on, which says how to read what was recorded,
 /// such as the names of its kernel's functions. As Rust names them: `linux`
 /// and `x86_64`, for one.

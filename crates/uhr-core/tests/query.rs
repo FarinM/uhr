@@ -40,29 +40,20 @@ fn sample(stack: u32, cpu_ns: u64) -> Sample {
 /// Frames: 0 = leaf, 1 = recurse, 2 = recurse (another address), 3 = main,
 /// 4 = a placeholder in the binary, 5 = kernel.
 fn recording() -> Recording {
-    Recording {
-        manifest: Manifest {
-            format_version: FORMAT_VERSION,
-            platform: Platform {
-                os: "linux".into(),
-                arch: "x86_64".into(),
-            },
-            target: Target {
-                command: vec!["app".into()],
-                launched: true,
-                runtime_support: Some(Vec::new()),
-                exit: None,
-            },
-            clock: Clock::Monotonic,
-            start_ns: None,
-            end_ns: None,
-            wall_clock: None,
-            streams: Vec::new(),
-            missing_signals: Vec::new(),
-            kernel_symbols: KernelSymbols::Saved,
+    let manifest = Manifest::new(
+        Platform {
+            os: "linux".into(),
+            arch: "x86_64".into(),
         },
-        threads: Vec::new(),
-        thread_names: Vec::new(),
+        Target {
+            command: vec!["app".into()],
+            launched: true,
+            runtime_support: Some(Vec::new()),
+            exit: None,
+        },
+        KernelSymbols::Saved,
+    );
+    Recording {
         mappings: vec![Mapping {
             pid: Some(1),
             start: 0,
@@ -82,16 +73,7 @@ fn recording() -> Recording {
         ],
         stacks: vec![vec![0, 1, 2, 3], vec![4, 3], vec![5, 3]],
         samples: vec![sample(0, 6), sample(0, 2), sample(1, 1), sample(2, 1)],
-        page_faults: Vec::new(),
-        off_cpu: Vec::new(),
-        kernel_symbols: Vec::new(),
-        jit_symbols: Vec::new(),
-        interpreted_code: Vec::new(),
-        syscall_calls: Vec::new(),
-        memory: Vec::new(),
-        regions: Vec::new(),
-        region_memory: Vec::new(),
-        system_symbols: Vec::new(),
+        ..Recording::new(manifest)
     }
 }
 

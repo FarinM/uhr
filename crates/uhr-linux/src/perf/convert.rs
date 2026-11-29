@@ -25,10 +25,10 @@ use crate::kallsyms::{self, Kallsyms};
 use crate::memory::Naming;
 use crate::procfs;
 use uhr_core::recording::{
-    Clock, Collector, Exit, FORMAT_VERSION, FaultSample, FaultSampling, Frame, Interner, KERNEL,
-    KernelSymbols, Manifest, Mapping, MemoryRegion, MissingSignal, Mode, OffCPUInterval, Origin,
-    Platform, Recording, RegionKind, Sample, Sampling, Signal, StackCoverage, Stream,
-    StreamCoverage, Target, Thread, ThreadName, ThreadState, Unwinding, Waker, Wakeup,
+    Collector, Exit, FaultSample, FaultSampling, Frame, Interner, KERNEL, KernelSymbols, Manifest,
+    Mapping, MemoryRegion, MissingSignal, Mode, OffCPUInterval, Origin, Platform, Recording,
+    RegionKind, Sample, Sampling, Signal, StackCoverage, Stream, StreamCoverage, Target, Thread,
+    ThreadName, ThreadState, Unwinding, Waker, Wakeup,
 };
 use uhr_core::runtimes::stacks;
 use uhr_core::runtimes::walker::Status;
@@ -502,27 +502,23 @@ pub(super) fn convert(input: Input) -> Result<(Recording, Option<EbpfStacks>)> {
             },
         ),
     };
+    let platform = Platform {
+        os: env::consts::OS.into(),
+        arch: env::consts::ARCH.into(),
+    };
+    let target = Target {
+        command: input.command.to_vec(),
+        launched: input.launched_pid.is_some(),
+        runtime_support: input.runtime_support,
+        exit: input.exit,
+    };
+    let manifest = Manifest {
+        start_ns: state.start_ns,
+        end_ns: state.end_ns,
+        streams: vec![stream],
+        ..Manifest::new(platform, target, saved)
+    };
     let recording = Recording {
-        manifest: Manifest {
-            format_version: FORMAT_VERSION,
-            platform: Platform {
-                os: env::consts::OS.into(),
-                arch: env::consts::ARCH.into(),
-            },
-            target: Target {
-                command: input.command.to_vec(),
-                launched: input.launched_pid.is_some(),
-                runtime_support: input.runtime_support,
-                exit: input.exit,
-            },
-            clock: Clock::Monotonic,
-            start_ns: state.start_ns,
-            end_ns: state.end_ns,
-            wall_clock: None,
-            streams: vec![stream],
-            missing_signals: Vec::new(),
-            kernel_symbols: saved,
-        },
         threads: state.take_threads(),
         thread_names: state.thread_names,
         mappings: state.mappings,
@@ -532,13 +528,9 @@ pub(super) fn convert(input: Input) -> Result<(Recording, Option<EbpfStacks>)> {
         page_faults: state.page_faults,
         off_cpu: state.off_cpu,
         kernel_symbols,
-        jit_symbols: Vec::new(),
         interpreted_code: state.interpreted.code,
-        syscall_calls: Vec::new(),
-        memory: Vec::new(),
         regions: state.regions,
-        region_memory: Vec::new(),
-        system_symbols: Vec::new(),
+        ..Recording::new(manifest)
     };
     Ok((recording, ebpf_stacks))
 }

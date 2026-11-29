@@ -15,35 +15,30 @@ fn recording(name: &str) -> (PathBuf, PathBuf) {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let rec = dir.join("rec");
-    Recording {
-        manifest: Manifest {
-            format_version: FORMAT_VERSION,
-            platform: Platform {
+    let manifest = Manifest {
+        start_ns: Some(1_000_000),
+        end_ns: Some(10_000_000),
+        ..Manifest::new(
+            Platform {
                 os: "linux".into(),
                 arch: "x86_64".into(),
             },
-            target: Target {
+            Target {
                 command: vec!["fixture".into()],
                 launched: true,
                 runtime_support: None,
                 exit: None,
             },
-            clock: Clock::Monotonic,
-            start_ns: Some(1_000_000),
-            end_ns: Some(10_000_000),
-            wall_clock: None,
-            streams: Vec::new(),
-            missing_signals: Vec::new(),
-            kernel_symbols: KernelSymbols::Saved,
-        },
-        threads: Vec::new(),
+            KernelSymbols::Saved,
+        )
+    };
+    Recording {
         thread_names: vec![ThreadName {
             pid: 1,
             tid: 2,
             time_ns: None,
             name: "worker".into(),
         }],
-        mappings: Vec::new(),
         frames: vec![Frame {
             origin: Origin::Unresolved,
             address: 0x123,
@@ -73,16 +68,7 @@ fn recording(name: &str) -> (PathBuf, PathBuf) {
                 cpu_ns: 987_654,
             },
         ],
-        page_faults: Vec::new(),
-        off_cpu: Vec::new(),
-        kernel_symbols: Vec::new(),
-        jit_symbols: Vec::new(),
-        interpreted_code: Vec::new(),
-        syscall_calls: Vec::new(),
-        memory: Vec::new(),
-        regions: Vec::new(),
-        region_memory: Vec::new(),
-        system_symbols: Vec::new(),
+        ..Recording::new(manifest)
     }
     .write(&rec)
     .unwrap();

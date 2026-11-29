@@ -12,18 +12,6 @@ fn utc(text: &str) -> i64 {
 fn manifest() -> Manifest {
     let noon = utc("2026-11-06T12:00:00Z");
     Manifest {
-        format_version: FORMAT_VERSION,
-        platform: Platform {
-            os: "linux".into(),
-            arch: "x86_64".into(),
-        },
-        target: Target {
-            command: vec!["app".into()],
-            launched: true,
-            runtime_support: Some(Vec::new()),
-            exit: None,
-        },
-        clock: Clock::Monotonic,
         start_ns: Some(5 * S),
         end_ns: Some(15 * S),
         wall_clock: Some(WallClock {
@@ -36,9 +24,19 @@ fn manifest() -> Manifest {
                 realtime_ns: noon + 11 * S as i64,
             },
         }),
-        streams: Vec::new(),
-        missing_signals: Vec::new(),
-        kernel_symbols: KernelSymbols::Saved,
+        ..Manifest::new(
+            Platform {
+                os: "linux".into(),
+                arch: "x86_64".into(),
+            },
+            Target {
+                command: vec!["app".into()],
+                launched: true,
+                runtime_support: Some(Vec::new()),
+                exit: None,
+            },
+            KernelSymbols::Saved,
+        )
     }
 }
 

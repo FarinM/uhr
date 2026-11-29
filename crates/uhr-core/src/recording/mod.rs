@@ -594,6 +594,29 @@ impl ThreadState {
 }
 
 impl Recording {
+    /// With every table empty.
+    pub fn new(manifest: Manifest) -> Self {
+        Self {
+            manifest,
+            threads: Vec::new(),
+            thread_names: Vec::new(),
+            mappings: Vec::new(),
+            frames: Vec::new(),
+            stacks: Vec::new(),
+            samples: Vec::new(),
+            page_faults: Vec::new(),
+            off_cpu: Vec::new(),
+            kernel_symbols: Vec::new(),
+            jit_symbols: Vec::new(),
+            interpreted_code: Vec::new(),
+            syscall_calls: Vec::new(),
+            memory: Vec::new(),
+            regions: Vec::new(),
+            region_memory: Vec::new(),
+            system_symbols: Vec::new(),
+        }
+    }
+
     /// Writes the manifest last: a directory without one is a recording that
     /// did not finish. Checks first what `read` checks, so a recording that
     /// could not be read back is never written.

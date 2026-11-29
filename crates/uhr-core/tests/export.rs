@@ -17,27 +17,24 @@ fn recording() -> (Recording, Symbols) {
             interpreted: None,
         })
         .collect();
-    let recording = Recording {
-        manifest: Manifest {
-            format_version: FORMAT_VERSION,
-            platform: Platform {
+    let manifest = Manifest {
+        start_ns: Some(START),
+        end_ns: Some(START + 20_000_000),
+        ..Manifest::new(
+            Platform {
                 os: "linux".into(),
                 arch: "x86_64".into(),
             },
-            target: Target {
+            Target {
                 command: vec!["app".into()],
                 launched: true,
                 runtime_support: None,
                 exit: None,
             },
-            clock: Clock::Monotonic,
-            start_ns: Some(START),
-            end_ns: Some(START + 20_000_000),
-            wall_clock: None,
-            streams: Vec::new(),
-            missing_signals: Vec::new(),
-            kernel_symbols: KernelSymbols::Saved,
-        },
+            KernelSymbols::Saved,
+        )
+    };
+    let recording = Recording {
         threads: vec![
             thread(1, None, None),
             thread(2, None, Some(START + 5_000_000)),
@@ -80,16 +77,7 @@ fn recording() -> (Recording, Symbols) {
             sample(1, 1_000_001, 1, 123),
             sample(2, 7_000_000, 0, 800_000),
         ],
-        page_faults: Vec::new(),
-        off_cpu: Vec::new(),
-        kernel_symbols: Vec::new(),
-        jit_symbols: Vec::new(),
-        interpreted_code: Vec::new(),
-        syscall_calls: Vec::new(),
-        memory: Vec::new(),
-        regions: Vec::new(),
-        region_memory: Vec::new(),
-        system_symbols: Vec::new(),
+        ..Recording::new(manifest)
     };
     let symbols = Symbols {
         names: vec![

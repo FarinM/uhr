@@ -80,48 +80,25 @@ impl<'a> ThreadNames<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::recording::{
-        Clock, FORMAT_VERSION, KernelSymbols, Manifest, Platform, Target, ThreadName,
-    };
+    use crate::recording::{KernelSymbols, Manifest, Platform, Target, ThreadName};
 
     fn recording(names: Vec<ThreadName>) -> Recording {
-        Recording {
-            manifest: Manifest {
-                format_version: FORMAT_VERSION,
-                platform: Platform {
-                    os: "linux".into(),
-                    arch: "x86_64".into(),
-                },
-                target: Target {
-                    command: vec!["app".into()],
-                    launched: true,
-                    runtime_support: Some(Vec::new()),
-                    exit: None,
-                },
-                clock: Clock::Monotonic,
-                start_ns: None,
-                end_ns: None,
-                wall_clock: None,
-                streams: Vec::new(),
-                missing_signals: Vec::new(),
-                kernel_symbols: KernelSymbols::Saved,
+        let manifest = Manifest::new(
+            Platform {
+                os: "linux".into(),
+                arch: "x86_64".into(),
             },
-            threads: Vec::new(),
+            Target {
+                command: vec!["app".into()],
+                launched: true,
+                runtime_support: Some(Vec::new()),
+                exit: None,
+            },
+            KernelSymbols::Saved,
+        );
+        Recording {
             thread_names: names,
-            mappings: Vec::new(),
-            frames: Vec::new(),
-            stacks: Vec::new(),
-            samples: Vec::new(),
-            page_faults: Vec::new(),
-            off_cpu: Vec::new(),
-            kernel_symbols: Vec::new(),
-            jit_symbols: Vec::new(),
-            interpreted_code: Vec::new(),
-            syscall_calls: Vec::new(),
-            memory: Vec::new(),
-            regions: Vec::new(),
-            region_memory: Vec::new(),
-            system_symbols: Vec::new(),
+            ..Recording::new(manifest)
         }
     }
 
