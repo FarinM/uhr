@@ -1,4 +1,5 @@
 mod manifest;
+pub mod staging;
 pub(crate) mod table;
 
 use std::fs;

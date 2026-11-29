@@ -10,7 +10,7 @@ use std::fs;
 use std::hash::Hash;
 use std::io;
 use std::os::unix::process::ExitStatusExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, ExitStatus};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use framehop::FrameAddress;
 use tracing::{info, warn};
 use uhr_core::interrupts::Interrupts;
+use uhr_core::recording::staging::{self, Staging};
 use uhr_core::recording::{
     self, Clock, ClockReading, Collector, Exit, FORMAT_VERSION, Frame, KernelSymbols,
     MAX_FREQUENCY_HZ, Manifest, Mapping, MemoryReading, MissingSignal, Origin, Platform, Recording,
@@ -60,16 +61,8 @@ pub enum Error {
     NoProcess(u32),
     #[error("interrupted before the capture started")]
     Interrupted,
-    #[error("{} already exists", .0.display())]
-    OutputExists(PathBuf),
-    /// The staging directory of a recording that did not finish.
-    #[error(
-        "{} exists, probably from a recording that did not finish. Remove it to record again",
-        .0.display()
-    )]
-    Unfinished(PathBuf),
-    #[error("{} is not a usable output directory", .0.display())]
-    UnusableOutput(PathBuf),
+    #[error(transparent)]
+    Staging(#[from] staging::Error),
     #[error(transparent)]
     Launch(#[from] launch::Error),
     #[error("starting {program}")]
@@ -97,24 +90,8 @@ pub enum Error {
         #[source]
         source: Failed,
     },
-    #[error("{action} {}", .path.display())]
-    Io {
-        action: &'static str,
-        path: PathBuf,
-        source: io::Error,
-    },
     #[error(transparent)]
     Recording(#[from] recording::Error),
-}
-
-/// Returns a `map_err` argument that adds what was being done to which file.
-fn io_error(action: &'static str, path: &Path) -> impl FnOnce(io::Error) -> Error {
-    let path = path.to_owned();
-    move |source| Error::Io {
-        action,
-        path,
-        source,
-    }
 }
 
 pub struct RecordOptions {
@@ -196,22 +173,9 @@ pub fn record(options: &RecordOptions, interrupts: &Interrupts, out: &Path) -> R
             }
         }
     };
-    if out.exists() {
-        return Err(Error::OutputExists(out.to_owned()));
-    }
+    let staging = Staging::create(out)?;
     if interrupts.count() > 0 {
         return Err(Error::Interrupted);
-    }
-    let staging = staging_dir(out)?;
-    if let Some(parent) = staging.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(io_error("creating", parent))?;
-    }
-    // Exclusive, so two recordings to the same output can't share it.
-    match fs::create_dir(&staging) {
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            return Err(Error::Unfinished(staging));
-        }
-        result => result.map_err(io_error("creating", &staging))?,
     }
     let wall_start = clock_reading();
     let captured = match ready {
@@ -224,19 +188,13 @@ pub fn record(options: &RecordOptions, interrupts: &Interrupts, out: &Path) -> R
         } => attach(pid, task, command, duration, options, interrupts),
     };
     let wall_end = clock_reading();
-    let (mut recording, system) = match captured {
-        Ok(captured) => captured.recording(
-            options,
-            WallClock {
-                start: wall_start,
-                end: wall_end,
-            },
-        ),
-        Err(error) => {
-            remove_staging(&staging);
-            return Err(error);
-        }
-    };
+    let (mut recording, system) = captured?.recording(
+        options,
+        WallClock {
+            start: wall_start,
+            end: wall_end,
+        },
+    );
     // While this machine has the system that ran: an update replaces it.
     match symbols::system_symbols(&recording, &system) {
         Ok(symbols) => recording.system_symbols = symbols,
@@ -246,11 +204,8 @@ pub fn record(options: &RecordOptions, interrupts: &Interrupts, out: &Path) -> R
              until the system is updated"
         ),
     }
-    if let Err(error) = recording.write(&staging) {
-        remove_staging(&staging);
-        return Err(error.into());
-    }
-    fs::rename(&staging, out).map_err(io_error("renaming into place", out))?;
+    recording.write(staging.path())?;
+    staging.commit()?;
     log_summary(&recording, out);
     Ok(recording)
 }
@@ -1556,21 +1511,6 @@ impl Captured {
 
 fn clock_reading() -> ClockReading {
     ClockReading::read(monotonic_ns, realtime_ns)
-}
-
-fn staging_dir(out: &Path) -> Result<PathBuf> {
-    let Some(name) = out.file_name() else {
-        return Err(Error::UnusableOutput(out.to_owned()));
-    };
-    let mut staging = name.to_owned();
-    staging.push(".partial");
-    Ok(out.with_file_name(staging))
-}
-
-fn remove_staging(staging: &Path) {
-    if let Err(cleanup) = fs::remove_dir_all(staging) {
-        warn!("removing {}: {cleanup}", staging.display());
-    }
 }
 
 fn log_summary(recording: &Recording, out: &Path) {

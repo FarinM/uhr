@@ -35,6 +35,7 @@ use uhr_core::doctor::Status;
 use uhr_core::error::with_causes;
 use uhr_core::interrupts::Interrupts;
 use uhr_core::perf_map::name_jit_frames;
+use uhr_core::recording::staging::{self, Staging};
 use uhr_core::recording::{self, Collector, Exit, MissingSignal, Recording, StreamCoverage};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
@@ -56,16 +57,8 @@ pub enum Error {
     NoProcess(u32),
     #[error("interrupted before the capture started")]
     Interrupted,
-    #[error("{} already exists", .0.display())]
-    OutputExists(PathBuf),
-    /// The staging directory of a recording that did not finish.
-    #[error(
-        "{} exists, probably from a recording that did not finish. Remove it to record again",
-        .0.display()
-    )]
-    Unfinished(PathBuf),
-    #[error("{} is not a usable output directory", .0.display())]
-    UnusableOutput(PathBuf),
+    #[error(transparent)]
+    Staging(#[from] staging::Error),
     #[error("{path} is not a number: {value:?}")]
     NotANumber { path: &'static str, value: String },
     #[error(transparent)]
@@ -230,29 +223,16 @@ pub fn record(options: &RecordOptions, interrupts: &Interrupts, out: &Path) -> R
             (ready, command)
         }
     };
-    if out.exists() {
-        return Err(Error::OutputExists(out.to_owned()));
-    }
+    let staging = Staging::create(out)?;
     if interrupts.count() > 0 {
         return Err(Error::Interrupted);
-    }
-    let staging = staging_dir(out)?;
-    if let Some(parent) = staging.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(io_error("creating", parent))?;
-    }
-    // Exclusive, so two recordings to the same output can't share it.
-    match fs::create_dir(&staging) {
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            return Err(Error::Unfinished(staging));
-        }
-        result => result.map_err(io_error("creating", &staging))?,
     }
 
     let max_stack_depth = read_number(MAX_STACK)?;
     let tick = tick(options)?;
     let fault_period = options.page_faults.then(|| fault_period(options.unwind));
-    let perf_data = staging.join("perf.data");
-    let samples = staging.join(SAMPLES);
+    let perf_data = staging.path().join("perf.data");
+    let samples = staging.path().join(SAMPLES);
     // Without the watch, a map counts only if it belongs to root or the
     // user the target started as.
     let watch = perf_map::watch(Path::new(perf_map::DIR))
@@ -270,13 +250,7 @@ pub fn record(options: &RecordOptions, interrupts: &Interrupts, out: &Path) -> R
     );
     let wall_end = clock_reading();
     let map_owners = watch.map(perf_map::Watch::stop).unwrap_or_default();
-    let ended = match ended {
-        Ok(ended) => ended,
-        Err(error) => {
-            remove_staging(&staging);
-            return Err(diagnose(error));
-        }
-    };
+    let ended = ended.map_err(diagnose)?;
     // While the boot, the loaded modules and uhr's own eBPF programs are
     // still the ones recorded.
     let kallsyms = Kallsyms::read();
@@ -292,10 +266,7 @@ pub fn record(options: &RecordOptions, interrupts: &Interrupts, out: &Path) -> R
         .and_then(|found| found.as_ref().ok())
         .is_some_and(|found| matches!(found.wakeups, Some(Ok(_))));
     let ebpf_samples = match tick.as_ref().filter(|_| !ended.perf_sampled) {
-        Some(_) if let Some(Err(error)) = found => {
-            remove_staging(&staging);
-            return Err(Error::EbpfSamples(error));
-        }
+        Some(_) if let Some(Err(error)) = found => return Err(Error::EbpfSamples(error)),
         Some(tick) => Some(convert::EbpfSamples {
             path: &samples,
             period_ns: tick.period_ns,
@@ -333,7 +304,6 @@ pub fn record(options: &RecordOptions, interrupts: &Interrupts, out: &Path) -> R
     let (mut recording, ebpf_stacks) = match recording {
         Ok(converted) => converted,
         Err(error) if !finished(ended.perf) => {
-            remove_staging(&staging);
             return Err(Error::NoUsableData {
                 status: ended.perf,
                 command: diagnosis(options, ended.perf_sampled, fault_period),
@@ -341,6 +311,7 @@ pub fn record(options: &RecordOptions, interrupts: &Interrupts, out: &Path) -> R
             });
         }
         Err(error) => {
+            staging.keep();
             return Err(Error::Convert {
                 path: perf_data,
                 source: Box::new(error),
@@ -397,7 +368,9 @@ pub fn record(options: &RecordOptions, interrupts: &Interrupts, out: &Path) -> R
     // uhr made the runtimes it launched write them, so it cleans them up
     // once the recording holds the names.
     let clean_up = matches!(ready, Ready::Launch(_)) && options.runtime_support;
-    if let Err(error) = recording.write(&staging) {
+    let written = recording.write(staging.path());
+    // What it was converted from is all there is to look into.
+    if let Err(error @ recording::Error::Invalid { .. }) = written {
         if clean_up && !named.is_empty() {
             let maps: Vec<_> = named
                 .iter()
@@ -409,24 +382,22 @@ pub fn record(options: &RecordOptions, interrupts: &Interrupts, out: &Path) -> R
                 perf_data.display()
             );
         }
-        return Err(match error {
-            // What it was converted from is all there is to look into.
-            error @ recording::Error::Invalid { .. } => Error::Convert {
-                path: perf_data,
-                source: Box::new(error.into()),
-            },
-            error => error.into(),
+        staging.keep();
+        return Err(Error::Convert {
+            path: perf_data,
+            source: Box::new(error.into()),
         });
     }
     if clean_up {
         let pids: BTreeSet<u32> = recording.threads.iter().map(|t| t.pid).collect();
         remove_runtime_files(pids, since, owners);
     }
+    written?;
     fs::remove_file(&perf_data).map_err(io_error("removing", &perf_data))?;
     if !ended.perf_sampled {
         fs::remove_file(&samples).map_err(io_error("removing", &samples))?;
     }
-    fs::rename(&staging, out).map_err(io_error("renaming into place", out))?;
+    staging.commit()?;
     log_summary(&recording, out);
     Ok(recording)
 }
@@ -962,12 +933,6 @@ fn join_args(args: &[OsString]) -> String {
         .map(|a| a.to_string_lossy())
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-fn remove_staging(staging: &Path) {
-    if let Err(cleanup) = fs::remove_dir_all(staging) {
-        warn!("removing {}: {cleanup}", staging.display());
-    }
 }
 
 /// How a capture ended.
@@ -1620,15 +1585,6 @@ fn check_program(program: &str) -> Result<()> {
         return Err(Error::CommandNotFound(program.to_owned()));
     }
     Ok(())
-}
-
-fn staging_dir(out: &Path) -> Result<PathBuf> {
-    let Some(name) = out.file_name() else {
-        return Err(Error::UnusableOutput(out.to_owned()));
-    };
-    let mut staging = name.to_owned();
-    staging.push(".partial");
-    Ok(out.with_file_name(staging))
 }
 
 const MAX_STACK: &str = "/proc/sys/kernel/perf_event_max_stack";
