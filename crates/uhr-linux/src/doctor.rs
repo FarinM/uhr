@@ -19,8 +19,8 @@ pub fn check() -> Report {
     report
 }
 
-/// What counting syscalls with uhr's eBPF programs needs. Without it the
-/// recordings still have everything perf records.
+/// What uhr's eBPF programs need to sample and to count syscalls. Without
+/// it the recordings still have everything perf records.
 pub fn check_ebpf() -> Check {
     match ebpf::check() {
         Ok(None) => Check {

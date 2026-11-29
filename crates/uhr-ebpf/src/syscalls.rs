@@ -11,8 +11,9 @@ use aya_ebpf::helpers::{
 use aya_ebpf::macros::{map, raw_tracepoint};
 use aya_ebpf::maps::{Array, HashMap, PerCpuArray};
 use aya_ebpf::programs::RawTracePointContext;
-use uhr_ebpf::{BUCKETS, CALL_INTERVAL_SHIFT, CallKey, Calls, SYSCALL_NUMBERS, Start};
+use uhr_ebpf::{BUCKETS, CALL_INTERVAL_SHIFT, CallKey, Calls, SKIP, SYSCALL_NUMBERS, Start};
 
+use crate::counters::count;
 use crate::targets::{active, current, ids, running};
 
 /// The syscall each of the target's threads is in, or was in last, by
@@ -39,7 +40,7 @@ static CALLS: HashMap<CallKey, Calls> = HashMap::with_max_entries(131072, 0);
 #[map]
 static EMPTY: PerCpuArray<Calls> = PerCpuArray::with_max_entries(1, 0);
 
-/// 1 for each syscall, by number, that uhr was asked not to count.
+/// `SKIP` for each syscall, by number, that uhr was asked not to count.
 #[map]
 static SKIPPED: Array<u8> = Array::with_max_entries(SYSCALL_NUMBERS, 0);
 
@@ -62,7 +63,7 @@ pub fn sys_enter(ctx: RawTracePointContext) -> i32 {
     let nr: i64 = ctx.arg(1);
     // A skipped call leaves the thread's entry as its last call's return
     // left it, so its own return counts nothing.
-    if !running() || SKIPPED.get(nr as u32) == Some(&1) || !active(tgid) {
+    if !running() || SKIPPED.get(nr as u32) == Some(&SKIP) || !active(tgid) {
         return 0;
     }
     let ns = unsafe { bpf_ktime_get_ns() };
@@ -209,12 +210,6 @@ pub(crate) fn exec(from: u32, to: u32) {
         if STARTS.insert(to, start, 0).is_err() {
             count(&LOST);
         }
-    }
-}
-
-fn count(counter: &PerCpuArray<u64>) {
-    if let Some(count) = counter.get_ptr_mut(0) {
-        unsafe { *count += 1 };
     }
 }
 

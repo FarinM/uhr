@@ -149,7 +149,7 @@ pub(crate) fn memory_name(path: Option<&str>) -> Option<String> {
 }
 
 /// What a region of memory is, from its permissions and its path in
-/// `maps`, `None` for memory that maps no file and has no name.
+/// `maps`, which memory that maps no file and has no name has none of.
 pub(crate) fn region_kind(permissions: &str, path: Option<&str>) -> RegionKind {
     let shared = permissions.ends_with('s');
     let code = permissions.as_bytes().get(2) == Some(&b'x');

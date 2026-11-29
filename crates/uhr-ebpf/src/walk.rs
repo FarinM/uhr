@@ -15,7 +15,8 @@ use aya_ebpf::macros::map;
 use aya_ebpf::maps::{HashMap, LruHashMap};
 use uhr_ebpf::{
     Awaits, MAX_AWAITED, MAX_FRAMES, MAX_PATH, MAX_READS, MAX_THREADS, MAX_WALKED_BYTES,
-    MAX_WALKED_FRAMES, ONE_LIST, Path, Read, WALKED_BYTES, Walk, frames, path_step, step, walk,
+    MAX_WALKED_FRAMES, NO_OFFSET, ONE_LIST, Path, Read, WALKED_BYTES, Walk, frames, path_step,
+    step, walk,
 };
 
 /// By tgid. uhr sets a process's walk once it knows its runtime.
@@ -34,15 +35,15 @@ static AWAITS: HashMap<u32, Awaits> = HashMap::with_max_entries(1024, BPF_F_NO_P
 static THREADS: LruHashMap<u32, u64> = LruHashMap::with_max_entries(16384, 0);
 
 /// Where a task keeps its user thread pointer, which uhr sets at load from
-/// the kernel's BTF. `u32::MAX` where unknown.
+/// the kernel's BTF. `NO_OFFSET` where unknown.
 #[unsafe(no_mangle)]
-static TASK_THREAD_POINTER: Global<u32> = Global::new(u32::MAX);
+static TASK_THREAD_POINTER: Global<u32> = Global::new(NO_OFFSET);
 
 /// The current thread's user thread pointer, which its thread-locals are
 /// found from.
 fn thread_pointer() -> Option<u64> {
     let offset = TASK_THREAD_POINTER.load();
-    if offset == u32::MAX {
+    if offset == NO_OFFSET {
         return None;
     }
     let task = unsafe { bpf_get_current_task() } as *const u8;
@@ -91,12 +92,12 @@ fn read(address: u64) -> Option<u64> {
 /// Follows the first `len` pointers of `path` from `address`. 0 where one
 /// is null.
 #[inline(always)]
-fn follow(mut address: u64, path: &[u32; MAX_PATH], len: u32) -> Option<u64> {
+fn follow(mut address: u64, path: &[i32; MAX_PATH], len: u32) -> Option<u64> {
     for (i, &offset) in path.iter().enumerate() {
         if i as u32 >= len || address == 0 {
             break;
         }
-        address = read(address.wrapping_add(offset as i32 as i64 as u64))?;
+        address = read(address.wrapping_add(offset as i64 as u64))?;
     }
     Some(address)
 }

@@ -252,7 +252,7 @@ mod tests {
     use uhr_core::recording::{Frame, Origin, Waker};
     use uhr_ebpf::{SampleHeader, event};
 
-    use super::super::ebpf_samples::empty_sample;
+    use super::super::ebpf_samples::{empty_sample, frames};
     use super::super::{State, ids};
     use super::*;
 
@@ -359,9 +359,13 @@ mod tests {
     /// Has the thread `woken` of process 1 woken at `time_ns`, by the
     /// thread `by` of process 1, or by an interrupt.
     fn wake(state: &mut State, woken: u32, time_ns: u64, by: Option<u32>) {
-        let frames = [(0xffff_0000_1000, None)].into_iter();
         let header = woken_by(time_ns, by, 1);
-        state.wakeup(&header, &wakeup_of(woken, by), frames, None);
+        state.wakeup(
+            &header,
+            &wakeup_of(woken, by),
+            frames([0xffff_0000_1000]),
+            None,
+        );
     }
 
     /// The frames of the stack the thread 3 of process 1 was woken with.
@@ -506,9 +510,9 @@ mod tests {
         let mut state = State::new(127);
         state.interrupt_entries = vec![(0x3000, 0x3100)];
         // The entry returns to what the interrupt interrupted.
-        let frames = [0x1000, 0x2010, 0x3010, 0x4010].map(|address| (address, None));
+        let frames = frames([0x1000, 0x2010, 0x3010, 0x4010]);
         let header = woken_by(15, None, 4);
-        state.wakeup(&header, &wakeup_of(3, None), frames.into_iter(), None);
+        state.wakeup(&header, &wakeup_of(3, None), frames, None);
         let addresses: Vec<u64> = waker_stack(&state).iter().map(|f| f.address).collect();
         assert_eq!(addresses, [0x1000, 0x2010, 0x3010]);
     }
@@ -519,14 +523,14 @@ mod tests {
         state.interrupt_entries = vec![(0x3000, 0x3100)];
         state.wake_functions = vec![(0x2000, 0x2100)];
         // Dropping the frame before the function leaves it short of the limit.
-        let frames = [0x1000, 0x2010, 0x4010, 0x4020].map(|address| (address, None));
+        let taken = frames([0x1000, 0x2010, 0x4010, 0x4020]);
         let header = woken_by(15, Some(9), 4);
-        state.wakeup(&header, &wakeup_of(3, Some(9)), frames.into_iter(), None);
+        state.wakeup(&header, &wakeup_of(3, Some(9)), taken, None);
         assert_eq!(state.ebpf_stacks.at_limit, 1);
         // It ended at the interrupt's entry, past which the rest did not count.
-        let frames = [0x2010, 0x3010, 0x4010, 0x4020].map(|address| (address, None));
+        let taken = frames([0x2010, 0x3010, 0x4010, 0x4020]);
         let header = woken_by(16, None, 4);
-        state.wakeup(&header, &wakeup_of(3, None), frames.into_iter(), None);
+        state.wakeup(&header, &wakeup_of(3, None), taken, None);
         assert_eq!(state.ebpf_stacks.at_limit, 1);
     }
 
@@ -535,10 +539,10 @@ mod tests {
         let mut state = State::new(127);
         state.wake_functions = vec![(0x2000, 0x2100)];
         // A `__traceiter_*` frame, the function, its caller and a user frame.
-        let frames = [0x1000, 0x2010, 0x3010, 0x7000].map(|address| (address, None));
+        let frames = frames([0x1000, 0x2010, 0x3010, 0x7000]);
         let mut header = woken_by(15, Some(9), 3);
         header.user_frames = 1;
-        state.wakeup(&header, &wakeup_of(3, Some(9)), frames.into_iter(), None);
+        state.wakeup(&header, &wakeup_of(3, Some(9)), frames, None);
         let stack = waker_stack(&state);
         let addresses: Vec<u64> = stack.iter().map(|f| f.address).collect();
         assert_eq!(addresses, [0x2010, 0x3010, 0x7000]);

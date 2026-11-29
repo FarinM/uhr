@@ -1,5 +1,13 @@
-//! What uhr's eBPF programs and uhr share: the layout of their maps.
+//! What uhr's eBPF programs and uhr share: the layout of the programs'
+//! maps and of the samples they write, and the numbers each side tells the
+//! other by.
 #![no_std]
+
+#[cfg(feature = "user")]
+mod user;
+
+#[cfg(feature = "user")]
+pub use user::{Frame, Records, Sample, SampleError, StackCopy};
 
 /// Latency buckets: bucket `i` counts calls of at least `2^i` ns and less
 /// than `2^(i + 1)`, and the last one also every longer call.
@@ -17,6 +25,19 @@ pub const SYSCALL_NUMBERS: u32 = 1024;
 /// A process's state in `TARGETS`.
 pub const HELD: u8 = 0;
 pub const ACTIVE: u8 = 1;
+
+/// What `RUNNING` holds: whether the capture runs.
+pub mod capture {
+    pub const STOPPED: u32 = 0;
+    pub const RUNNING: u32 = 1;
+}
+
+/// What `SKIPPED` holds for a syscall uhr was asked not to count.
+pub const SKIP: u8 = 1;
+
+/// Where a field is in one of the kernel's structs, for a field the
+/// kernel's BTF does not say the place of.
+pub const NO_OFFSET: u32 = u32::MAX;
 
 /// A syscall a thread is in, by its thread id in `STARTS`.
 #[repr(C)]
@@ -58,6 +79,8 @@ pub struct Calls {
 /// The most frames of a sample's stacks, kernel and user together, as
 /// the kernel's default `perf_event_max_stack`.
 pub const MAX_FRAMES: usize = 127;
+// The programs bound a count of frames by masking it with this.
+const _: () = assert!((MAX_FRAMES + 1).is_power_of_two());
 
 /// What a CPU ran when sampled.
 pub mod mode {
@@ -150,6 +173,16 @@ pub struct SampleHeader {
 
 const _: () = assert!(core::mem::size_of::<SampleHeader>() == 96);
 
+impl SampleHeader {
+    /// The 8-byte words its frames take: one for each kernel frame, then
+    /// one for each user frame, and another for where it ends if
+    /// `frame_ends`.
+    #[inline(always)]
+    pub fn frame_words(&self) -> u64 {
+        self.kernel_frames as u64 + self.user_frames as u64 * (1 + self.frame_ends as u64)
+    }
+}
+
 /// The most interpreter frames a sample walks. Each frame's address, its
 /// copy and its reads take at most `MAX_WALKED_BYTES`, a power of two, and
 /// all of them less than `WALKED_BYTES`, another.
@@ -157,6 +190,23 @@ pub const MAX_WALKED_FRAMES: usize = 127;
 pub const MAX_WALKED_BYTES: usize = 128;
 pub const WALKED_BYTES: usize = 1 << 14;
 const _: () = assert!(MAX_WALKED_FRAMES * MAX_WALKED_BYTES < WALKED_BYTES);
+
+/// The programs a sample goes on in to walk interpreter frames, by their
+/// places in `PROGRAMS`, where uhr puts them.
+pub mod tail_call {
+    /// `walk_frames`, which finds a thread's state in the runtime.
+    pub const WALK_FRAMES: u32 = 0;
+    /// `walk_native`, which walks frames on the native stack.
+    pub const WALK_NATIVE: u32 = 1;
+    /// `walk_memory`, which walks frames in the runtime's memory from the
+    /// state `walk_frames` found.
+    pub const WALK_MEMORY: u32 = 2;
+    /// `walk_awaited`, which adds the functions that wait to what
+    /// `walk_native` copied.
+    pub const WALK_AWAITED: u32 = 3;
+    /// How many they are.
+    pub const PROGRAMS: u32 = 4;
+}
 
 /// The most pointers followed to a process's lists of thread states, or
 /// from a state to its innermost frame.
@@ -310,7 +360,7 @@ pub struct Walk {
     /// The process's PID namespace, by the device and inode of its file,
     /// which the thread ids in states are in.
     pub pid_namespace: [u64; 2],
-    pub lists: [u32; MAX_PATH],
+    pub lists: [i32; MAX_PATH],
     pub lists_len: u32,
     pub next_list: u32,
     /// Where an entry holds its first state, and a state the next one.
@@ -327,11 +377,11 @@ pub struct Walk {
     pub active_mask: u32,
     /// For `frames::THREAD_POINTER`: the pointers to follow from the
     /// thread pointer to the thread's state, as for `lists`.
-    pub state: [u32; MAX_PATH],
+    pub state: [i32; MAX_PATH],
     pub state_len: u32,
     /// The pointers to follow from a thread's state to its innermost frame,
     /// as for `lists`.
-    pub frame: [u32; MAX_PATH],
+    pub frame: [i32; MAX_PATH],
     pub frame_len: u32,
     /// How to get from a frame to the next one outward, of `step`, and
     /// where the frame holds it or how far on it is.
@@ -354,6 +404,11 @@ pub struct Walk {
 }
 
 // No padding, which `Pod` needs.
+const _: () = assert!(core::mem::size_of::<Start>() == 24);
+const _: () = assert!(core::mem::size_of::<CallKey>() == 24);
+const _: () = assert!(core::mem::size_of::<Calls>() == 16 + 4 * BUCKETS);
+const _: () = assert!(core::mem::size_of::<Wakeup>() == 32);
+const _: () = assert!(core::mem::size_of::<Read>() == 8);
 const _: () = assert!(core::mem::size_of::<Walk>() == 168);
 const _: () = assert!(core::mem::size_of::<PathStep>() == 40);
 const _: () = assert!(core::mem::size_of::<FrameCheck>() == 24);
@@ -391,13 +446,4 @@ pub struct UserRegisters {
     pub compat: u64,
 }
 
-#[cfg(feature = "user")]
-mod user {
-    // SAFETY: plain data of fixed layout without padding.
-    unsafe impl aya::Pod for super::Start {}
-    unsafe impl aya::Pod for super::CallKey {}
-    unsafe impl aya::Pod for super::Calls {}
-    unsafe impl aya::Pod for super::Walk {}
-    unsafe impl aya::Pod for super::Read {}
-    unsafe impl aya::Pod for super::Awaits {}
-}
+const _: () = assert!(core::mem::size_of::<UserRegisters>() == 32);

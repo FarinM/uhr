@@ -28,8 +28,8 @@ use tracing::{debug, warn};
 use uhr_core::error::with_causes;
 use uhr_core::recording::SyscallCalls;
 use uhr_ebpf::{
-    ACTIVE, BUCKETS, CALL_INTERVAL_SHIFT, CallKey, Calls, HELD, SampleHeader, Start, UserRegisters,
-    event,
+    ACTIVE, BUCKETS, CALL_INTERVAL_SHIFT, CallKey, Calls, HELD, NO_OFFSET, SKIP, Sample, Start,
+    capture, tail_call,
 };
 
 use crate::btf;
@@ -98,8 +98,14 @@ impl Error {
     }
 }
 
+/// The programs, which a uhr built without the toolchain for them has not.
 #[cfg(uhr_ebpf)]
-static PROGRAMS: &[u8] = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/uhr-ebpf"));
+static PROGRAMS: Option<&[u8]> = Some(aya::include_bytes_aligned!(concat!(
+    env!("OUT_DIR"),
+    "/uhr-ebpf"
+)));
+#[cfg(not(uhr_ebpf))]
+static PROGRAMS: Option<&[u8]> = None;
 
 /// The programs that follow the processes the target starts, and the
 /// tracepoints they run at.
@@ -127,11 +133,14 @@ const WAKER: &str = "sched_waking";
 /// The sampler at page faults.
 const FAULT_SAMPLER: &str = "sample_fault";
 
-/// The programs the sampler goes on in to walk interpreter frames, by
-/// their place in `PROGRAMS`: to find a thread's state in the runtime, to
-/// walk frames on the native stack, and to walk them in the runtime's
-/// memory from the state.
-const WALKERS: [&str; 4] = ["walk_frames", "walk_native", "walk_memory", "walk_awaited"];
+/// The programs the sampler goes on in to walk interpreter frames, each
+/// with its place in `PROGRAMS`.
+const WALKERS: [(u32, &str); tail_call::PROGRAMS as usize] = [
+    (tail_call::WALK_FRAMES, "walk_frames"),
+    (tail_call::WALK_NATIVE, "walk_native"),
+    (tail_call::WALK_MEMORY, "walk_memory"),
+    (tail_call::WALK_AWAITED, "walk_awaited"),
+];
 
 /// The program that sees CPUs go offline and online, and the tracepoint it
 /// runs at.
@@ -397,13 +406,13 @@ impl Programs {
             .take_map("PROGRAMS")
             .ok_or(Error::Missing("PROGRAMS"))?;
         let mut next = ProgramArray::try_from(next).map_err(|e| Error::Map("PROGRAMS", e))?;
-        for (index, name) in WALKERS.into_iter().enumerate() {
+        for (place, name) in WALKERS {
             let walker = perf_event(&mut self.ebpf, name)?;
             walker
                 .load()
                 .map_err(|e| Error::Program(name, e).or_not_permitted())?;
             let walker = walker.fd().map_err(|e| Error::Program(name, e))?;
-            next.set(index as u32, walker, 0)
+            next.set(place, walker, 0)
                 .map_err(|e| Error::Map("PROGRAMS", e))?;
         }
         self.next = Some(next);
@@ -594,14 +603,14 @@ impl Programs {
 
     /// Starts the capture.
     pub(crate) fn begin(&mut self) -> Result<(), Error> {
-        self.run(1)
+        self.run(capture::RUNNING)
     }
 
     /// Ends the capture, at once.
     pub(crate) fn end(&mut self) {
         if self.ended.is_none() {
             let now = monotonic_ns();
-            self.ended = Some(self.run(0).map(|()| now));
+            self.ended = Some(self.run(capture::STOPPED).map(|()| now));
         }
     }
 
@@ -620,7 +629,7 @@ impl Programs {
             Some(ended) => ended?,
             None => {
                 let now = monotonic_ns();
-                self.run(0)?;
+                self.run(capture::STOPPED)?;
                 now
             }
         };
@@ -667,7 +676,7 @@ impl Programs {
                     .map_err(|e| Error::Program(FAULT_SAMPLER, e))?;
                 programs.push(format!("{:016x}", info.tag()));
             }
-            for name in WALKERS {
+            for (_, name) in WALKERS {
                 let walker = perf_event(&mut ebpf, name)?;
                 let info = walker.info().map_err(|e| Error::Program(name, e))?;
                 programs.push(format!("{:016x}", info.tag()));
@@ -756,7 +765,7 @@ fn skip(ebpf: &mut Ebpf, skipped: &[Sysno]) -> Result<(), Error> {
     let map = ebpf.map_mut("SKIPPED").ok_or(Error::Missing("SKIPPED"))?;
     let mut map: Array<_, u8> = Array::try_from(map).map_err(|e| Error::Map("SKIPPED", e))?;
     for &syscall in skipped {
-        map.set(syscall as u32, 1, 0)
+        map.set(syscall as u32, SKIP, 0)
             .map_err(|e| Error::Map("SKIPPED", e))?;
     }
     Ok(())
@@ -961,32 +970,23 @@ fn copy(
     }
 }
 
-/// What a sample says of its interpreter frames, which follow all else.
-/// `None` for a wakeup, which walks none, and can be of any process.
+/// What a sample says of its interpreter frames. `None` for a wakeup, which
+/// walks none, and can be of any process.
 fn walked_frames(sample: &[u8]) -> Option<Walked> {
-    // SAFETY: plain numbers, any bits of which are valid.
-    let header: SampleHeader = unsafe {
-        std::ptr::read_unaligned(sample.get(..size_of::<SampleHeader>())?.as_ptr().cast())
-    };
-    if header.event == event::WAKEUP {
+    // The conversion says why one can't be read.
+    let sample = Sample::parse(sample).ok()?;
+    if sample.wakeup.is_some() {
         return None;
     }
-    let user_words = header.user_frames as usize * (1 + header.frame_ends as usize);
-    let frames = (header.kernel_frames as usize + user_words) * 8;
-    let copy = match header.copy {
-        0 => 0,
-        _ => size_of::<UserRegisters>() + header.stack_bytes as usize,
-    };
-    let start = size_of::<SampleHeader>() + frames + copy;
-    let len = header.walked_frames as usize * header.walked_bytes as usize;
+    let header = sample.header;
     Some(Walked {
         pid: header.tgid,
         exec: header.exec,
         mapped: header.mapped,
         time_ns: header.time_ns,
         status: header.walk,
-        frame_bytes: header.walked_bytes,
-        frames: sample.get(start..start + len)?.to_vec(),
+        record_bytes: sample.walked.record_bytes,
+        records: sample.walked.records.to_vec(),
         awaited: header.awaited,
     })
 }
@@ -1013,7 +1013,7 @@ pub fn check() -> Result<Option<Error>, Error> {
     tracepoint(&mut ebpf, program)?
         .load()
         .map_err(|e| Error::Program(program, e).or_not_permitted())?;
-    for program in [SAMPLER].into_iter().chain(WALKERS) {
+    for program in [SAMPLER].into_iter().chain(WALKERS.map(|(_, name)| name)) {
         perf_event(&mut ebpf, program)?
             .load()
             .map_err(|e| Error::Program(program, e).or_not_permitted())?;
@@ -1183,6 +1183,7 @@ fn copy_buffer(cpus: usize) -> u32 {
 /// Loads the programs, with room in their ring buffers for `sampling`, and
 /// for wakeups if `wakeups`.
 fn load(sampling: Option<&Sampling>, wakeups: bool, layout: Layout) -> Result<Ebpf, Error> {
+    let programs = PROGRAMS.ok_or(Error::NotBuilt)?;
     let stack_bytes = sampling.and_then(|s| s.stack_bytes);
     // A copy of the stack for each CPU, which the kernel wants room for in
     // every one it may bring online.
@@ -1205,58 +1206,35 @@ fn load(sampling: Option<&Sampling>, wakeups: bool, layout: Layout) -> Result<Eb
     };
     let max_stack = sampling.map_or(uhr_ebpf::MAX_FRAMES as u32, |s| s.max_stack);
     let stack_bytes = stack_bytes.unwrap_or(0);
-    let task_flags = layout.task_flags.unwrap_or(u32::MAX);
-    let exec_id = layout.exec_id.unwrap_or(u32::MAX);
-    let thread_pointer = layout.thread_pointer.unwrap_or(u32::MAX);
-    let (signal, live) = layout.exits.unwrap_or((u32::MAX, u32::MAX));
-    let (tgid, pid) = layout.woken.unwrap_or((u32::MAX, u32::MAX));
-    let softirqs = layout.softirqs.unwrap_or(u32::MAX);
+    let task_flags = layout.task_flags.unwrap_or(NO_OFFSET);
+    let exec_id = layout.exec_id.unwrap_or(NO_OFFSET);
+    let thread_pointer = layout.thread_pointer.unwrap_or(NO_OFFSET);
+    let (signal, live) = layout.exits.unwrap_or((NO_OFFSET, NO_OFFSET));
+    let (tgid, pid) = layout.woken.unwrap_or((NO_OFFSET, NO_OFFSET));
+    let softirqs = layout.softirqs.unwrap_or(NO_OFFSET);
     let (per_cpu_offsets, preempt_count) = layout
         .preempt_count
         .map_or((0, u64::MAX), |p| (p.per_cpu_offsets, p.at));
-    #[cfg(uhr_ebpf)]
-    {
-        check_namespace()?;
-        EbpfLoader::new()
-            .map_max_entries("SAMPLES", size)
-            .map_max_entries("WAKEUPS", wakeup_size)
-            .map_max_entries("COPIES", copies)
-            .map_max_entries("WOKEN_COPIES", copies)
-            .override_global("MAX_STACK", &max_stack, CAN_SAMPLE)
-            .override_global("STACK_BYTES", &stack_bytes, CAN_SAMPLE)
-            .override_global("TASK_FLAGS", &task_flags, CAN_SAMPLE)
-            .override_global("TASK_EXEC_ID", &exec_id, CAN_SAMPLE)
-            .override_global("TASK_THREAD_POINTER", &thread_pointer, CAN_SAMPLE)
-            .override_global("TASK_TGID", &tgid, true)
-            .override_global("TASK_PID", &pid, true)
-            .override_global("TASK_SOFTIRQS", &softirqs, CAN_SAMPLE)
-            .override_global("PER_CPU_OFFSETS", &per_cpu_offsets, CAN_SAMPLE)
-            .override_global("PREEMPT_COUNT", &preempt_count, CAN_SAMPLE)
-            .override_global("TASK_SIGNAL", &signal, true)
-            .override_global("SIGNAL_LIVE", &live, true)
-            .load(PROGRAMS)
-            .map_err(|e| Error::Load(e).or_not_permitted())
-    }
-    #[cfg(not(uhr_ebpf))]
-    {
-        let _ = (
-            size,
-            wakeup_size,
-            max_stack,
-            stack_bytes,
-            task_flags,
-            signal,
-            live,
-            thread_pointer,
-            tgid,
-            pid,
-            softirqs,
-            per_cpu_offsets,
-            preempt_count,
-        );
-        let _ = EbpfLoader::new;
-        Err(Error::NotBuilt)
-    }
+    check_namespace()?;
+    EbpfLoader::new()
+        .map_max_entries("SAMPLES", size)
+        .map_max_entries("WAKEUPS", wakeup_size)
+        .map_max_entries("COPIES", copies)
+        .map_max_entries("WOKEN_COPIES", copies)
+        .override_global("MAX_STACK", &max_stack, CAN_SAMPLE)
+        .override_global("STACK_BYTES", &stack_bytes, CAN_SAMPLE)
+        .override_global("TASK_FLAGS", &task_flags, CAN_SAMPLE)
+        .override_global("TASK_EXEC_ID", &exec_id, CAN_SAMPLE)
+        .override_global("TASK_THREAD_POINTER", &thread_pointer, CAN_SAMPLE)
+        .override_global("TASK_TGID", &tgid, true)
+        .override_global("TASK_PID", &pid, true)
+        .override_global("TASK_SOFTIRQS", &softirqs, CAN_SAMPLE)
+        .override_global("PER_CPU_OFFSETS", &per_cpu_offsets, CAN_SAMPLE)
+        .override_global("PREEMPT_COUNT", &preempt_count, CAN_SAMPLE)
+        .override_global("TASK_SIGNAL", &signal, true)
+        .override_global("SIGNAL_LIVE", &live, true)
+        .load(programs)
+        .map_err(|e| Error::Load(e).or_not_permitted())
 }
 
 /// The inode of the kernel's first PID namespace, which is fixed.
@@ -1264,7 +1242,6 @@ const FIRST_PID_NAMESPACE: u64 = 0xEFFF_FFFC;
 
 /// The programs see processes by their ids in the kernel's first PID
 /// namespace, and uhr knows them by their ids in its own.
-#[cfg_attr(not(uhr_ebpf), allow(dead_code))]
 fn check_namespace() -> Result<(), Error> {
     let namespace =
         rustix::fs::stat("/proc/self/ns/pid").map_err(|e| Error::Namespace(e.into()))?;

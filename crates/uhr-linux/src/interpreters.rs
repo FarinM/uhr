@@ -35,8 +35,9 @@ pub(crate) struct Walked {
     pub(crate) time_ns: u64,
     /// Of `uhr_ebpf::walk`.
     pub(crate) status: u32,
-    pub(crate) frame_bytes: u32,
-    pub(crate) frames: Vec<u8>,
+    /// Its interpreter frames, a record each, of `record_bytes`.
+    pub(crate) records: Vec<u8>,
+    pub(crate) record_bytes: usize,
     /// How many of the frames, the last, are of functions that waited.
     pub(crate) awaited: u32,
 }
@@ -275,10 +276,12 @@ fn find(receiver: Receiver<Walked>, mut maps: Maps, frame_pointers: bool) -> Int
                         debug!(pid, %error, "telling uhr's eBPF programs where its threads' states are");
                     }
                 }
-                // Each after its address.
-                let bytes = walked.frame_bytes.max(9) as usize;
-                let codes =
-                    code_addresses(interpreter, &walked.frames, bytes, walked.awaited as usize);
+                let codes = code_addresses(
+                    interpreter,
+                    &walked.records,
+                    walked.record_bytes,
+                    walked.awaited as usize,
+                );
                 for address in codes {
                     let at = found.code.entry((program, address)).or_default();
                     let before = at.codes.last().map(|(_, code)| code);
@@ -483,11 +486,13 @@ fn look(
 /// The walk as uhr's programs take it, with the PID namespace of the
 /// process, `None` if it has more steps than they follow.
 fn programs_walk(walk: &runtimes::Walk, pid_namespace: [u64; 2]) -> Option<uhr_ebpf::Walk> {
-    fn path<T: std::marker::Copy + Default>(steps: &[T]) -> Option<([T; MAX_PATH], u32)> {
-        let mut path = [T::default(); MAX_PATH];
-        path.get_mut(..steps.len())?.copy_from_slice(steps);
-        Some((path, steps.len() as u32))
+    fn path(offsets: &[i32]) -> Option<([i32; MAX_PATH], u32)> {
+        let mut path = [0; MAX_PATH];
+        path.get_mut(..offsets.len())?.copy_from_slice(offsets);
+        Some((path, offsets.len() as u32))
     }
+    // The programs read each offset of a path as signed.
+    let signed = |offsets: &[u32]| -> Vec<i32> { offsets.iter().map(|&o| o as i32).collect() };
     let copy = &walk.copy;
     let mut reads = [uhr_ebpf::Read::default(); MAX_READS];
     for (read, wanted) in reads.iter_mut().zip(&copy.reads) {
@@ -534,8 +539,8 @@ fn programs_walk(walk: &runtimes::Walk, pid_namespace: [u64; 2]) -> Option<uhr_e
             }
             match thread {
                 Thread::States(states) => {
-                    let (lists, lists_len) = path(&states.lists)?;
-                    let (frame, frame_len) = path(&states.frame)?;
+                    let (lists, lists_len) = path(&signed(&states.lists))?;
+                    let (frame, frame_len) = path(&signed(&states.frame))?;
                     let (active, active_mask) = states.active.unwrap_or((0, 0));
                     programs = uhr_ebpf::Walk {
                         frames: uhr_ebpf::frames::STATES,
@@ -554,14 +559,13 @@ fn programs_walk(walk: &runtimes::Walk, pid_namespace: [u64; 2]) -> Option<uhr_e
                     };
                 }
                 Thread::Global { state, frame } => {
-                    (programs.frame, programs.frame_len) = path(frame)?;
+                    (programs.frame, programs.frame_len) = path(&signed(frame))?;
                     programs.base = *state;
                     programs.frames = uhr_ebpf::frames::GLOBAL;
                 }
                 Thread::ThreadPointer { state, frame } => {
-                    let state: Vec<u32> = state.iter().map(|&offset| offset as u32).collect();
-                    (programs.state, programs.state_len) = path(&state)?;
-                    (programs.frame, programs.frame_len) = path(frame)?;
+                    (programs.state, programs.state_len) = path(state)?;
+                    (programs.frame, programs.frame_len) = path(&signed(frame))?;
                     programs.frames = uhr_ebpf::frames::THREAD_POINTER;
                 }
             }

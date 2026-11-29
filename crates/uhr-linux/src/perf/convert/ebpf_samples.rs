@@ -10,7 +10,7 @@ use std::path::Path;
 use uhr_core::recording::{FaultSample, Mode, Sample, StackCoverage, Waker, Wakeup};
 use uhr_core::runtimes::stacks;
 use uhr_core::runtimes::walker::Status;
-use uhr_ebpf::{MAX_FRAMES, SampleHeader, UserRegisters, event, mode, walk};
+use uhr_ebpf::{Frame, MAX_FRAMES, Records, SampleError, SampleHeader, event, mode, walk};
 
 use super::super::unwind::UserCopy;
 use super::super::{Result, io_error};
@@ -89,7 +89,8 @@ impl<'a> EbpfReader<'a> {
             }
             let len = u32::from_le_bytes(len);
             if (len as usize) < size_of::<SampleHeader>() {
-                return Err(unexpected(format!("an eBPF sample of {len} bytes")));
+                let short = SampleError::Header { len: len as usize };
+                return Err(unexpected(short.to_string()));
             }
             // The time comes first.
             let mut time = [0; 8];
@@ -130,78 +131,26 @@ impl<'a> EbpfReader<'a> {
             self.file
                 .read_exact_at(&mut self.buffer, at)
                 .map_err(io_error("reading", self.path))?;
-            // SAFETY: the sample is longer than the header, which is plain
-            // numbers, any bits of which are valid.
-            let header: SampleHeader =
-                unsafe { std::ptr::read_unaligned(self.buffer.as_ptr().cast()) };
-            let mut rest = &self.buffer[size_of::<SampleHeader>()..];
-            let wakeup = match header.event {
-                event::WAKEUP if rest.len() >= size_of::<uhr_ebpf::Wakeup>() => {
-                    let wakeup: uhr_ebpf::Wakeup;
-                    (wakeup, rest) = (
-                        // SAFETY: as for the header.
-                        unsafe { std::ptr::read_unaligned(rest.as_ptr().cast()) },
-                        &rest[size_of::<uhr_ebpf::Wakeup>()..],
-                    );
-                    Some(wakeup)
-                }
-                event::WAKEUP => {
-                    return Err(unexpected(format!("a wakeup of {len} bytes")));
-                }
-                _ => None,
-            };
-            let (kernel, user) = (header.kernel_frames as usize, header.user_frames as usize);
-            let ends = header.frame_ends != 0;
-            let count = kernel + user * (1 + usize::from(ends));
-            let copied = match header.copy {
-                0 => 0,
-                _ => size_of::<UserRegisters>() + header.stack_bytes as usize,
-            };
-            let walked = header.walked_frames as usize * header.walked_bytes as usize;
-            if rest.len() != count * 8 + copied + walked {
-                return Err(unexpected(format!(
-                    "an eBPF sample of {len} bytes with {count} frames, a {copied}-byte copy \
-                     and {walked} bytes of interpreter frames"
-                )));
-            }
-            let (frames, rest) = rest.split_at(count * 8);
-            let (rest, walked) = rest.split_at(copied);
-            let word =
-                |at: usize| u64::from_ne_bytes(frames[at * 8..at * 8 + 8].try_into().unwrap());
-            let frames: Vec<(u64, Option<u64>)> = (0..kernel)
-                .map(|i| (word(i), None))
-                .chain((0..user).map(|i| match ends {
-                    // 0 for the outermost.
-                    true => (
-                        word(kernel + 2 * i),
-                        Some(word(kernel + 2 * i + 1)).filter(|&e| e != 0),
-                    ),
-                    false => (word(kernel + i), None),
-                }))
-                .collect();
-            let copy = (header.copy != 0).then(|| {
-                let (registers, stack) = rest.split_at(size_of::<UserRegisters>());
-                // SAFETY: as for the header, plain numbers, as many bytes.
-                let registers: UserRegisters =
-                    unsafe { std::ptr::read_unaligned(registers.as_ptr().cast()) };
-                UserCopy {
-                    ip: registers.ip,
-                    sp: registers.sp,
-                    bp: registers.bp,
-                    compat: registers.compat != 0,
-                    stack,
-                    full: Some(header.stack_bytes) == self.stack_bytes,
-                }
+            let sample = uhr_ebpf::Sample::parse(&self.buffer)
+                .map_err(|error| unexpected(error.to_string()))?;
+            let header = sample.header;
+            let copy = sample.copy.map(|copy| UserCopy {
+                ip: copy.registers.ip,
+                sp: copy.registers.sp,
+                bp: copy.registers.bp,
+                compat: copy.registers.compat != 0,
+                stack: copy.stack,
+                full: Some(header.stack_bytes) == self.stack_bytes,
             });
-            match wakeup {
-                Some(wakeup) => state.wakeup(&header, &wakeup, frames.into_iter(), copy),
+            match sample.wakeup {
+                Some(wakeup) => state.wakeup(&header, &wakeup, sample.frames(), copy),
                 None => state.ebpf_sample(
                     &header,
-                    frames.into_iter(),
+                    sample.frames(),
                     copy,
                     Some(Walked {
                         interpreters: self.interpreters,
-                        records: walked,
+                        records: sample.walked,
                     }),
                     self.period_ns,
                 ),
@@ -226,10 +175,10 @@ pub(super) fn interrupt_entry(name: &str) -> bool {
 }
 
 /// The first of `frames`, leaf first, in one of the sorted `functions`.
-fn first_frame_in(functions: &[(u64, u64)], frames: &[(u64, Option<u64>)]) -> Option<usize> {
-    frames.iter().enumerate().position(|(i, &(address, _))| {
+fn first_frame_in(functions: &[(u64, u64)], frames: &[Frame]) -> Option<usize> {
+    frames.iter().enumerate().position(|(i, frame)| {
         // All but the leaf are return addresses.
-        let address = address.saturating_sub(u64::from(i > 0));
+        let address = frame.address.saturating_sub(u64::from(i > 0));
         let after = functions.partition_point(|&(start, _)| start <= address);
         after
             .checked_sub(1)
@@ -241,7 +190,7 @@ fn first_frame_in(functions: &[(u64, u64)], frames: &[(u64, Option<u64>)]) -> Op
 /// interpreters that say what they are of.
 struct Walked<'a> {
     interpreters: &'a Interpreters,
-    records: &'a [u8],
+    records: Records<'a>,
 }
 
 /// A sample's frames, leaf first, and where each ends on the stack, where
@@ -260,7 +209,7 @@ impl State {
     fn ebpf_sample(
         &mut self,
         header: &SampleHeader,
-        frames: impl Iterator<Item = (u64, Option<u64>)>,
+        frames: impl Iterator<Item = Frame>,
         copy: Option<UserCopy>,
         walked: Option<Walked>,
         period_ns: u64,
@@ -334,14 +283,14 @@ impl State {
     fn ebpf_frames(
         &mut self,
         header: &SampleHeader,
-        frames: impl Iterator<Item = (u64, Option<u64>)>,
+        frames: impl Iterator<Item = Frame>,
         copy: Option<UserCopy>,
     ) -> EbpfFrames {
         let pid = header.tgid;
         let kernel = header.kernel_frames as usize;
         let mut stack = Vec::new();
         let mut ends = Vec::new();
-        for (i, (address, end)) in frames.enumerate() {
+        for (i, Frame { address, end }) in frames.enumerate() {
             let context = if i < kernel {
                 ChainContext::Kernel
             } else {
@@ -382,7 +331,7 @@ impl State {
         &mut self,
         header: &SampleHeader,
         wakeup: &uhr_ebpf::Wakeup,
-        frames: impl Iterator<Item = (u64, Option<u64>)>,
+        frames: impl Iterator<Item = Frame>,
         copy: Option<UserCopy>,
     ) {
         self.seen_at(header.time_ns);
@@ -463,9 +412,8 @@ impl State {
             walked: at,
             of,
             status,
-            records,
-            // A record is a frame's address, then what was copied of the frame.
-            record_bytes: header.walked_bytes.max(9) as usize,
+            records: records.records,
+            record_bytes: records.record_bytes,
             awaited: header.awaited as usize,
             code: &code,
             cut_short,
@@ -503,6 +451,13 @@ pub(super) fn empty_sample() -> SampleHeader {
     }
 }
 
+/// Frames at `addresses` that say nothing of where they end, for a test.
+#[cfg(test)]
+pub(super) fn frames<const N: usize>(addresses: [u64; N]) -> impl Iterator<Item = Frame> {
+    let frame = |address| Frame { address, end: None };
+    addresses.into_iter().map(frame)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::ids;
@@ -525,13 +480,7 @@ mod tests {
             ..empty_sample()
         };
         for pid in [1, 2, 3] {
-            state.ebpf_sample(
-                &header(pid),
-                [(0xffff_0000_1000, None)].into_iter(),
-                None,
-                None,
-                1000,
-            );
+            state.ebpf_sample(&header(pid), frames([0xffff_0000_1000]), None, None, 1000);
         }
         assert_eq!((state.samples.len(), state.ebpf_untracked), (1, 2));
         assert_eq!(state.samples[0].pid, 1);
@@ -555,7 +504,7 @@ mod tests {
             user_frames: 1,
             ..empty_sample()
         };
-        state.ebpf_sample(&header, [(0x1010, None)].into_iter(), None, None, 1000);
+        state.ebpf_sample(&header, frames([0x1010]), None, None, 1000);
         assert_eq!((state.samples.len(), state.ebpf_untracked), (1, 0));
         let threads = state.take_threads();
         let main: Vec<_> = threads
@@ -586,7 +535,7 @@ mod tests {
             header(event::CPU_CLOCK, 1000, 0),
             header(event::PAGE_FAULT, 167, 0x7f00_0000),
         ] {
-            state.ebpf_sample(&header, [(0x1010, None)].into_iter(), None, None, 1000);
+            state.ebpf_sample(&header, frames([0x1010]), None, None, 1000);
         }
         assert_eq!((state.samples.len(), state.ebpf_samples), (1, 1));
         let faults: Vec<_> = state

@@ -3,21 +3,22 @@
 
 use core::mem::size_of;
 
-use aya_ebpf::bindings::{BPF_F_USER_STACK, BPF_RB_NO_WAKEUP};
+use aya_ebpf::bindings::BPF_F_USER_STACK;
 use aya_ebpf::helpers::{
     bpf_get_current_comm, bpf_get_current_task, bpf_get_smp_processor_id, bpf_get_stack,
-    bpf_ktime_get_ns, bpf_probe_read_kernel,
+    bpf_probe_read_kernel,
 };
 use aya_ebpf::macros::{map, raw_tracepoint};
 use aya_ebpf::maps::{Array, PerCpuArray, RingBuf};
 use aya_ebpf::programs::RawTracePointContext;
 use aya_ebpf::{EbpfContext, Global};
 use uhr_ebpf::{
-    MAX_FRAMES, MAX_STACK_COPY, SampleHeader, UserRegisters, Wakeup, event, mode, walk,
+    MAX_FRAMES, MAX_STACK_COPY, NO_OFFSET, SampleHeader, UserRegisters, Wakeup, event, mode,
 };
 
 use crate::samples::{
-    FRAME, FRAME_WORDS, MAX_STACK, PAGE, STACK_BYTES, copy_stack, saved_user_registers,
+    FRAME, FRAME_WORDS, PAGE, STACK_BYTES, copy_stack, header, kernel_stack, saved_user_registers,
+    stack_limit, write,
 };
 use crate::targets::{active, current, ids, running};
 
@@ -34,7 +35,7 @@ static WAKEUPS_DROPPED: PerCpuArray<u64> = PerCpuArray::with_max_entries(1, 0);
 /// and where it counts them instead of in the preempt count. uhr sets it at
 /// load from the kernel's BTF.
 #[unsafe(no_mangle)]
-static TASK_SOFTIRQS: Global<u32> = Global::new(u32::MAX);
+static TASK_SOFTIRQS: Global<u32> = Global::new(NO_OFFSET);
 
 /// Where the kernel keeps the preempt count, which says whether the CPU
 /// runs an interrupt: this far into each CPU's area, whose addresses the
@@ -132,7 +133,7 @@ fn in_interrupt() -> Option<bool> {
     let at = base.wrapping_add(PREEMPT_COUNT.load()) as *const u32;
     let count = unsafe { bpf_probe_read_kernel(at) }.ok()?;
     let softirqs = match TASK_SOFTIRQS.load() {
-        u32::MAX => 0,
+        NO_OFFSET => 0,
         at => {
             let at = task.wrapping_add(u64::from(at)) as *const u32;
             unsafe { bpf_probe_read_kernel(at) }.ok()?
@@ -148,16 +149,8 @@ fn woken(ctx: &RawTracePointContext, wakeup: Wakeup, user: bool) {
     };
     let woken = unsafe { &mut *woken };
     let frames = woken.frames.as_mut_ptr();
-    let limit = (MAX_STACK.load() as usize).min(MAX_FRAMES);
-    let kernel = unsafe {
-        bpf_get_stack(
-            ctx.as_ptr(),
-            frames.cast(),
-            (MAX_FRAMES * FRAME) as u32,
-            OWN_FRAMES,
-        )
-    };
-    let kernel = (kernel.max(0) as usize / FRAME).min(limit);
+    let limit = stack_limit();
+    let kernel = kernel_stack(ctx, frames.cast(), OWN_FRAMES, limit);
     // As the sampler's, the user frames get the room the kernel's leave.
     let room = (limit - kernel).min(MAX_FRAMES);
     let user = match room {
@@ -173,7 +166,11 @@ fn woken(ctx: &RawTracePointContext, wakeup: Wakeup, user: bool) {
         },
     };
     let user = (user.max(0) as usize / FRAME).min(room);
-    woken.header = header(kernel, user, 0, false);
+    woken.header = SampleHeader {
+        kernel_frames: kernel as u32,
+        user_frames: user as u32,
+        ..header(event::WAKEUP, mode::KERNEL, current())
+    };
     woken.wakeup = wakeup;
     // Never past the room for frames, which the verifier needs to see.
     let bytes = ((kernel + user) * FRAME) & (FRAME_WORDS * FRAME - 1);
@@ -192,16 +189,7 @@ fn woken_with_copy(ctx: &RawTracePointContext, wakeup: Wakeup, user: bool, stack
     };
     let woken = unsafe { &mut *woken };
     let data = woken.data.as_mut_ptr();
-    let limit = (MAX_STACK.load() as usize).min(MAX_FRAMES);
-    let kernel = unsafe {
-        bpf_get_stack(
-            ctx.as_ptr(),
-            data.cast(),
-            (MAX_FRAMES * FRAME) as u32,
-            OWN_FRAMES,
-        )
-    };
-    let kernel = (kernel.max(0) as usize / FRAME).min(limit) & MAX_FRAMES;
+    let kernel = kernel_stack(ctx, data, OWN_FRAMES, stack_limit()) & MAX_FRAMES;
     let registers = if user { saved_user_registers() } else { None };
     let mut copied = 0;
     if let Some(registers) = registers {
@@ -214,7 +202,12 @@ fn woken_with_copy(ctx: &RawTracePointContext, wakeup: Wakeup, user: bool, stack
         let at = at + size_of::<UserRegisters>();
         copied = copy_stack(registers.sp, unsafe { data.add(at) }, stack_bytes);
     }
-    woken.header = header(kernel, 0, copied, registers.is_some());
+    woken.header = SampleHeader {
+        kernel_frames: kernel as u32,
+        stack_bytes: copied as u32,
+        copy: u32::from(registers.is_some()),
+        ..header(event::WAKEUP, mode::KERNEL, current())
+    };
     woken.wakeup = wakeup;
     // Bounded by the most of each part, which the verifier needs to see.
     let bytes = kernel * FRAME
@@ -230,41 +223,5 @@ fn woken_with_copy(ctx: &RawTracePointContext, wakeup: Wakeup, user: bool, stack
 
 /// Writes a wakeup of `len` bytes to the ring buffer.
 fn output(wakeup: *const u8, len: usize) {
-    let bytes = unsafe { core::slice::from_raw_parts(wakeup, len) };
-    // As the samples', read every few milliseconds.
-    if WAKEUPS
-        .output::<[u8]>(bytes, BPF_RB_NO_WAKEUP as u64)
-        .is_err()
-        && let Some(dropped) = WAKEUPS_DROPPED.get_ptr_mut(0)
-    {
-        unsafe { *dropped += 1 };
-    }
-}
-
-/// The header of a wakeup with `kernel` and `user` frames, and `copied`
-/// bytes of user stack if `copy`.
-fn header(kernel: usize, user: usize, copied: usize, copy: bool) -> SampleHeader {
-    let (tgid, tid) = current();
-    SampleHeader {
-        time_ns: unsafe { bpf_ktime_get_ns() },
-        ip: 0,
-        period: 0,
-        address: 0,
-        event: event::WAKEUP,
-        tgid,
-        tid,
-        cpu: unsafe { bpf_get_smp_processor_id() },
-        mode: mode::KERNEL,
-        kernel_frames: kernel as u32,
-        user_frames: user as u32,
-        stack_bytes: copied as u32,
-        copy: u32::from(copy),
-        walk: walk::NONE,
-        walked_frames: 0,
-        walked_bytes: 0,
-        frame_ends: 0,
-        exec: 0,
-        mapped: 0,
-        awaited: 0,
-    }
+    write(&WAKEUPS, &WAKEUPS_DROPPED, wakeup, len);
 }

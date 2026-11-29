@@ -6,8 +6,9 @@ use aya_ebpf::helpers::{bpf_get_current_pid_tgid, bpf_get_current_task, bpf_prob
 use aya_ebpf::macros::{map, tracepoint};
 use aya_ebpf::maps::{Array, HashMap, PerCpuArray};
 use aya_ebpf::programs::TracePointContext;
-use uhr_ebpf::{ACTIVE, HELD};
+use uhr_ebpf::{ACTIVE, HELD, NO_OFFSET, capture};
 
+use crate::counters::count;
 use crate::{mappings, syscalls, walk};
 
 const CLONE_THREAD: u64 = 0x10000;
@@ -23,17 +24,17 @@ static UNFOLLOWED: PerCpuArray<u64> = PerCpuArray::with_max_entries(1, 0);
 /// Where a `task_struct` keeps its process's id and its own, which uhr sets
 /// at load from the kernel's BTF.
 #[unsafe(no_mangle)]
-static TASK_TGID: Global<u32> = Global::new(u32::MAX);
+static TASK_TGID: Global<u32> = Global::new(NO_OFFSET);
 #[unsafe(no_mangle)]
-static TASK_PID: Global<u32> = Global::new(u32::MAX);
+static TASK_PID: Global<u32> = Global::new(NO_OFFSET);
 
-/// Whether the capture runs: uhr sets the first value to 1 when it starts
-/// and back to 0 when it stops. The processes are followed all along.
+/// Whether the capture runs, of `capture`: uhr sets the first value when it
+/// starts and when it stops. The processes are followed all along.
 #[map]
 static RUNNING: Array<u32> = Array::with_max_entries(1, 0);
 
 pub(crate) fn running() -> bool {
-    RUNNING.get(0) == Some(&1)
+    RUNNING.get(0) == Some(&capture::RUNNING)
 }
 
 /// The current tgid and thread id.
@@ -47,7 +48,7 @@ pub(crate) fn ids(task: *const u8) -> Option<(u32, u32)> {
     let (tgid, pid) = (TASK_TGID.load(), TASK_PID.load());
     // An unknown offset reads past the task, where other memory can be
     // read as the ids.
-    if tgid == u32::MAX || pid == u32::MAX {
+    if tgid == NO_OFFSET || pid == NO_OFFSET {
         return None;
     }
     let read = |offset: u32| unsafe {
@@ -76,11 +77,8 @@ pub fn task_newtask(ctx: TracePointContext) -> u32 {
     }) else {
         return 0;
     };
-    if flags & CLONE_THREAD == 0
-        && TARGETS.insert(pid as u32, state, 0).is_err()
-        && let Some(unfollowed) = UNFOLLOWED.get_ptr_mut(0)
-    {
-        unsafe { *unfollowed += 1 };
+    if flags & CLONE_THREAD == 0 && TARGETS.insert(pid as u32, state, 0).is_err() {
+        count(&UNFOLLOWED);
     }
     0
 }
@@ -89,9 +87,9 @@ pub fn task_newtask(ctx: TracePointContext) -> u32 {
 /// process's live threads in that `signal_struct`, which uhr sets at load
 /// from the kernel's BTF.
 #[unsafe(no_mangle)]
-static TASK_SIGNAL: Global<u32> = Global::new(u32::MAX);
+static TASK_SIGNAL: Global<u32> = Global::new(NO_OFFSET);
 #[unsafe(no_mangle)]
-static SIGNAL_LIVE: Global<u32> = Global::new(u32::MAX);
+static SIGNAL_LIVE: Global<u32> = Global::new(NO_OFFSET);
 
 /// Lets go of a process when its last thread exits, so `TARGETS` can't fill
 /// with old ones. Its id is still its own then: the kernel frees it only

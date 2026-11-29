@@ -18,10 +18,11 @@ use aya_ebpf::maps::{Array, HashMap, PerCpuArray, ProgramArray, RingBuf};
 use aya_ebpf::programs::{PerfEventContext, TracePointContext};
 use aya_ebpf::{EbpfContext, Global};
 use uhr_ebpf::{
-    MAX_FRAMES, MAX_STACK_COPY, SampleHeader, UserRegisters, WALKED_BYTES, Walk, event, frames,
-    mode, walk,
+    MAX_FRAMES, MAX_STACK_COPY, NO_OFFSET, SampleHeader, UserRegisters, WALKED_BYTES, Walk, event,
+    frames, mode, tail_call, walk,
 };
 
+use crate::counters::count;
 use crate::mappings;
 use crate::targets::{active, current, running};
 use crate::walk::{self as walker, ROOM};
@@ -72,10 +73,9 @@ static COPIES: Array<Copy> = Array::with_max_entries(1, 0);
 #[unsafe(no_mangle)]
 pub(crate) static STACK_BYTES: Global<u32> = Global::new(0);
 
-/// `walk_frames`, which uhr puts at 0, `walk_native` at 1, `walk_memory`
-/// at 2 and `walk_awaited` at 3.
+/// The programs a sample goes on in, which uhr puts where `tail_call` says.
 #[map]
-static PROGRAMS: ProgramArray = ProgramArray::with_max_entries(4, 0);
+static PROGRAMS: ProgramArray = ProgramArray::with_max_entries(tail_call::PROGRAMS, 0);
 
 /// The state of the thread `walk_frames` found, for `walk_memory`.
 #[map]
@@ -130,22 +130,66 @@ pub(crate) const FRAME: usize = size_of::<u64>();
 /// at load. As in perf's, a sample's kernel and user frames together take
 /// at most this many.
 #[unsafe(no_mangle)]
-pub(crate) static MAX_STACK: Global<u32> = Global::new(MAX_FRAMES as u32);
+static MAX_STACK: Global<u32> = Global::new(MAX_FRAMES as u32);
+
+/// The most frames a stack takes, kernel and user together.
+#[inline(always)]
+pub(crate) fn stack_limit() -> usize {
+    (MAX_STACK.load() as usize).min(MAX_FRAMES)
+}
+
+/// Takes the kernel's frames, leaf first but for the innermost `skip`, to
+/// `to`, which has room for `MAX_FRAMES`, and returns how many, `limit` at
+/// most.
+#[inline(always)]
+pub(crate) fn kernel_stack<C: EbpfContext>(ctx: &C, to: *mut u8, skip: u64, limit: usize) -> usize {
+    let bytes =
+        unsafe { bpf_get_stack(ctx.as_ptr(), to.cast(), (MAX_FRAMES * FRAME) as u32, skip) };
+    (bytes.max(0) as usize / FRAME).min(limit)
+}
+
+/// The header of a sample of the thread with the ids `(tgid, tid)`, taken
+/// now on this CPU at `event` of what it ran in `mode`, with no frames yet.
+#[inline(always)]
+pub(crate) fn header(event: u32, mode: u32, (tgid, tid): (u32, u32)) -> SampleHeader {
+    SampleHeader {
+        time_ns: unsafe { bpf_ktime_get_ns() },
+        ip: 0,
+        period: 0,
+        address: 0,
+        event,
+        tgid,
+        tid,
+        cpu: unsafe { bpf_get_smp_processor_id() },
+        mode,
+        kernel_frames: 0,
+        user_frames: 0,
+        stack_bytes: 0,
+        copy: 0,
+        walk: walk::NONE,
+        walked_frames: 0,
+        walked_bytes: 0,
+        frame_ends: 0,
+        exec: 0,
+        mapped: 0,
+        awaited: 0,
+    }
+}
 
 /// Where a task's flags are in the kernel's `task_struct`, which uhr sets
-/// at load from the kernel's BTF. `u32::MAX` where unknown.
+/// at load from the kernel's BTF. `NO_OFFSET` where unknown.
 #[unsafe(no_mangle)]
-static TASK_FLAGS: Global<u32> = Global::new(u32::MAX);
+static TASK_FLAGS: Global<u32> = Global::new(NO_OFFSET);
 
 /// Where a task's count of the execs of its process is, as for
 /// `TASK_FLAGS`.
 #[unsafe(no_mangle)]
-static TASK_EXEC_ID: Global<u32> = Global::new(u32::MAX);
+static TASK_EXEC_ID: Global<u32> = Global::new(NO_OFFSET);
 
 /// The current task's count of execs, its low 32 bits, or 0 where unknown.
 fn exec() -> u32 {
     let offset = TASK_EXEC_ID.load();
-    if offset == u32::MAX {
+    if offset == NO_OFFSET {
         return 0;
     }
     let task = unsafe { bpf_get_current_task() } as *const u8;
@@ -214,26 +258,15 @@ fn take(ctx: &PerfEventContext, event: u32) -> u32 {
         (ip, mode, kernel, user, ends)
     };
     sample.header = SampleHeader {
-        time_ns: unsafe { bpf_ktime_get_ns() },
         ip,
         period: unsafe { (*ctx.ctx).sample_period },
         address: fault_address(ctx, event),
-        event,
-        tgid,
-        tid,
-        cpu: unsafe { bpf_get_smp_processor_id() },
-        mode,
         kernel_frames: kernel as u32,
         user_frames: user as u32,
-        stack_bytes: 0,
-        copy: 0,
-        walk: walk::NONE,
-        walked_frames: 0,
-        walked_bytes: 0,
         frame_ends: u32::from(ends),
         exec: exec(),
         mapped: mappings::count(tgid),
-        awaited: 0,
+        ..header(event, mode, (tgid, tid))
     };
     if mode != mode::GUEST
         && let Some(process) = process
@@ -254,7 +287,10 @@ fn take(ctx: &PerfEventContext, event: u32) -> u32 {
 /// a function that returns a number.
 #[inline(always)]
 fn walk_next(ctx: &PerfEventContext, process: &Walk, header: &mut SampleHeader) {
-    let next = u32::from(process.frames == frames::NATIVE);
+    let next = match process.frames {
+        frames::NATIVE => tail_call::WALK_NATIVE,
+        _ => tail_call::WALK_FRAMES,
+    };
     unsafe { PROGRAMS.tail_call(ctx, next) };
     header.walk = walk::FAILED;
 }
@@ -262,9 +298,7 @@ fn walk_next(ctx: &PerfEventContext, process: &Walk, header: &mut SampleHeader) 
 /// The bytes of a sample's frames, which interpreter frames go after,
 /// never past the room for them, which the verifier needs to see.
 fn native_frames(header: &SampleHeader) -> usize {
-    let (kernel, user) = (header.kernel_frames as usize, header.user_frames as usize);
-    let words = kernel + user * (1 + header.frame_ends as usize);
-    (words * FRAME) & (FRAME_WORDS * FRAME - 1)
+    (header.frame_words() as usize * FRAME) & (FRAME_WORDS * FRAME - 1)
 }
 
 /// The bytes of a sample with a copy of its stack before its interpreter
@@ -293,7 +327,7 @@ pub fn walk_frames(ctx: PerfEventContext) -> u32 {
         Ok(state) => match STATES.get_ptr_mut(0) {
             Some(states) => {
                 unsafe { *states = state };
-                unsafe { PROGRAMS.tail_call(&ctx, 2) };
+                unsafe { PROGRAMS.tail_call(&ctx, tail_call::WALK_MEMORY) };
                 walk::FAILED
             }
             None => walk::FAILED,
@@ -348,7 +382,7 @@ pub fn walk_native(ctx: PerfEventContext) -> u32 {
                 sample.header.walk = found.0;
                 sample.header.walked_frames = found.1;
                 sample.header.walked_bytes = found.2;
-                unsafe { PROGRAMS.tail_call(&ctx, 3) };
+                unsafe { PROGRAMS.tail_call(&ctx, tail_call::WALK_AWAITED) };
             }
         }
     }
@@ -439,17 +473,13 @@ fn finish((status, frames, each): (u32, u32, u32), awaited: u32, walked: *mut u8
 fn fill_copy(ctx: &PerfEventContext, event: u32, sample: &mut Copy, stack_bytes: usize) -> usize {
     // Not passed in, as a BPF function takes at most five arguments.
     let (tgid, tid) = current();
-    let cpu = unsafe { bpf_get_smp_processor_id() };
     let data = sample.data.as_mut_ptr();
     let regs = unsafe { &(*ctx.ctx).regs };
     let (ip, kernel_mode) = interrupted(regs);
     let (ip, mode, kernel, user) = if in_guest() {
         (0, mode::GUEST, 0, None)
     } else {
-        let limit = (MAX_STACK.load() as usize).min(MAX_FRAMES);
-        let kernel =
-            unsafe { bpf_get_stack(ctx.as_ptr(), data.cast(), (MAX_FRAMES * FRAME) as u32, 0) };
-        let kernel = (kernel.max(0) as usize / FRAME).min(limit);
+        let kernel = kernel_stack(ctx, data, 0, stack_limit());
         let mode = if kernel_mode {
             mode::KERNEL
         } else {
@@ -466,26 +496,15 @@ fn fill_copy(ctx: &PerfEventContext, event: u32, sample: &mut Copy, stack_bytes:
         len += copied;
     }
     sample.header = SampleHeader {
-        time_ns: unsafe { bpf_ktime_get_ns() },
         ip,
         period: unsafe { (*ctx.ctx).sample_period },
         address: fault_address(ctx, event),
-        event,
-        tgid,
-        tid,
-        cpu,
-        mode,
         kernel_frames: kernel as u32,
-        user_frames: 0,
         stack_bytes: copied as u32,
         copy: u32::from(user.is_some()),
-        walk: walk::NONE,
-        walked_frames: 0,
-        walked_bytes: 0,
-        frame_ends: 0,
         exec: exec(),
         mapped: mappings::count(tgid),
-        awaited: 0,
+        ..header(event, mode, (tgid, tid))
     };
     len
 }
@@ -520,15 +539,18 @@ pub(crate) fn copy_stack(sp: u64, to: *mut u8, limit: usize) -> usize {
 
 /// Writes a sample of `len` bytes to the ring buffer.
 fn output(sample: *const u8, len: usize) {
-    let bytes = unsafe { core::slice::from_raw_parts(sample, len) };
-    // uhr reads the ring buffer every few milliseconds, so waking it for
-    // each sample would only cost.
-    if SAMPLES
-        .output::<[u8]>(bytes, BPF_RB_NO_WAKEUP as u64)
-        .is_err()
-        && let Some(dropped) = DROPPED.get_ptr_mut(0)
-    {
-        unsafe { *dropped += 1 };
+    write(&SAMPLES, &DROPPED, sample, len);
+}
+
+/// Writes the `len` bytes at `record` to `ring`, and counts in `dropped`
+/// one that finds it full.
+#[inline(always)]
+pub(crate) fn write(ring: &RingBuf, dropped: &PerCpuArray<u64>, record: *const u8, len: usize) {
+    let bytes = unsafe { core::slice::from_raw_parts(record, len) };
+    // uhr reads the ring buffers every few milliseconds, so waking it for
+    // each record would only cost.
+    if ring.output::<[u8]>(bytes, BPF_RB_NO_WAKEUP as u64).is_err() {
+        count(dropped);
     }
 }
 
@@ -676,11 +698,9 @@ fn stacks(
     kernel_mode: bool,
 ) -> (usize, usize, bool) {
     let frames = sample.frames.as_mut_ptr();
-    let limit = (MAX_STACK.load() as usize).min(MAX_FRAMES);
+    let limit = stack_limit();
     // Like perf's, the user frames get the room the kernel's leave.
-    let kernel =
-        unsafe { bpf_get_stack(ctx.as_ptr(), frames.cast(), (MAX_FRAMES * FRAME) as u32, 0) };
-    let kernel = (kernel.max(0) as usize / FRAME).min(limit);
+    let kernel = kernel_stack(ctx, frames.cast(), 0, limit);
     // Never more than the difference, but the verifier needs to see it is
     // no more than the room for frames.
     let room = (limit - kernel).min(MAX_FRAMES);
@@ -715,7 +735,7 @@ fn stacks(
 fn in_guest() -> bool {
     const PF_VCPU: u32 = 0x1;
     let offset = TASK_FLAGS.load();
-    if offset == u32::MAX {
+    if offset == NO_OFFSET {
         return false;
     }
     let task = unsafe { bpf_get_current_task() } as *const u8;
