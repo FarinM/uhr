@@ -24,7 +24,7 @@ use uhr_core::flamegraph;
 use uhr_core::metric::Metric;
 use uhr_core::overview;
 use uhr_core::query::{self, GroupBy, Query};
-use uhr_core::recording::{Mode, RegionKind, read_manifest};
+use uhr_core::recording::{MAX_FREQUENCY_HZ, Mode, RegionKind, read_manifest};
 use uhr_core::symbols;
 use uhr_core::text;
 use uhr_core::wall_clock::{self, Time};
@@ -165,8 +165,8 @@ struct RecordArgs {
     /// Directory for the recording. Must not exist
     #[arg(short, long)]
     output: PathBuf,
-    /// Samples per second
-    #[arg(short = 'F', long, default_value_t = 999, value_parser = clap::value_parser!(u64).range(1..))]
+    /// Samples per second, at most one each nanosecond
+    #[arg(short = 'F', long, default_value_t = 999, value_parser = clap::value_parser!(u64).range(1..=MAX_FREQUENCY_HZ))]
     frequency: u64,
     /// Skip resolving function names. Run `uhr symbolize` later
     #[arg(long)]

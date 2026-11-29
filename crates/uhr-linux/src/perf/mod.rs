@@ -849,7 +849,7 @@ fn log_summary(recording: &Recording, out: &Path) {
     }
     for stream in &recording.manifest.streams {
         if let Some(sampling) = stream.collector.sampling()
-            && sampling.frequency_hz != sampling.requested_frequency_hz
+            && sampling.frequency_hz < sampling.requested_frequency_hz
         {
             let sampler = match stream.collector {
                 Collector::Perf { .. } => "perf",

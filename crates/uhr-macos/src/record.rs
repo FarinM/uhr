@@ -19,9 +19,10 @@ use framehop::FrameAddress;
 use tracing::{info, warn};
 use uhr_core::interrupts::Interrupts;
 use uhr_core::recording::{
-    self, Clock, ClockReading, Collector, Exit, FORMAT_VERSION, Frame, KernelSymbols, Manifest,
-    Mapping, MemoryReading, MissingSignal, Origin, Platform, Recording, Sampling, Signal,
-    StackCoverage, Stream, StreamCoverage, Thread, ThreadName, Unwinding, WallClock,
+    self, Clock, ClockReading, Collector, Exit, FORMAT_VERSION, Frame, KernelSymbols,
+    MAX_FREQUENCY_HZ, Manifest, Mapping, MemoryReading, MissingSignal, Origin, Platform, Recording,
+    Sampling, Signal, StackCoverage, Stream, StreamCoverage, Thread, ThreadName, Unwinding,
+    WallClock,
 };
 use uhr_core::runtimes::stacks::Interpreters;
 use uhr_core::symbols;
@@ -53,6 +54,8 @@ pub enum Error {
     Blocked { detail: String, fix: Option<String> },
     #[error("no command to record")]
     NoCommand,
+    #[error("uhr samples from 1 to {MAX_FREQUENCY_HZ} times a second, not {0}")]
+    Frequency(u64),
     #[error("no process has the pid {0}")]
     NoProcess(u32),
     #[error("interrupted before the capture started")]
@@ -116,7 +119,8 @@ fn io_error(action: &'static str, path: &Path) -> impl FnOnce(io::Error) -> Erro
 
 pub struct RecordOptions {
     pub target: Target,
-    /// How often to poll each thread.
+    /// How often to poll each thread, from 1 to `MAX_FREQUENCY_HZ` times
+    /// a second.
     pub frequency_hz: u64,
     /// Turn the time between polls that a thread did not run into time off
     /// CPU.
@@ -169,6 +173,9 @@ const HELLO_PATIENCE: Duration = Duration::from_secs(5);
 /// that comes before the capture starts ends it with nothing recorded, so
 /// callers can count interrupts from before they call.
 pub fn record(options: &RecordOptions, interrupts: &Interrupts, out: &Path) -> Result<Recording> {
+    if !(1..=MAX_FREQUENCY_HZ).contains(&options.frequency_hz) {
+        return Err(Error::Frequency(options.frequency_hz));
+    }
     let ready = match &options.target {
         Target::Launch(command) => {
             let program = command.first().ok_or(Error::NoCommand)?;
@@ -521,7 +528,7 @@ struct Ticks {
 
 impl Ticks {
     fn new(frequency_hz: u64) -> Self {
-        let period = Duration::from_nanos(1_000_000_000 / frequency_hz.max(1));
+        let period = Duration::from_nanos(1_000_000_000 / frequency_hz);
         Self {
             period,
             next: Instant::now() + period,

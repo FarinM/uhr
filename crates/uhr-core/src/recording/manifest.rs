@@ -179,6 +179,10 @@ impl Collector {
     }
 }
 
+/// The most a collector samples in a second: the time between two samples
+/// is a whole number of nanoseconds.
+pub const MAX_FREQUENCY_HZ: u64 = 1_000_000_000;
+
 /// How a collector sampled CPU time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Sampling {

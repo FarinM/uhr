@@ -634,6 +634,18 @@ fn preserves_the_targets_numeric_exit_code() {
 }
 
 #[test]
+fn refuses_a_frequency_above_one_sample_each_nanosecond() {
+    let dir = common::scratch("refuses_frequency");
+    let output = record(&dir.join("rec"), &["-F", "1000000001"], &["true"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("1000000001 is not in 1..=1000000000"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn refuses_a_staging_directory_left_behind() {
     let dir = common::scratch("refuses_leftover_staging");
     fs::create_dir(dir.join("rec.partial")).unwrap();
