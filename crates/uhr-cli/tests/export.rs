@@ -1,4 +1,6 @@
 //! Export is available on every platform and needs no recording privileges.
+mod common;
+
 use std::fs;
 use std::io::Read;
 use std::path::PathBuf;
@@ -8,12 +10,10 @@ use flate2::read::GzDecoder;
 use serde_json::Value;
 use uhr_core::recording::*;
 
-const UHR: &str = env!("CARGO_BIN_EXE_uhr");
+use common::{UHR, scratch, uhr, uhr_fails};
 
 fn recording(name: &str) -> (PathBuf, PathBuf) {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = scratch(name);
     let rec = dir.join("rec");
     let manifest = Manifest {
         start_ns: Some(1_000_000),
@@ -79,18 +79,9 @@ fn recording(name: &str) -> (PathBuf, PathBuf) {
 fn exports_an_existing_recording_and_reports_coverage() {
     let (rec, out) = recording("export_existing");
     let manifest = fs::read(rec.join("manifest.json")).unwrap();
-    let ran = Command::new(UHR)
-        .arg("export")
-        .arg(&rec)
-        .args(["--format", "firefox", "--json", "-o"])
-        .arg(&out)
-        .output()
-        .unwrap();
-    assert!(
-        ran.status.success(),
-        "{}",
-        String::from_utf8_lossy(&ran.stderr)
-    );
+    let (rec_arg, out_arg) = (rec.to_str().unwrap(), out.to_str().unwrap());
+    let format = ["--format", "firefox", "--json"];
+    let ran = uhr(&[&["export", rec_arg][..], &format, &["-o", out_arg]].concat());
     let report: Value = serde_json::from_slice(&ran.stdout).unwrap();
     assert_eq!(report["cpu_ns"], 1_111_110);
     assert_eq!(report["unnamed_cpu_ns"], 1_111_110);
@@ -112,18 +103,9 @@ fn exports_an_existing_recording_and_reports_coverage() {
 #[test]
 fn exports_a_selected_thread_and_time_range() {
     let (rec, out) = recording("export_filtered");
-    let ran = Command::new(UHR)
-        .arg("export")
-        .arg(&rec)
-        .args(["--thread", "work*", "--from", "2ms", "--to", "3ms", "-o"])
-        .arg(&out)
-        .output()
-        .unwrap();
-    assert!(
-        ran.status.success(),
-        "{}",
-        String::from_utf8_lossy(&ran.stderr)
-    );
+    let (rec_arg, out_arg) = (rec.to_str().unwrap(), out.to_str().unwrap());
+    let filter = ["--thread", "work*", "--from", "2ms", "--to", "3ms"];
+    let ran = uhr(&[&["export", rec_arg][..], &filter, &["-o", out_arg]].concat());
     assert!(String::from_utf8_lossy(&ran.stdout).contains("profiler.firefox.com"));
     let profile: Value = serde_json::from_slice(&fs::read(out).unwrap()).unwrap();
     assert_eq!(profile["threads"].as_array().unwrap().len(), 1);
@@ -136,18 +118,12 @@ fn compresses_an_export_named_gz() {
     let (rec, out) = recording("export_gzip");
     let compressed = out.with_extension("json.gz");
     for output in [&out, &compressed] {
-        let ran = Command::new(UHR)
-            .arg("export")
-            .arg(&rec)
-            .arg("-o")
-            .arg(output)
-            .output()
-            .unwrap();
-        assert!(
-            ran.status.success(),
-            "{}",
-            String::from_utf8_lossy(&ran.stderr)
-        );
+        uhr(&[
+            "export",
+            rec.to_str().unwrap(),
+            "-o",
+            output.to_str().unwrap(),
+        ]);
     }
     let mut profile = Vec::new();
     GzDecoder::new(&fs::read(compressed).unwrap()[..])
@@ -159,27 +135,21 @@ fn compresses_an_export_named_gz() {
 #[test]
 fn does_not_create_an_empty_export_or_overwrite_existing_files() {
     let (rec, out) = recording("export_errors");
-    let ran = Command::new(UHR)
-        .arg("export")
-        .arg(&rec)
-        .args(["--pid", "999", "-o"])
-        .arg(&out)
-        .output()
-        .unwrap();
-    assert!(!ran.status.success());
-    assert!(String::from_utf8_lossy(&ran.stderr).contains("nothing to export"));
+    let rec_arg = rec.to_str().unwrap();
+    let stderr = uhr_fails(&[
+        "export",
+        rec_arg,
+        "--pid",
+        "999",
+        "-o",
+        out.to_str().unwrap(),
+    ]);
+    assert!(stderr.contains("nothing to export"), "{stderr}");
     assert!(!out.exists());
     let out = rec.join("manifest.json");
     let before = fs::read(&out).unwrap();
-    let ran = Command::new(UHR)
-        .arg("export")
-        .arg(&rec)
-        .arg("-o")
-        .arg(&out)
-        .output()
-        .unwrap();
-    assert!(!ran.status.success());
-    assert!(String::from_utf8_lossy(&ran.stderr).contains("output must not already exist"));
+    let stderr = uhr_fails(&["export", rec_arg, "-o", out.to_str().unwrap()]);
+    assert!(stderr.contains("output must not already exist"), "{stderr}");
     assert_eq!(fs::read(out).unwrap(), before);
 }
 

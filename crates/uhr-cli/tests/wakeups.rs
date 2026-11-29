@@ -7,24 +7,15 @@ mod common;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
 use uhr_core::recording::{OffCPUInterval, Origin, Recording, Signal, ThreadState, Waker};
 
-use common::{compile, scratch, uhr, uhr_as_root};
+use common::{Bystander, compile, json, one_at_a_time, require, scratch, uhr, uhr_as_root};
 
-/// Each test's eBPF programs see every wakeup on the machine, so they take
-/// turns.
-static EBPF: Mutex<()> = Mutex::new(());
-
-fn one_at_a_time() -> MutexGuard<'static, ()> {
-    EBPF.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Records `waits` as root with `flags`. `None` where uhr can't be root.
-fn record_waits(name: &str, flags: &[&str]) -> Option<(PathBuf, Recording)> {
+/// Records `waits` as root with `flags`.
+fn record_waits(name: &str, flags: &[&str]) -> (PathBuf, Recording) {
     let dir = scratch(name);
     let program = dir.join("waits");
     compile("waits", &program, "-O2");
@@ -32,16 +23,14 @@ fn record_waits(name: &str, flags: &[&str]) -> Option<(PathBuf, Recording)> {
     let mut args = vec!["record", "-o", recording.to_str().unwrap()];
     args.extend(flags);
     args.extend(["--", program.to_str().unwrap()]);
-    uhr_as_root(&args, &recording)?;
+    uhr_as_root(&args, &recording);
     let read = Recording::read(&recording).unwrap();
-    Some((recording, read))
+    (recording, read)
 }
 
 /// The time off CPU of the overview of `recording`.
 fn off_cpu(recording: &Path) -> serde_json::Value {
-    let args = ["overview", recording.to_str().unwrap(), "--json"];
-    let overview: serde_json::Value = serde_json::from_slice(&uhr(&args).stdout).unwrap();
-    overview["off_cpu"].clone()
+    json(&["overview", recording.to_str().unwrap()])["off_cpu"].clone()
 }
 
 /// Each thread's last name.
@@ -73,11 +62,11 @@ fn kernel_functions(recording: &Recording, stack: u32) -> Vec<&str> {
 
 #[test]
 fn sees_what_woke_each_waiting_thread() {
-    let _turn = one_at_a_time();
-    let Some((path, recording)) = record_waits("wakeups", &[]) else {
-        eprintln!("skipped: needs root through sudo without a password");
+    if !require::ebpf() {
         return;
-    };
+    }
+    let _turn = one_at_a_time();
+    let (path, recording) = record_waits("wakeups", &[]);
     let ebpf = &recording.manifest.streams;
     let ebpf = ebpf.iter().find(|s| s.id == "ebpf").unwrap();
     assert!(ebpf.signals.contains(&Signal::Wakeups), "{ebpf:?}");
@@ -131,13 +120,13 @@ fn sees_what_woke_each_waiting_thread() {
 
 #[test]
 fn finds_who_let_go_of_the_lock_a_thread_waited_for() {
-    let _turn = one_at_a_time();
-    let Some((path, recording)) = record_waits("waker_query", &[]) else {
-        eprintln!("skipped: needs root through sudo without a password");
+    if !require::ebpf() {
         return;
-    };
+    }
+    let _turn = one_at_a_time();
+    let (path, recording) = record_waits("waker_query", &[]);
     let query = |group_by| -> serde_json::Value {
-        let args = [
+        json(&[
             "query",
             path.to_str().unwrap(),
             "--group-by",
@@ -146,9 +135,7 @@ fn finds_who_let_go_of_the_lock_a_thread_waited_for() {
             "off-cpu",
             "--under",
             "wait_for_lock",
-            "--json",
-        ];
-        serde_json::from_slice(&uhr(&args).stdout).unwrap()
+        ])
     };
     let share = |row: &serde_json::Value, field| row[field].as_f64().unwrap();
 
@@ -171,34 +158,30 @@ fn finds_who_let_go_of_the_lock_a_thread_waited_for() {
 }
 
 /// Records `program`, run on `cpus` with `arg`, by attaching to it as root
-/// for a second, with its process id. `None` where uhr can't be root.
+/// for a second, with its process id. `None` where the host lacks what
+/// that needs.
 fn record_attached(name: &str, program: &str, cpus: &str, arg: &str) -> Option<(u32, Recording)> {
+    if !require::ebpf() || !require::tools(&["taskset"]) {
+        return None;
+    }
     let dir = scratch(name);
     let binary = dir.join(program);
     compile(program, &binary, "-O2");
-    let Ok(mut target) = Command::new("taskset")
-        .args(["-c", cpus])
-        .arg(&binary)
-        .arg(arg)
-        .stdout(Stdio::null())
-        .spawn()
-    else {
-        eprintln!("skipped: needs taskset");
-        return None;
-    };
+    let target = Bystander::start(
+        Command::new("taskset")
+            .args(["-c", cpus])
+            .arg(&binary)
+            .arg(arg),
+    );
     thread::sleep(Duration::from_millis(100));
     let recording = dir.join("rec");
     let rec = recording.to_str().unwrap();
     let pid = target.id().to_string();
     let args = ["record", "-o", rec, "--pid", &pid, "--duration", "1s"];
-    let recorded = uhr_as_root(&args, &recording);
-    target.kill().unwrap();
-    target.wait().unwrap();
-    if recorded.is_none() {
-        eprintln!("skipped: needs root through sudo without a password");
-        return None;
-    }
-    Some((target.id(), Recording::read(&recording).unwrap()))
+    uhr_as_root(&args, &recording);
+    let target_pid = target.id();
+    drop(target);
+    Some((target_pid, Recording::read(&recording).unwrap()))
 }
 
 #[test]
@@ -263,7 +246,8 @@ fn a_softirq_wakes_a_thread_rather_than_the_one_it_ran_on() {
     let received = recording.off_cpu.iter().filter(|i| i.tid != sender);
     let woken: Vec<_> = received.filter_map(|i| i.wakeup.as_ref()).collect();
     assert!(woken.len() >= 100, "{}", woken.len());
-    if recording.manifest.kernel_symbols != uhr_core::recording::KernelSymbols::Saved {
+    let saved = recording.manifest.kernel_symbols == uhr_core::recording::KernelSymbols::Saved;
+    if !require::kernel_symbols(saved) {
         return;
     }
     let in_softirq = |stack: &[&str]| {
@@ -281,26 +265,26 @@ fn a_softirq_wakes_a_thread_rather_than_the_one_it_ran_on() {
 
 #[test]
 fn another_probe_leaves_wakers_stacks_as_they_are() {
+    if !require::ebpf() {
+        return;
+    }
     let _turn = one_at_a_time();
     // With a second probe, the kernel gets to each through one more function.
-    let probe = Command::new("sudo")
+    let mut probe = Command::new("sudo")
         .args(["-n", "perf", "stat", "-a", "-e", "sched:sched_waking"])
         .args(["--", "sleep", "5"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
-    let Ok(mut probe) = probe else {
-        eprintln!("skipped: needs sudo");
-        return;
-    };
+        .spawn()
+        .unwrap();
     thread::sleep(Duration::from_secs(1));
-    let recorded = record_waits("wakeups_other_probe", &[]);
-    let probed = probe.wait().unwrap().success();
-    let (Some((_, recording)), true) = (recorded, probed) else {
-        eprintln!("skipped: needs root through sudo without a password, and perf's tracepoints");
+    let (_, recording) = record_waits("wakeups_other_probe", &[]);
+    if !probe.wait().unwrap().success() {
+        require::skip("perf's tracepoints, for a second probe of wakeups");
         return;
-    };
-    if recording.manifest.kernel_symbols != uhr_core::recording::KernelSymbols::Saved {
+    }
+    let saved = recording.manifest.kernel_symbols == uhr_core::recording::KernelSymbols::Saved;
+    if !require::kernel_symbols(saved) {
         return;
     }
     let woken = recording.off_cpu.iter();
@@ -314,11 +298,11 @@ fn another_probe_leaves_wakers_stacks_as_they_are() {
 
 #[test]
 fn sees_no_wakeups_when_asked_not_to() {
-    let _turn = one_at_a_time();
-    let Some((path, recording)) = record_waits("no_wakeups", &["--no-wakeups"]) else {
-        eprintln!("skipped: needs root through sudo without a password");
+    if !require::ebpf() {
         return;
-    };
+    }
+    let _turn = one_at_a_time();
+    let (path, recording) = record_waits("no_wakeups", &["--no-wakeups"]);
     let streams = recording.manifest.streams.iter();
     assert!(
         streams
@@ -335,6 +319,9 @@ fn sees_no_wakeups_when_asked_not_to() {
 
 #[test]
 fn says_why_it_saw_no_wakeups_without_root() {
+    if !require::no_ebpf() {
+        return;
+    }
     let dir = scratch("wakeups_unprivileged");
     let program = dir.join("waits");
     compile("waits", &program, "-O2");
@@ -343,13 +330,6 @@ fn says_why_it_saw_no_wakeups_without_root() {
     uhr(&["record", "-o", rec, "--", program.to_str().unwrap()]);
     let recording = Recording::read(&recording).unwrap();
     let streams = recording.manifest.streams.iter();
-    if streams
-        .clone()
-        .any(|s| s.signals.contains(&Signal::Wakeups))
-    {
-        eprintln!("skipped: uhr may load its eBPF programs without root here");
-        return;
-    }
     let missing = streams.flat_map(|s| &s.missing_signals);
     let mut missing = missing.chain(&recording.manifest.missing_signals);
     let wakeups = missing.find(|m| m.signal == Signal::Wakeups).unwrap();

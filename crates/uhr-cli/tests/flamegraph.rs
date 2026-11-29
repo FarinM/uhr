@@ -6,11 +6,10 @@ mod common;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use serde_json::Value;
 
-use common::{UHR, compile, scratch, uhr};
+use common::{compile, scratch, uhr, uhr_fails};
 
 /// A recording of main calling spin through from_a for 75% of the time
 /// and from_b for 25%, and where to write its graph.
@@ -19,14 +18,7 @@ fn record(name: &str) -> (PathBuf, PathBuf) {
     let program = dir.join("paths");
     compile("paths", &program, "-O2");
     let recording = dir.join("rec");
-    uhr(&[
-        "record",
-        "-o",
-        recording.to_str().unwrap(),
-        "--",
-        program.to_str().unwrap(),
-        "100",
-    ]);
+    common::record(&recording, &[], &[program.to_str().unwrap(), "100"]);
     (recording, dir.join("graph"))
 }
 
@@ -86,13 +78,8 @@ fn folds_the_stacks_from_a_function() {
 #[test]
 fn says_when_nothing_is_left_to_draw() {
     let (recording, output) = record("flamegraph_empty");
-    let failed = Command::new(UHR)
-        .args(["flamegraph", recording.to_str().unwrap()])
-        .args(["-o", output.to_str().unwrap(), "--pid", "1"])
-        .output()
-        .unwrap();
-    assert!(!failed.status.success());
-    let stderr = String::from_utf8_lossy(&failed.stderr);
+    let (rec, out) = (recording.to_str().unwrap(), output.to_str().unwrap());
+    let stderr = uhr_fails(&["flamegraph", rec, "-o", out, "--pid", "1"]);
     assert!(stderr.contains("nothing to draw"), "{stderr}");
     assert!(!output.exists());
 }

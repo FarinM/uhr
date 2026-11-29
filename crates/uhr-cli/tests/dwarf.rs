@@ -4,35 +4,21 @@
 
 mod common;
 
-use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use serde_json::Value;
 
 use common::{
-    compile, compile_rust, compile_with_flags, compile_without_frame_pointers, scratch, uhr,
+    compile, compile_rust, compile_with_flags, compile_without_frame_pointers, manifest, scratch,
+    uhr, uhr_fails,
 };
 
 fn record(dir: &Path, program: &Path, extra: &[&str], args: &[&str]) -> PathBuf {
     let recording = dir.join("rec");
-    let mut all = vec![
-        "record",
-        "-o",
-        recording.to_str().unwrap(),
-        "--unwind",
-        "dwarf",
-    ];
-    all.extend(extra);
-    all.push("--");
-    all.push(program.to_str().unwrap());
-    all.extend(args);
-    uhr(&all);
+    let flags = [&["--unwind", "dwarf"], extra].concat();
+    let command = [&[program.to_str().unwrap()], args].concat();
+    common::record(&recording, &flags, &command);
     recording
-}
-
-fn manifest(recording: &Path) -> Value {
-    serde_json::from_slice(&fs::read(recording.join("manifest.json")).unwrap()).unwrap()
 }
 
 /// The stack counts of the streams that took stacks, added up: perf's, or
@@ -191,27 +177,18 @@ fn does_not_unwind_32_bit_code_whose_file_is_gone() {
 #[test]
 fn a_stack_size_needs_dwarf_unwinding() {
     let dir = scratch("dwarf_stack_size_without_dwarf");
-    let output = Command::new(common::UHR)
-        .arg("record")
-        .arg("-o")
-        .arg(dir.join("rec"))
-        .args(["--stack-size", "4096", "--", "true"])
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("--unwind dwarf"));
+    let recording = dir.join("rec");
+    let rec = recording.to_str().unwrap();
+    let stderr = uhr_fails(&["record", "-o", rec, "--stack-size", "4096", "--", "true"]);
+    assert!(stderr.contains("--unwind dwarf"), "{stderr}");
 }
 
 #[test]
 fn a_stack_size_is_in_whole_words() {
     let dir = scratch("dwarf_stack_size_in_words");
-    let output = Command::new(common::UHR)
-        .arg("record")
-        .arg("-o")
-        .arg(dir.join("rec"))
-        .args(["--unwind", "dwarf", "--stack-size", "9", "--", "true"])
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("multiple of 8"));
+    let recording = dir.join("rec");
+    let rec = recording.to_str().unwrap();
+    let size = ["--unwind", "dwarf", "--stack-size", "9"];
+    let stderr = uhr_fails(&[&["record", "-o", rec][..], &size, &["--", "true"]].concat());
+    assert!(stderr.contains("multiple of 8"), "{stderr}");
 }

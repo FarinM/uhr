@@ -1,9 +1,13 @@
+mod common;
+
 use uhr_core::call_paths::{CallPaths, Error, Node, Omitted, Query, run};
 use uhr_core::filter::Filter;
 use uhr_core::functions;
 use uhr_core::metric::Metric;
 use uhr_core::recording::*;
 use uhr_core::symbols::{FrameName, InlineFrame, Symbols};
+
+use common::{binary_frame, coverage, frame, manifest, stacks};
 
 /// The binary's functions by frame id, then a kernel frame.
 const FUNCTIONS: [(&str, u32); 8] = [
@@ -31,23 +35,9 @@ const KERNEL: u32 = 8;
 fn recording() -> Recording {
     let mut frames: Vec<Frame> = FUNCTIONS
         .iter()
-        .map(|&(_, address)| Frame {
-            origin: Origin::Binary,
-            address: address as u64,
-            mapping: Some(0),
-            file_offset: Some(address as u64),
-            return_address: false,
-            interpreted: None,
-        })
+        .map(|&(_, address)| binary_frame(address as u64, 0))
         .collect();
-    frames.push(Frame {
-        origin: Origin::Kernel,
-        address: 0xffff_0000,
-        mapping: None,
-        file_offset: None,
-        return_address: false,
-        interpreted: None,
-    });
+    frames.push(frame(Origin::Kernel, 0xffff_0000));
     let stacks: Vec<(Vec<u32>, u64)> = vec![
         (vec![3, 1, 0], 6),
         (vec![3, 2, 0], 2),
@@ -79,19 +69,7 @@ fn recording() -> Recording {
     let manifest = Manifest {
         start_ns: Some(0),
         end_ns: Some(10),
-        ..Manifest::new(
-            Platform {
-                os: "linux".into(),
-                arch: "x86_64".into(),
-            },
-            Target {
-                command: vec!["app".into()],
-                launched: true,
-                runtime_support: Some(Vec::new()),
-                exit: None,
-            },
-            KernelSymbols::Saved,
-        )
+        ..manifest()
     };
     Recording {
         mappings: vec![Mapping {
@@ -384,24 +362,11 @@ fn follows_off_cpu_time_through_the_paths() {
         },
         signals: vec![Signal::OffCPUTime, Signal::OffCPUStacks],
         missing_signals: Vec::new(),
-        coverage: StreamCoverage {
-            lost_events: 0,
-            stacks: Some(StackCoverage {
-                unwinding: Unwinding::FramePointers,
-                stack_copy_bytes: None,
-                samples: 15,
-                page_fault_samples: None,
-                off_cpu_intervals: Some(3),
-                throttle_events: Some(0),
-                max_stack_depth: 127,
-                stacks_at_stack_limit: 0,
-                stacks_cut_at_stack_copy: None,
-                stacks_not_unwound: None,
-                interpreters: Vec::new(),
-            }),
-            overhead_ns: None,
-            known_biases: Vec::new(),
-        },
+        coverage: coverage(StackCoverage {
+            samples: 15,
+            off_cpu_intervals: Some(3),
+            ..stacks()
+        }),
     });
     let interval = |stack, end_ns| OffCPUInterval {
         start_ns: 0,

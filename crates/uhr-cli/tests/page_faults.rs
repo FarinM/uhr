@@ -6,29 +6,18 @@
 mod common;
 
 use std::fs;
-use std::path::Path;
-use std::process::Command;
 
 use serde_json::Value;
 
-use common::{UHR, compile, glibc_names_memory, kernel_names_memory, scratch, uhr, uhr_as_root};
-
-const PROGRAMS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../test-programs");
+use common::{
+    PROGRAMS, compile, glibc_names_memory, json, manifest, record_as_root, require, runtimes,
+    scratch, uhr, uhr_as_root, uhr_fails,
+};
 
 /// The pages `grow 64` touches: 64 MiB in pages of this host's size.
 fn pages() -> f64 {
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     (64 << 20) as f64 / page as f64
-}
-
-fn json(args: &[&str]) -> Value {
-    let mut args = args.to_vec();
-    args.push("--json");
-    serde_json::from_slice(&uhr(&args).stdout).unwrap()
-}
-
-fn manifest(recording: &str) -> Value {
-    serde_json::from_slice(&fs::read(Path::new(recording).join("manifest.json")).unwrap()).unwrap()
 }
 
 fn stream<'a>(manifest: &'a Value, id: &str) -> &'a Value {
@@ -122,33 +111,21 @@ fn samples_where_a_program_first_touches_memory() {
 
 #[test]
 fn samples_page_faults_with_its_ebpf_programs() {
-    let dir = scratch("page_faults_ebpf");
-    let program = dir.join("grow");
-    compile("grow", &program, "-O2");
-    let recording = dir.join("rec");
-    let rec = recording.to_str().unwrap();
-    let program = program.to_str().unwrap();
-    let args = [
-        "record",
-        "--sampler",
-        "ebpf",
-        "-o",
-        rec,
-        "--",
-        program,
-        "64",
-        "0",
-        "0",
-    ];
-    if uhr_as_root(&args, &recording).is_none() {
-        eprintln!("skipped: needs root through sudo without a password");
+    let (flags, args) = (["--sampler", "ebpf"], ["64", "0", "0"]);
+    let Some(recording) = record_as_root("page_faults_ebpf", "grow", &flags, &args) else {
         return;
-    }
-    check_grown(rec, "ebpf");
+    };
+    check_grown(recording.to_str().unwrap(), "ebpf");
 }
 
 #[test]
 fn names_the_python_functions_that_first_touch_memory() {
+    if !require::ebpf() {
+        return;
+    }
+    let Some(python) = runtimes::any_python() else {
+        return;
+    };
     let dir = scratch("page_faults_python");
     let recording = dir.join("rec");
     let rec = recording.to_str().unwrap();
@@ -162,13 +139,10 @@ fn names_the_python_functions_that_first_touch_memory() {
         "-o",
         rec,
         "--",
-        "python3",
+        python.to_str().unwrap(),
         &script,
     ];
-    if uhr_as_root(&args, &recording).is_none() {
-        eprintln!("skipped: needs root through sudo without a password");
-        return;
-    }
+    uhr_as_root(&args, &recording);
     let result = faults_by_function(rec);
     let build = row(&result, |row| {
         row["module"] == "[python]" && row["function"] == "build"
@@ -195,19 +169,14 @@ fn samples_no_page_faults_when_told_not_to() {
         .collect();
     assert!(!signals.iter().any(|s| *s == "page_faults"), "{signals:?}");
 
-    let query = Command::new(UHR)
-        .args([
-            "query",
-            rec,
-            "--metric",
-            "page-faults",
-            "--group-by",
-            "function",
-        ])
-        .output()
-        .unwrap();
-    assert!(!query.status.success());
-    let stderr = String::from_utf8_lossy(&query.stderr);
+    let stderr = uhr_fails(&[
+        "query",
+        rec,
+        "--metric",
+        "page-faults",
+        "--group-by",
+        "function",
+    ]);
     assert!(stderr.contains("--no-page-faults"), "{stderr}");
 }
 
@@ -277,8 +246,7 @@ fn tells_the_regions_a_program_grew_apart() {
 
 #[test]
 fn names_the_regions_as_the_program_named_its_memory() {
-    if !kernel_names_memory() {
-        eprintln!("skipped: needs Linux 5.17 or later, built with CONFIG_ANON_VMA_NAME");
+    if !require::named_memory() {
         return;
     }
     let dir = scratch("page_faults_named");
@@ -326,13 +294,7 @@ fn says_only_page_faults_were_in_regions() {
         &["--group-by", "region"][..],
         &["--group-by", "function", "--region", "heap"][..],
     ] {
-        let query = Command::new(UHR)
-            .args(["query", rec])
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(!query.status.success(), "{args:?}");
-        let stderr = String::from_utf8_lossy(&query.stderr);
+        let stderr = uhr_fails(&[&["query", rec], args].concat());
         assert!(stderr.contains("--metric page-faults"), "{stderr}");
     }
 }

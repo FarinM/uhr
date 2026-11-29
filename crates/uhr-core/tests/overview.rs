@@ -1,8 +1,12 @@
+mod common;
+
 use uhr_core::filter::{self, Filter};
 use uhr_core::overview::{
     Error, Memory, MemoryRow, MemoryUsage, OffCPUTime, Overview, ThreadRow, Window, run,
 };
 use uhr_core::recording::*;
+
+use common::{coverage, frame, name, sample, stacks};
 
 fn thread(tid: u32, start_ns: Option<u64>, end_ns: Option<u64>) -> Thread {
     Thread {
@@ -13,27 +17,6 @@ fn thread(tid: u32, start_ns: Option<u64>, end_ns: Option<u64>) -> Thread {
         start_ns,
         end_ns,
         main: tid == 1,
-    }
-}
-
-fn name(tid: u32, time_ns: Option<u64>, name: &str) -> ThreadName {
-    ThreadName {
-        pid: 1,
-        tid,
-        time_ns,
-        name: name.into(),
-    }
-}
-
-fn sample(pid: u32, tid: u32, time_ns: u64, mode: Mode, cpu_ns: u64) -> Sample {
-    Sample {
-        time_ns,
-        pid,
-        tid,
-        cpu: None,
-        mode,
-        stack: Some(0),
-        cpu_ns,
     }
 }
 
@@ -63,24 +46,10 @@ fn stream(kernel: bool) -> Stream {
         },
         signals,
         missing_signals,
-        coverage: StreamCoverage {
-            lost_events: 0,
-            stacks: Some(StackCoverage {
-                unwinding: Unwinding::FramePointers,
-                stack_copy_bytes: None,
-                samples: 7,
-                page_fault_samples: None,
-                off_cpu_intervals: None,
-                throttle_events: Some(0),
-                max_stack_depth: 127,
-                stacks_at_stack_limit: 0,
-                stacks_cut_at_stack_copy: None,
-                stacks_not_unwound: None,
-                interpreters: Vec::new(),
-            }),
-            overhead_ns: None,
-            known_biases: Vec::new(),
-        },
+        coverage: coverage(StackCoverage {
+            samples: 7,
+            ..stacks()
+        }),
     }
 }
 
@@ -120,14 +89,7 @@ fn recording() -> Recording {
             name(3, Some(3_000), "app"),
             name(3, Some(8_000), "app"),
         ],
-        frames: vec![Frame {
-            origin: Origin::Unresolved,
-            address: 0x10,
-            mapping: None,
-            file_offset: None,
-            return_address: false,
-            interpreted: None,
-        }],
+        frames: vec![frame(Origin::Unresolved, 0x10)],
         stacks: vec![vec![0]],
         samples: vec![
             sample(1, 1, 1_500, Mode::User, 100),

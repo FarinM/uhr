@@ -1,113 +1,82 @@
 //! End to end: uhr's eBPF programs reading the frames of CPython, V8,
 //! JavaScriptCore, CRuby, PHP, Lua and HotSpot. Needs root through sudo
-//! without a password, perf, a C compiler, and Python 3.11 or later, Node 20
-//! or later, Bun 1.4.3, Ruby 3.2, PHP 8.3, Lua 5.4 or a JDK, and skips
+//! without a password, perf, a C compiler, and Python 3.11 to 3.14, Node 20
+//! to 24, Bun 1.2 to 1.4, Ruby 3.2, PHP 8.3, Lua 5.4 or a JDK, and skips
 //! without sudo. The test of a runtime that is missing checks nothing.
 #![cfg(target_os = "linux")]
 
 mod common;
 
-use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::Path;
+use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
 use serde_json::Value;
 
-use common::{compile, scratch, uhr, uhr_as_root};
+use common::runtimes::{
+    self, bun, bun_whose_promises_say_who_waits, has, has_python, has_the_functions_that_waited,
+    node, php, python, ruby, runtime_function,
+};
+use common::{Bystander, PROGRAMS, compile, functions, json, require, scratch, share, uhr_as_root};
 
-const PROGRAMS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../test-programs");
-
-fn json(args: &[&str]) -> Value {
-    let mut args = args.to_vec();
-    args.push("--json");
-    serde_json::from_slice(&uhr(&args).stdout).unwrap()
+/// Records `command` as root without perf maps, so that the names can only
+/// come from the interpreter's frames. `None` as `record_runtime`.
+fn record_without_perf_maps(dir: &Path, flags: &[&str], command: &[&str]) -> Option<String> {
+    record_runtime(dir, &[flags, &["--no-runtime-support"]].concat(), command)
 }
 
-/// `program` found in `PATH`.
-fn find(program: &str) -> Option<PathBuf> {
-    let path = env::var_os("PATH")?;
-    env::split_paths(&path)
-        .map(|dir| dir.join(program))
-        .find(|candidate| candidate.is_file())
-}
-
-/// Records `command` as root, `None` where sudo asks for a password or uhr
-/// was built without its eBPF programs. Without perf maps, so the names can
-/// only come from the interpreter's frames.
-fn record(dir: &Path, flags: &[&str], command: &[&str]) -> Option<String> {
-    record_as_root(dir, flags, command, false)
-}
-
-fn record_as_root(dir: &Path, flags: &[&str], command: &[&str], maps: bool) -> Option<String> {
+/// Records `command` as root, or with none, what `flags` attach to. `None`,
+/// having skipped, where sudo asks for a password or uhr was built without
+/// its eBPF programs.
+fn record_runtime(dir: &Path, flags: &[&str], command: &[&str]) -> Option<String> {
     let recording = dir.join("rec");
     let rec = recording.to_str().unwrap();
     let mut args = vec!["record", "-o", rec];
     args.extend(flags);
     if !command.is_empty() {
-        if !maps {
-            args.push("--no-runtime-support");
-        }
         args.push("--");
         args.extend(command);
     }
-    if uhr_as_root(&args, &recording).is_none() {
-        eprintln!("skipped: needs root through sudo without a password");
+    if !require::ebpf() {
         return None;
     }
-    if interpreters(rec).is_none() {
-        eprintln!("skipped: uhr was built without its eBPF programs");
-        return None;
-    }
+    uhr_as_root(&args, &recording);
+    interpreters(rec);
     Some(rec.to_owned())
 }
 
-/// What the eBPF stream says of the interpreters it read, `None` if they
-/// did not sample.
-fn interpreters(recording: &str) -> Option<Vec<Value>> {
-    let manifest: Value =
-        serde_json::from_slice(&fs::read(Path::new(recording).join("manifest.json")).unwrap())
-            .unwrap();
+/// The line of a test program that starts, once indented, with `text`: the
+/// tests know the programs' lines by what is on them, not by their numbers.
+fn line_of(program: &str, text: &str) -> u64 {
+    let source = fs::read_to_string(format!("{PROGRAMS}/{program}")).unwrap();
+    let mut lines = source.lines();
+    let line = lines.position(|line| line.trim_start().starts_with(text));
+    line.unwrap_or_else(|| panic!("no line of {program} starts with {text:?}")) as u64 + 1
+}
+
+/// The stream of uhr's eBPF programs, which sample as root.
+fn ebpf_stream(recording: &str) -> Value {
+    let manifest = common::manifest(recording);
     let streams = manifest["streams"].as_array().unwrap();
     let ebpf = streams
         .iter()
-        .find(|s| s["id"] == "ebpf" && !s["collector"]["sampling"].is_null())?;
-    Some(
-        ebpf["coverage"]["stacks"]["interpreters"]
-            .as_array()
-            .unwrap()
-            .clone(),
-    )
+        .find(|s| s["id"] == "ebpf" && !s["collector"]["sampling"].is_null());
+    ebpf.unwrap_or_else(|| panic!("uhr's eBPF programs did not sample: {manifest}"))
+        .clone()
 }
 
-fn functions(recording: &str) -> Vec<Value> {
-    let result = json(&[
-        "query",
-        recording,
-        "--group-by",
-        "function",
-        "--top",
-        "1000",
-    ]);
-    result["rows"].as_array().unwrap().clone()
+/// What the eBPF stream says of the interpreters it read.
+fn interpreters(recording: &str) -> Vec<Value> {
+    let interpreters = &ebpf_stream(recording)["coverage"]["stacks"]["interpreters"];
+    interpreters.as_array().unwrap().clone()
 }
 
 /// The row of the Python function `name`, read from the interpreter's
 /// frames or named in a perf map, which are one function.
 fn python_function<'a>(rows: &'a [Value], name: &str) -> &'a Value {
     runtime_function(rows, "python", name)
-}
-
-fn runtime_function<'a>(rows: &'a [Value], runtime: &str, name: &str) -> &'a Value {
-    rows.iter()
-        .find(|r| r["module"] == format!("[{runtime}]") && r["function"] == name)
-        .unwrap_or_else(|| panic!("no {runtime} function {name}"))
-}
-
-fn share(row: &Value, which: &str) -> f64 {
-    row[which].as_f64().unwrap()
 }
 
 /// The program's known split: hot() does four times the work of warm(),
@@ -125,9 +94,9 @@ fn has_the_split_of_hot_and_warm(recording: &str) {
 /// That `program` of `runtime` spent its time as jit.py does.
 fn has_the_split_of(recording: &str, runtime: &str, program: &str) {
     let rows = functions(recording);
+    runtimes::splits_hot_and_warm(&rows, runtime, program);
     let hot = runtime_function(&rows, runtime, "hot");
     let file = hot["file"].as_str().unwrap();
-    assert!(file.ends_with(&format!("test-programs/{program}")), "{hot}");
     // Python's functions group by name alone, and Bun's say no lines.
     // Others group by where they start too, the line hot() is declared at.
     let id = hot["id"].as_str().unwrap();
@@ -135,43 +104,31 @@ fn has_the_split_of(recording: &str, runtime: &str, program: &str) {
         .strip_prefix(&format!("jit+{runtime}:hot"))
         .and_then(|id| id.strip_suffix(&format!(":{file}")))
         .unwrap_or_else(|| panic!("{hot}"));
-    let line = match (runtime, program) {
-        ("python" | "bun", _) => "",
-        (_, "jit.rb") => "@7",
-        _ => "@8",
+    let declared = match program {
+        "jit.rb" => "def hot(",
+        _ => "function hot(",
+    };
+    let line = match runtime {
+        "python" | "bun" => String::new(),
+        _ => format!("@{}", line_of(program, declared)),
     };
     assert!(
         start == line || start.starts_with(&format!("{line}%3A")) && !line.is_empty(),
         "{hot}"
     );
-    let (hot, warm) = (
-        share(hot, "self_share"),
-        share(runtime_function(&rows, runtime, "warm"), "self_share"),
-    );
-    let split = hot / (hot + warm);
-    assert!(hot + warm > 0.7, "hot {hot}, warm {warm}");
-    assert!((0.7..0.9).contains(&split), "hot gets {split} of the two");
 }
 
 #[test]
 fn reads_the_frames_of_each_python() {
-    let pythons: Vec<_> = ["python3.11", "python3.12", "python3.13", "python3.14"]
-        .into_iter()
-        .filter_map(|name| Some((name, find(name)?)))
-        .collect();
-    if pythons.is_empty() {
-        eprintln!("skipped: needs Python 3.11 or later");
-        return;
-    }
     let program = format!("{PROGRAMS}/jit.py");
-    for (name, python) in pythons {
+    for (name, python) in runtimes::pythons() {
         let dir = scratch(&format!("interpreters_{name}"));
         let command = [python.to_str().unwrap(), &program, "50"];
-        let Some(recording) = record(&dir, &[], &command) else {
+        let Some(recording) = record_without_perf_maps(&dir, &[], &command) else {
             return;
         };
         has_the_split_of_jit_py(&recording);
-        let found = interpreters(&recording).unwrap();
+        let found = interpreters(&recording);
         let [found] = &found[..] else {
             panic!("{name}: {found:?}");
         };
@@ -186,7 +143,8 @@ fn reads_the_frames_of_each_python() {
         assert!(unread.unwrap() * 50 <= frames.unwrap(), "{name}: {found}");
         assert_eq!(found["failed"], 0, "{name}: {found}");
 
-        // The loop of hot() is its lines 13 and 14.
+        // The loop of hot() is two lines.
+        let looped = line_of("jit.py", "for i in range(n):");
         let lines = json(&["query", &recording, "--group-by", "line", "--top", "1000"]);
         let hot_lines: Vec<u64> = lines["rows"]
             .as_array()
@@ -197,7 +155,7 @@ fn reads_the_frames_of_each_python() {
             .map(|r| r["line"]["line"].as_u64().unwrap())
             .collect();
         assert!(
-            !hot_lines.is_empty() && hot_lines.iter().all(|l| (13..=14).contains(l)),
+            !hot_lines.is_empty() && hot_lines.iter().all(|l| (looped..=looped + 1).contains(l)),
             "{name}: {hot_lines:?}"
         );
 
@@ -214,23 +172,17 @@ fn reads_the_frames_of_each_python() {
 
 #[test]
 fn reads_python_frames_when_attached() {
-    let Some(python) = find("python3.12").or_else(|| find("python3")) else {
-        eprintln!("skipped: needs Python");
+    let Some(python) = runtimes::any_python() else {
         return;
     };
     let dir = scratch("interpreters_attached");
     let program = format!("{PROGRAMS}/jit.py");
-    let mut target = Command::new(&python)
-        .args([&program, "300"])
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
+    let target = Bystander::start(Command::new(&python).args([&program, "300"]));
     // Running the program's own code by then.
     thread::sleep(Duration::from_millis(300));
     let pid = target.id().to_string();
-    let recording = record(&dir, &["--pid", &pid, "--duration", "1s"], &[]);
-    let _ = target.kill();
-    let _ = target.wait();
+    let recording = record_runtime(&dir, &["--pid", &pid, "--duration", "1s"], &[]);
+    drop(target);
     let Some(recording) = recording else {
         return;
     };
@@ -239,8 +191,7 @@ fn reads_python_frames_when_attached() {
 
 #[test]
 fn reads_the_frames_of_the_pythons_a_target_starts() {
-    let Some(python) = find("python3.12").or_else(|| find("python3")) else {
-        eprintln!("skipped: needs Python");
+    let Some(python) = runtimes::any_python() else {
         return;
     };
     let dir = scratch("interpreters_started");
@@ -248,33 +199,18 @@ fn reads_the_frames_of_the_pythons_a_target_starts() {
     let start =
         format!("import subprocess, sys; subprocess.run([sys.executable, {program:?}, '50'])");
     let command = [python.to_str().unwrap(), "-c", &start];
-    let Some(recording) = record(&dir, &[], &command) else {
+    let Some(recording) = record_without_perf_maps(&dir, &[], &command) else {
         return;
     };
     has_the_split_of_jit_py(&recording);
-    let found = interpreters(&recording).unwrap();
+    let found = interpreters(&recording);
     assert_eq!(found.len(), 1, "{found:?}");
     assert_eq!(found[0]["processes"], 2, "{found:?}");
 }
 
-/// A Python 3.13 with a shared library to embed, as uv's builds have: where
-/// its headers are, the library's directory and its version.
-fn shared_python() -> Option<(String, String, String)> {
-    let python = find("python3.13")?;
-    let config = |name: &str| {
-        let query = format!("import sysconfig; print(sysconfig.get_config_var({name:?}))");
-        let output = Command::new(&python).args(["-c", &query]).output().unwrap();
-        String::from_utf8(output.stdout).unwrap().trim().to_owned()
-    };
-    let (include, libdir, version) = (config("INCLUDEPY"), config("LIBDIR"), config("LDVERSION"));
-    let library = Path::new(&libdir).join(format!("libpython{version}.so"));
-    library.exists().then_some((include, libdir, version))
-}
-
 #[test]
 fn reads_the_frames_of_python_a_program_embeds() {
-    let Some((include, libdir, version)) = shared_python() else {
-        eprintln!("skipped: needs Python 3.13 with a shared library");
+    let Some((include, libdir, version)) = runtimes::shared_python() else {
         return;
     };
     let dir = scratch("interpreters_embedded");
@@ -288,13 +224,13 @@ fn reads_the_frames_of_python_a_program_embeds() {
         .status()
         .unwrap();
     assert!(status.success(), "cc failed");
-    let Some(recording) = record(&dir, &[], &[program.to_str().unwrap()]) else {
+    let Some(recording) = record_without_perf_maps(&dir, &[], &[program.to_str().unwrap()]) else {
         return;
     };
     let rows = functions(&recording);
     let spin = python_function(&rows, "spin");
     assert!(share(spin, "self_share") > 0.6, "{spin}");
-    let found = interpreters(&recording).unwrap();
+    let found = interpreters(&recording);
     assert!(
         found[0]["version"].as_str().unwrap().starts_with("3.13"),
         "{found:?}"
@@ -303,15 +239,16 @@ fn reads_the_frames_of_python_a_program_embeds() {
 
 #[test]
 fn reads_the_frames_of_python_a_program_loads_later() {
-    let Some((_, libdir, version)) = shared_python() else {
-        eprintln!("skipped: needs Python 3.13 with a shared library");
+    let Some((_, libdir, version)) = runtimes::shared_python() else {
         return;
     };
     let dir = scratch("interpreters_loaded_later");
     let program = dir.join("dlopen_python");
     compile("dlopen_python", &program, "-O2");
     let library = format!("{libdir}/libpython{version}.so");
-    let Some(recording) = record(&dir, &[], &[program.to_str().unwrap(), &library]) else {
+    let Some(recording) =
+        record_without_perf_maps(&dir, &[], &[program.to_str().unwrap(), &library])
+    else {
         return;
     };
     // It loads Python once uhr has looked for it, and runs it for about
@@ -319,21 +256,6 @@ fn reads_the_frames_of_python_a_program_loads_later() {
     let rows = functions(&recording);
     let spin = python_function(&rows, "spin");
     assert!(share(spin, "self_share") > 0.25, "{spin}");
-}
-
-/// Whether a node of a call-paths tree, or one under it, is the Python
-/// function `name`.
-fn has_python(nodes: &Value, name: &str) -> bool {
-    has(nodes, &|node| {
-        node["origin"] == "interpreted" && node["function"] == name
-    })
-}
-
-fn has(nodes: &Value, wanted: &dyn Fn(&Value) -> bool) -> bool {
-    let nodes = nodes.as_array().unwrap();
-    nodes
-        .iter()
-        .any(|node| wanted(node) || has(&node["children"], wanted))
 }
 
 fn call_paths(recording: &str, function: &str) -> Value {
@@ -362,15 +284,15 @@ fn id_of(recording: &str, name: &str) -> String {
 
 #[test]
 fn puts_python_frames_around_the_native_code_they_call() {
-    let Some(python) = find("python3.12").or_else(|| find("python3")) else {
-        eprintln!("skipped: needs Python");
+    let Some(python) = runtimes::any_python() else {
         return;
     };
     let program = format!("{PROGRAMS}/callback.py");
     for unwind in ["fp", "dwarf"] {
         let dir = scratch(&format!("interpreters_callback_{unwind}"));
         let command = [python.to_str().unwrap(), &program, "60"];
-        let Some(recording) = record(&dir, &["--unwind", unwind], &command) else {
+        let Some(recording) = record_without_perf_maps(&dir, &["--unwind", unwind], &command)
+        else {
             return;
         };
         // sort() calls qsort(), which calls compare(). Of libc's functions
@@ -408,14 +330,13 @@ fn puts_python_frames_around_the_native_code_they_call() {
 
 #[test]
 fn names_the_python_functions_that_wait() {
-    let Some(python) = find("python3.12") else {
-        eprintln!("skipped: needs Python 3.12");
+    let Some(python) = python("3.12") else {
         return;
     };
     let dir = scratch("interpreters_off_cpu");
     let program = "import time\ndef sleeping():\n    time.sleep(0.75)\nsleeping()\n";
     let command = [python.to_str().unwrap(), "-c", program];
-    let Some(recording) = record_as_root(&dir, &[], &command, true) else {
+    let Some(recording) = record_runtime(&dir, &[], &command) else {
         return;
     };
     let result = json(&[
@@ -436,14 +357,13 @@ fn names_the_python_functions_that_wait() {
 
 #[test]
 fn counts_a_call_a_perf_map_names_once() {
-    let Some(python) = find("python3.12") else {
-        eprintln!("skipped: needs Python 3.12");
+    let Some(python) = python("3.12") else {
         return;
     };
     let dir = scratch("interpreters_perf_maps");
     let program = format!("{PROGRAMS}/jit.py");
     let command = [python.to_str().unwrap(), &program, "50"];
-    let Some(recording) = record_as_root(&dir, &[], &command, true) else {
+    let Some(recording) = record_runtime(&dir, &[], &command) else {
         return;
     };
     has_the_split_of_jit_py(&recording);
@@ -457,8 +377,7 @@ fn counts_a_call_a_perf_map_names_once() {
 
 #[test]
 fn reads_the_frames_of_a_thread_beside_another_interpreter() {
-    let Some(python) = find("python3.12") else {
-        eprintln!("skipped: needs Python 3.12");
+    let Some(python) = python("3.12") else {
         return;
     };
     let dir = scratch("interpreters_subinterpreter");
@@ -470,7 +389,7 @@ fn reads_the_frames_of_a_thread_beside_another_interpreter() {
         format!("{PROGRAMS}/jit.py")
     );
     let command = [python.to_str().unwrap(), "-c", &program];
-    let Some(recording) = record(&dir, &[], &command) else {
+    let Some(recording) = record_without_perf_maps(&dir, &[], &command) else {
         return;
     };
     has_the_split_of_jit_py(&recording);
@@ -478,8 +397,8 @@ fn reads_the_frames_of_a_thread_beside_another_interpreter() {
 
 #[test]
 fn reads_the_frames_of_python_in_another_pid_namespace() {
-    let (Some(python), Some(unshare)) = (find("python3.12"), find("unshare")) else {
-        eprintln!("skipped: needs Python 3.12 and unshare");
+    let unshare = require::program("unshare", "unshare");
+    let (Some(python), Some(unshare)) = (python("3.12"), unshare) else {
         return;
     };
     let dir = scratch("interpreters_pid_namespace");
@@ -492,7 +411,7 @@ fn reads_the_frames_of_python_in_another_pid_namespace() {
         &program,
         "50",
     ];
-    let Some(recording) = record(&dir, &[], &command) else {
+    let Some(recording) = record_without_perf_maps(&dir, &[], &command) else {
         return;
     };
     has_the_split_of_jit_py(&recording);
@@ -500,8 +419,7 @@ fn reads_the_frames_of_python_in_another_pid_namespace() {
 
 #[test]
 fn reads_the_frames_of_python_execed_from_one_it_cannot_read() {
-    let (Some(old), Some(python)) = (find("python3.10"), find("python3.12")) else {
-        eprintln!("skipped: needs Python 3.10 and 3.12");
+    let (Some(old), Some(python)) = (python("3.10"), python("3.12")) else {
         return;
     };
     let dir = scratch("interpreters_exec");
@@ -511,7 +429,7 @@ fn reads_the_frames_of_python_execed_from_one_it_cannot_read() {
         python = python.to_str().unwrap()
     );
     let command = [old.to_str().unwrap(), "-c", &exec];
-    let Some(recording) = record(&dir, &[], &command) else {
+    let Some(recording) = record_without_perf_maps(&dir, &[], &command) else {
         return;
     };
     has_the_split_of_jit_py(&recording);
@@ -519,8 +437,7 @@ fn reads_the_frames_of_python_execed_from_one_it_cannot_read() {
 
 #[test]
 fn reads_the_frames_of_threads_past_the_search() {
-    let Some(python) = find("python3.12") else {
-        eprintln!("skipped: needs Python 3.12");
+    let Some(python) = python("3.12") else {
         return;
     };
     let dir = scratch("interpreters_many_threads");
@@ -537,20 +454,19 @@ fn reads_the_frames_of_threads_past_the_search() {
         format!("{PROGRAMS}/jit.py")
     );
     let command = [python.to_str().unwrap(), "-c", &program];
-    let Some(recording) = record(&dir, &[], &command) else {
+    let Some(recording) = record_without_perf_maps(&dir, &[], &command) else {
         return;
     };
     // Starting the threads takes time too.
     has_the_split_of_hot_and_warm(&recording);
-    let found = interpreters(&recording).unwrap();
+    let found = interpreters(&recording);
     let count = |what: &str| found[0][what].as_u64().unwrap();
     assert!(count("unsearched") * 50 < count("samples"), "{found:?}");
 }
 
 #[test]
 fn puts_python_frames_past_the_most_walked_inside_the_stack() {
-    let Some(python) = find("python3.12") else {
-        eprintln!("skipped: needs Python 3.12");
+    let Some(python) = python("3.12") else {
         return;
     };
     let dir = scratch("interpreters_deep");
@@ -558,7 +474,7 @@ fn puts_python_frames_past_the_most_walked_inside_the_stack() {
     // sort() calls itself past the 127 frames walked, then qsort calls
     // compare().
     let command = [python.to_str().unwrap(), &program, "60", "150"];
-    let Some(recording) = record(&dir, &[], &command) else {
+    let Some(recording) = record_without_perf_maps(&dir, &[], &command) else {
         return;
     };
     let rows = functions(&recording);
@@ -579,8 +495,7 @@ fn puts_python_frames_past_the_most_walked_inside_the_stack() {
 
 #[test]
 fn counts_each_program_a_process_runs_apart() {
-    let (Some(old), Some(new)) = (find("python3.12"), find("python3.14")) else {
-        eprintln!("skipped: needs Python 3.12 and 3.14");
+    let (Some(old), Some(new)) = (python("3.12"), python("3.14")) else {
         return;
     };
     let dir = scratch("interpreters_programs");
@@ -590,11 +505,11 @@ fn counts_each_program_a_process_runs_apart() {
         new = new.to_str().unwrap()
     );
     let command = [old.to_str().unwrap(), "-c", &exec];
-    let Some(recording) = record(&dir, &[], &command) else {
+    let Some(recording) = record_without_perf_maps(&dir, &[], &command) else {
         return;
     };
     has_the_split_of_jit_py(&recording);
-    let found = interpreters(&recording).unwrap();
+    let found = interpreters(&recording);
     let of = |version: &str| {
         found
             .iter()
@@ -617,7 +532,7 @@ fn names_each_function_made_in_turn(runtime: &Path, name: &str, program: &str, c
     let dir = scratch(&format!("interpreters_{name}_reuse"));
     let program = format!("{PROGRAMS}/{program}");
     let command = [runtime.to_str().unwrap(), &program, "200"];
-    let Some(recording) = record(&dir, &[], &command) else {
+    let Some(recording) = record_without_perf_maps(&dir, &[], &command) else {
         return;
     };
     let rows = functions(&recording);
@@ -643,10 +558,8 @@ fn names_each_function_made_in_turn(runtime: &Path, name: &str, program: &str, c
 
 #[test]
 fn names_code_put_where_a_runtime_kept_other_code() {
-    for python in ["python3.11", "python3.12", "python3.13", "python3.14"] {
-        if let Some(found) = find(python) {
-            names_each_function_made_in_turn(&found, "python", "reuse.py", 6);
-        }
+    for (_, python) in runtimes::pythons() {
+        names_each_function_made_in_turn(&python, "python", "reuse.py", 6);
     }
     if let Some(node) = node() {
         names_each_function_made_in_turn(&node, "node", "reuse.js", 8);
@@ -654,25 +567,6 @@ fn names_code_put_where_a_runtime_kept_other_code() {
     if let Some(bun) = bun() {
         names_each_function_made_in_turn(&bun, "bun", "reuse.js", 8);
     }
-}
-
-/// The major version of the V8 `node` runs.
-fn v8_major(node: &Path) -> Option<u32> {
-    let output = Command::new(node)
-        .args(["-p", "process.versions.v8"])
-        .output()
-        .ok()?;
-    let version = String::from_utf8(output.stdout).ok()?;
-    version.split('.').next()?.trim().parse().ok()
-}
-
-/// A `node` whose V8 uhr reads the frames of.
-fn node() -> Option<PathBuf> {
-    let node = find("node").filter(|node| v8_major(node).is_some_and(|v8| (11..=13).contains(&v8)));
-    if node.is_none() {
-        eprintln!("skipped: needs Node 20 or later");
-    }
-    node
 }
 
 /// That jit.js spent its time as it does, with every walked sample under
@@ -696,21 +590,16 @@ fn reads_v8_frames_when_attached() {
     };
     let dir = scratch("interpreters_v8_attached");
     let program = format!("{PROGRAMS}/jit.js");
-    let mut target = Command::new(&node)
-        .args([&program, "300"])
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
+    let target = Bystander::start(Command::new(&node).args([&program, "300"]));
     thread::sleep(Duration::from_millis(300));
     let pid = target.id().to_string();
-    let recording = record(&dir, &["--pid", &pid, "--duration", "1s"], &[]);
-    let _ = target.kill();
-    let _ = target.wait();
+    let recording = record_runtime(&dir, &["--pid", &pid, "--duration", "1s"], &[]);
+    drop(target);
     let Some(recording) = recording else {
         return;
     };
     has_the_split_of_jit_js(&recording);
-    let walked = interpreters(&recording).unwrap();
+    let walked = interpreters(&recording);
     let v8 = walked.iter().find(|w| w["runtime"] == "node").unwrap();
     assert_eq!(v8["unread_frames"], 0, "{v8}");
 }
@@ -723,7 +612,7 @@ fn counts_a_v8_call_a_perf_map_names_once() {
     let dir = scratch("interpreters_v8_perf_maps");
     let program = format!("{PROGRAMS}/jit.js");
     let command = [node.to_str().unwrap(), &program, "60"];
-    let Some(recording) = record_as_root(&dir, &[], &command, true) else {
+    let Some(recording) = record_runtime(&dir, &[], &command) else {
         return;
     };
     has_the_split_of_jit_js(&recording);
@@ -739,20 +628,6 @@ fn counts_a_v8_call_a_perf_map_names_once() {
     }
 }
 
-/// A `ruby` whose frames uhr reads.
-fn ruby() -> Option<PathBuf> {
-    let ruby = find("ruby").filter(|ruby| {
-        let output = Command::new(ruby)
-            .args(["-e", "print RUBY_VERSION"])
-            .output();
-        output.is_ok_and(|output| output.stdout.starts_with(b"3.2."))
-    });
-    if ruby.is_none() {
-        eprintln!("skipped: needs Ruby 3.2");
-    }
-    ruby
-}
-
 /// That jit.rb spent its time as it does, under work(), and on the lines
 /// of hot()'s loop.
 fn has_the_split_of_jit_rb(recording: &str) {
@@ -762,13 +637,15 @@ fn has_the_split_of_jit_rb(recording: &str) {
     assert!(share(work, "total_share") > 0.85, "{work}");
     let lines = json(&["query", recording, "--group-by", "line", "--top", "100"]);
     let lines = lines["rows"].as_array().unwrap();
+    // The loop of hot() is three lines.
+    let looped = line_of("jit.rb", "while i < n");
     let hot: Vec<u64> = lines
         .iter()
         .filter(|r| r["function"] == "hot" && share(r, "self_share") > 0.05)
         .map(|r| r["line"]["line"].as_u64().unwrap())
         .collect();
     assert!(
-        !hot.is_empty() && hot.iter().all(|line| (10..=12).contains(line)),
+        !hot.is_empty() && hot.iter().all(|line| (looped..=looped + 2).contains(line)),
         "{hot:?}"
     );
 }
@@ -781,7 +658,7 @@ fn reads_ruby_frames() {
     let dir = scratch("interpreters_ruby");
     let program = format!("{PROGRAMS}/jit.rb");
     let command = [ruby.to_str().unwrap(), &program, "80"];
-    let Some(recording) = record(&dir, &[], &command) else {
+    let Some(recording) = record_without_perf_maps(&dir, &[], &command) else {
         return;
     };
     has_the_split_of_jit_rb(&recording);
@@ -794,38 +671,21 @@ fn reads_ruby_frames_when_attached() {
     };
     let dir = scratch("interpreters_ruby_attached");
     let program = format!("{PROGRAMS}/jit.rb");
-    let mut target = Command::new(&ruby)
-        .args([&program, "300"])
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
+    let target = Bystander::start(Command::new(&ruby).args([&program, "300"]));
     thread::sleep(Duration::from_millis(300));
     let pid = target.id().to_string();
-    let recording = record(&dir, &["--pid", &pid, "--duration", "1s"], &[]);
-    let _ = target.kill();
-    let _ = target.wait();
+    let recording = record_runtime(&dir, &["--pid", &pid, "--duration", "1s"], &[]);
+    drop(target);
     let Some(recording) = recording else {
         return;
     };
     has_the_split_of_jit_rb(&recording);
     // A leaf that sets up no frame loses its caller, the eval loop, to the
     // walk of frame pointers, so that where its frames went is a guess.
-    let walked = interpreters(&recording).unwrap();
+    let walked = interpreters(&recording);
     let ruby = walked.iter().find(|w| w["runtime"] == "ruby").unwrap();
     let unmatched = ruby["unmatched"].as_f64().unwrap() / ruby["samples"].as_f64().unwrap();
     assert!(unmatched < 0.2, "{ruby}");
-}
-
-/// A `php` whose frames uhr reads.
-fn php() -> Option<PathBuf> {
-    let php = find("php").filter(|php| {
-        let output = Command::new(php).args(["-r", "echo PHP_VERSION;"]).output();
-        output.is_ok_and(|output| output.stdout.starts_with(b"8.3."))
-    });
-    if php.is_none() {
-        eprintln!("skipped: needs PHP 8.3");
-    }
-    php
 }
 
 #[test]
@@ -836,7 +696,7 @@ fn reads_php_frames() {
     let dir = scratch("interpreters_php");
     let program = format!("{PROGRAMS}/jit.php");
     let command = [php.to_str().unwrap(), &program, "80"];
-    let Some(recording) = record(&dir, &[], &command) else {
+    let Some(recording) = record_without_perf_maps(&dir, &[], &command) else {
         return;
     };
     has_the_split_of(&recording, "php", "jit.php");
@@ -845,7 +705,8 @@ fn reads_php_frames() {
     assert!(share(work, "total_share") > 0.85, "{work}");
     let main = runtime_function(&rows, "php", "{main}");
     assert!(share(main, "total_share") > 0.85, "{main}");
-    calls_from_known_lines(&recording, "hot", "work", 27);
+    let called = line_of("jit.php", "$sum += hot(");
+    calls_from_known_lines(&recording, "hot", "work", called);
 }
 
 /// That `function`, innermost, has no line, as the runtime saves where its
@@ -870,31 +731,6 @@ fn calls_from_known_lines(recording: &str, function: &str, caller: &str, line: u
     assert!(share(calls, "total_share") > 0.5, "{calls}");
 }
 
-fn bun() -> Option<PathBuf> {
-    let bun = find("bun");
-    if bun.is_none() {
-        eprintln!("skipped: needs Bun");
-    }
-    bun
-}
-
-/// A `bun` whose promises keep the function that waits for each, as those
-/// of 1.4 and later do.
-fn bun_whose_promises_say_who_waits() -> Option<PathBuf> {
-    let bun = bun()?;
-    let version = Command::new(&bun).arg("--version").output().ok()?;
-    let version = String::from_utf8_lossy(&version.stdout);
-    let mut parts = version
-        .trim()
-        .split('.')
-        .map(|part| part.parse::<u32>().unwrap_or(0));
-    if (parts.next()?, parts.next()?) < (1, 4) {
-        eprintln!("skipped: needs Bun 1.4 or later, not {}", version.trim());
-        return None;
-    }
-    Some(bun)
-}
-
 #[test]
 fn reads_bun_frames() {
     let Some(bun) = bun() else {
@@ -903,7 +739,7 @@ fn reads_bun_frames() {
     let dir = scratch("interpreters_bun");
     let program = format!("{PROGRAMS}/jit.js");
     let command = [bun.to_str().unwrap(), &program, "100"];
-    let Some(recording) = record(&dir, &[], &command) else {
+    let Some(recording) = record_without_perf_maps(&dir, &[], &command) else {
         return;
     };
     has_the_split_of(&recording, "bun", "jit.js");
@@ -914,22 +750,6 @@ fn reads_bun_frames() {
     assert!(share(work, "total_share") >= hot + warm - 0.01, "{work}");
 }
 
-/// That the functions of await.js that waited for inner() have the time it
-/// worked for, once resumed, with none of them on the stack.
-fn has_the_functions_that_waited(recording: &str, runtime: &str) {
-    let rows = functions(recording);
-    let total = |name: &str| share(runtime_function(&rows, runtime, name), "total_share");
-    let work = total("work");
-    assert!(work > 0.5, "{work}");
-    for name in ["inner", "middle", "outer", "main"] {
-        assert!(
-            total(name) >= work - 0.05,
-            "{name}: {} of {work}",
-            total(name)
-        );
-    }
-}
-
 #[test]
 fn names_the_bun_functions_that_wait_for_one() {
     let Some(bun) = bun_whose_promises_say_who_waits() else {
@@ -938,7 +758,7 @@ fn names_the_bun_functions_that_wait_for_one() {
     let dir = scratch("interpreters_bun_await");
     let program = format!("{PROGRAMS}/await.js");
     let command = [bun.to_str().unwrap(), &program, "60"];
-    let Some(recording) = record(&dir, &[], &command) else {
+    let Some(recording) = record_without_perf_maps(&dir, &[], &command) else {
         return;
     };
     has_the_functions_that_waited(&recording, "bun");
@@ -952,7 +772,7 @@ fn names_the_v8_functions_that_wait_for_one() {
     let dir = scratch("interpreters_v8_await");
     let program = format!("{PROGRAMS}/await.js");
     let command = [node.to_str().unwrap(), &program, "60"];
-    let Some(recording) = record(&dir, &[], &command) else {
+    let Some(recording) = record_without_perf_maps(&dir, &[], &command) else {
         return;
     };
     has_the_functions_that_waited(&recording, "node");
@@ -960,45 +780,52 @@ fn names_the_v8_functions_that_wait_for_one() {
 
 #[test]
 fn reads_lua_frames() {
-    let Some(lua) = find("lua5.4") else {
-        eprintln!("skipped: needs Lua 5.4");
+    let Some(lua) = require::program("lua5.4", "Lua 5.4") else {
         return;
     };
     let dir = scratch("interpreters_lua");
     let program = format!("{PROGRAMS}/jit.lua");
     let command = [lua.to_str().unwrap(), &program, "100"];
-    let Some(recording) = record(&dir, &[], &command) else {
+    let Some(recording) = record_without_perf_maps(&dir, &[], &command) else {
         return;
     };
-    // Only Lua's debug info names where it keeps its state.
+    // Only Lua's debug info names where it keeps its state, and uhr says so
+    // of one without it.
     if !interpreters(&recording)
-        .unwrap()
         .iter()
         .any(|w| w["runtime"] == "lua")
     {
-        eprintln!("skipped: needs the debug info of {}", lua.display());
+        let biases = ebpf_stream(&recording)["coverage"]["known_biases"].to_string();
+        assert!(biases.contains("only debug info for"), "{biases}");
+        require::skip(&format!("the debug info of {}", lua.display()));
         return;
     }
     let rows = functions(&recording);
-    let named = |line: u32| {
-        let name = format!("function <{program}:{line}>");
-        share(runtime_function(&rows, "lua", &name), "self_share")
+    // Lua names a function by the line it is declared at.
+    let declared = |function: &str| {
+        let line = line_of("jit.lua", &format!("local function {function}("));
+        format!("function <{program}:{line}>")
     };
-    let (hot, warm) = (named(7), named(15));
+    let self_share = |function: &str| {
+        share(
+            runtime_function(&rows, "lua", &declared(function)),
+            "self_share",
+        )
+    };
+    let (hot, warm) = (self_share("hot"), self_share("warm"));
     let split = hot / (hot + warm);
     assert!(hot + warm > 0.7, "hot {hot}, warm {warm}");
     assert!((0.7..0.9).contains(&split), "hot gets {split} of the two");
     let main = runtime_function(&rows, "lua", "main chunk");
     assert!(share(main, "total_share") > 0.85, "{main}");
-    let hot = format!("function <{program}:7>");
-    let work = format!("function <{program}:23>");
-    calls_from_known_lines(&recording, &hot, &work, 26);
+    let called = line_of("jit.lua", "sum = sum + hot(");
+    calls_from_known_lines(&recording, &declared("hot"), &declared("work"), called);
 }
 
 #[test]
 fn reads_the_frames_of_java_it_interprets() {
-    let (Some(java), Some(javac)) = (find("java"), find("javac")) else {
-        eprintln!("skipped: needs a JDK");
+    let jdk = common::find("java").zip(common::find("javac"));
+    let Some((java, javac)) = require::or_skip(jdk, "a JDK") else {
         return;
     };
     let dir = scratch("interpreters_java");
@@ -1018,7 +845,7 @@ fn reads_the_frames_of_java_it_interprets() {
         "Jit",
         "100",
     ];
-    let Some(recording) = record(&dir, &[], &command) else {
+    let Some(recording) = record_without_perf_maps(&dir, &[], &command) else {
         return;
     };
     let rows = functions(&recording);
@@ -1034,5 +861,6 @@ fn reads_the_frames_of_java_it_interprets() {
     assert!((0.7..0.9).contains(&split), "hot gets {split} of the two");
     let main = method("Jit.main(java.lang.String[])");
     assert!(share(main, "total_share") > 0.85, "{main}");
-    calls_from_known_lines(&recording, "Jit.hot(long)", "Jit.work(int)", 28);
+    let called = line_of("Jit.java", "sum += hot(");
+    calls_from_known_lines(&recording, "Jit.hot(long)", "Jit.work(int)", called);
 }

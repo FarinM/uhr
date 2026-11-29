@@ -1,35 +1,30 @@
 //! End to end on macOS, with uhr's own sampler: needs a C compiler, and
-//! for the frames of runtimes, Python 3.11 or later, Node 20 to 24 and
-//! Bun 1.4.3 outside the directories System Integrity Protection protects,
+//! for the frames of runtimes, Python 3.11 to 3.14, Node 20 to 24 and
+//! Bun 1.2 to 1.4 outside the directories System Integrity Protection protects,
 //! as Homebrew installs them. The test of a runtime that is missing checks
 //! nothing. `uhr doctor` shows what is missing.
 #![cfg(target_os = "macos")]
 
 mod common;
 
-use std::env;
-use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
 use serde_json::Value;
 
-use common::{UHR, compile, compile_with_debug_info, scratch, uhr, uhr_as_root};
-
-const PROGRAMS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../test-programs");
-
-fn json(args: &[&str]) -> Value {
-    let mut args = args.to_vec();
-    args.push("--json");
-    serde_json::from_slice(&uhr(&args).stdout).unwrap()
-}
+use common::runtimes::{
+    self, bun, bun_whose_promises_say_who_waits, has_python, has_the_functions_that_waited, node,
+    runtime_function,
+};
+use common::{
+    Bystander, PROGRAMS, compile, compile_with_debug_info, functions, json, manifest, require,
+    scratch, uhr, uhr_as_root, uhr_fails,
+};
 
 fn record(recording: &Path, command: &[&str]) {
-    let mut args = vec!["record", "-o", recording.to_str().unwrap(), "--"];
-    args.extend(command);
-    uhr(&args);
+    common::record(recording, &[], command);
 }
 
 fn rows(result: &Value) -> &[Value] {
@@ -47,8 +42,22 @@ fn share(result: &Value, function: &str, kind: &str) -> f64 {
     row(result, function)[kind].as_f64().unwrap()
 }
 
-fn manifest(recording: &Path) -> Value {
-    serde_json::from_slice(&fs::read(recording.join("manifest.json")).unwrap()).unwrap()
+fn is_root() -> bool {
+    // SAFETY: geteuid has no preconditions.
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// Records with `args`, which attach to a process, as root: uhr is, or sudo
+/// makes it. `false`, having skipped, where neither can be.
+fn attach(args: &[&str], recording: &Path) -> bool {
+    if is_root() {
+        uhr(args);
+    } else if require::root() {
+        uhr_as_root(args, recording);
+    } else {
+        return false;
+    }
+    true
 }
 
 #[test]
@@ -266,19 +275,14 @@ fn follows_a_child_through_its_fork_and_its_exec() {
 fn refuses_a_program_the_system_protects() {
     let dir = scratch("macos_refuses_a_protected_program");
     let recording = dir.join("rec");
-    let output = Command::new(UHR)
-        .args([
-            "record",
-            "-o",
-            recording.to_str().unwrap(),
-            "--",
-            "/bin/sleep",
-            "0",
-        ])
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = uhr_fails(&[
+        "record",
+        "-o",
+        recording.to_str().unwrap(),
+        "--",
+        "/bin/sleep",
+        "0",
+    ]);
     assert!(stderr.contains("System Integrity Protection"), "{stderr}");
     assert!(!recording.exists());
 }
@@ -288,11 +292,7 @@ fn attaches_to_a_running_program() {
     let dir = scratch("macos_attaches");
     let program = dir.join("cpu_bound");
     compile("cpu_bound", &program, "-O2");
-    let mut target = Command::new(&program)
-        .arg("100000")
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
+    let target = Bystander::start(Command::new(&program).arg("100000"));
     let pid = target.id().to_string();
     let recording = dir.join("rec");
     let args = [
@@ -304,22 +304,13 @@ fn attaches_to_a_running_program() {
         "--duration",
         "1s",
     ];
-    // SAFETY: geteuid has no preconditions.
-    let root = unsafe { libc::geteuid() } == 0;
-    let attached = if root {
-        uhr(&args);
-        Some(())
-    } else {
-        let output = Command::new(UHR).args(args).output().unwrap();
-        assert!(!output.status.success());
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    if !is_root() {
+        let stderr = uhr_fails(&args);
         assert!(stderr.contains("sudo"), "{stderr}");
-        uhr_as_root(&args, &recording)
-    };
-    let _ = target.kill();
-    let _ = target.wait();
-    if attached.is_none() {
-        eprintln!("sudo needs a password, so attaching was not tested");
+    }
+    let attached = attach(&args, &recording);
+    drop(target);
+    if !attached {
         return;
     }
     let result = json(&[
@@ -336,76 +327,9 @@ fn attaches_to_a_running_program() {
     assert!(manifest["target"]["exit"].is_null());
 }
 
-/// `program` found in `PATH`, outside the directories whose programs
-/// System Integrity Protection keeps uhr's library out of.
-fn find(program: &str) -> Option<PathBuf> {
-    let protected = [
-        "/bin",
-        "/sbin",
-        "/usr/bin",
-        "/usr/sbin",
-        "/usr/libexec",
-        "/System",
-    ];
-    let path = env::var_os("PATH")?;
-    env::split_paths(&path)
-        .filter(|dir| !protected.iter().any(|p| dir.starts_with(p)))
-        .map(|dir| dir.join(program))
-        .find(|candidate| candidate.is_file())
-}
-
-/// A `python3` whose frames uhr reads.
+/// The newest `python3` whose frames uhr reads.
 fn python() -> Option<PathBuf> {
-    let python = ["python3.14", "python3.13", "python3.12", "python3.11"]
-        .into_iter()
-        .find_map(find);
-    if python.is_none() {
-        eprintln!("skipped: needs Python 3.11 or later");
-    }
-    python
-}
-
-/// A `node` whose V8 uhr reads the frames of.
-fn node() -> Option<PathBuf> {
-    let node = find("node").filter(|node| {
-        let output = Command::new(node)
-            .args(["-p", "process.versions.v8"])
-            .output();
-        let major = output.ok().and_then(|output| {
-            let version = String::from_utf8(output.stdout).ok()?;
-            version.split('.').next()?.trim().parse::<u32>().ok()
-        });
-        major.is_some_and(|v8| (11..=13).contains(&v8))
-    });
-    if node.is_none() {
-        eprintln!("skipped: needs Node 20 to 24");
-    }
-    node
-}
-
-fn bun() -> Option<PathBuf> {
-    let bun = find("bun");
-    if bun.is_none() {
-        eprintln!("skipped: needs Bun");
-    }
-    bun
-}
-
-/// A `bun` whose promises keep the function that waits for each, as those
-/// of 1.4 and later do.
-fn bun_whose_promises_say_who_waits() -> Option<PathBuf> {
-    let bun = bun()?;
-    let version = Command::new(&bun).arg("--version").output().ok()?;
-    let version = String::from_utf8_lossy(&version.stdout);
-    let mut parts = version
-        .trim()
-        .split('.')
-        .map(|part| part.parse::<u32>().unwrap_or(0));
-    if (parts.next()?, parts.next()?) < (1, 4) {
-        eprintln!("skipped: needs Bun 1.4 or later, not {}", version.trim());
-        return None;
-    }
-    Some(bun)
+    runtimes::pythons().pop().map(|(_, python)| python)
 }
 
 /// What the stream says of the interpreters whose frames it read.
@@ -417,43 +341,21 @@ fn interpreters(recording: &Path) -> Vec<Value> {
         .clone()
 }
 
-fn functions(recording: &str) -> Value {
-    json(&[
-        "query",
-        recording,
-        "--group-by",
-        "function",
-        "--top",
-        "1000",
-    ])
-}
-
-fn runtime_function<'a>(result: &'a Value, runtime: &str, name: &str) -> &'a Value {
-    rows(result)
-        .iter()
-        .find(|r| r["module"] == format!("[{runtime}]") && r["function"] == name)
-        .unwrap_or_else(|| panic!("no {runtime} function {name} in {result:#}"))
-}
-
 /// That `program` of `runtime` spent its time as jit.py does: hot() does
 /// four times the work of warm(), all under work().
 fn has_the_split_of(recording: &str, runtime: &str, program: &str) {
-    let result = functions(recording);
-    let function = |name| runtime_function(&result, runtime, name);
-    let hot = function("hot");
-    let file = hot["file"].as_str().unwrap();
-    assert!(file.ends_with(&format!("test-programs/{program}")), "{hot}");
-    let share = |row: &Value, which: &str| row[which].as_f64().unwrap();
-    let (hot, warm, work) = (function("hot"), function("warm"), function("work"));
-    let (hot_self, warm_self) = (share(hot, "self_share"), share(warm, "self_share"));
-    let split = hot_self / (hot_self + warm_self);
+    let rows = functions(recording);
+    runtimes::splits_hot_and_warm(&rows, runtime, program);
+    let total = |name| {
+        runtime_function(&rows, runtime, name)["total_share"]
+            .as_f64()
+            .unwrap()
+    };
+    let work = runtime_function(&rows, runtime, "work");
     assert!(
-        hot_self + warm_self > 0.7,
-        "hot {hot_self}, warm {warm_self}"
+        total("work") >= total("hot") + total("warm") - 0.01,
+        "{work}"
     );
-    assert!((0.7..0.9).contains(&split), "hot gets {split} of the two");
-    let under = share(hot, "total_share") + share(warm, "total_share");
-    assert!(share(work, "total_share") >= under - 0.01, "{work}");
 }
 
 /// That every walk of `runtime`'s frames read them, and all but a share
@@ -485,15 +387,6 @@ fn reads_the_frames_of_python() {
     read_the_frames(&recording, "python", 0.01);
 }
 
-/// Whether a node of a call-paths tree, or one under it, is the Python
-/// function `name`.
-fn has_python(nodes: &Value, name: &str) -> bool {
-    nodes.as_array().unwrap().iter().any(|node| {
-        (node["origin"] == "interpreted" && node["function"] == name)
-            || has_python(&node["children"], name)
-    })
-}
-
 #[test]
 fn puts_python_frames_around_the_native_code_they_call() {
     let Some(python) = python() else {
@@ -506,15 +399,15 @@ fn puts_python_frames_around_the_native_code_they_call() {
     let path = recording.to_str().unwrap();
     // sort() calls qsort(), which calls compare(). Of libc's functions
     // named so, the one that does.
-    let result = functions(path);
-    let qsort = rows(&result)
+    let rows = functions(path);
+    let qsort = rows
         .iter()
         .filter(|r| r["function"].as_str().is_some_and(|f| f.contains("qsort")))
         .max_by(|a, b| {
             let total = |row: &Value| row["total_share"].as_f64().unwrap();
             total(a).total_cmp(&total(b))
         })
-        .unwrap_or_else(|| panic!("no qsort in {result:#}"));
+        .unwrap_or_else(|| panic!("no qsort in {rows:#?}"));
     let paths = json(&[
         "call-paths",
         path,
@@ -539,11 +432,7 @@ fn reads_python_frames_when_attached() {
     };
     let dir = scratch("macos_python_attached");
     let program = format!("{PROGRAMS}/jit.py");
-    let mut target = Command::new(&python)
-        .args([&program, "300"])
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
+    let target = Bystander::start(Command::new(&python).args([&program, "300"]));
     thread::sleep(Duration::from_millis(300));
     let pid = target.id().to_string();
     let recording = dir.join("rec");
@@ -556,23 +445,15 @@ fn reads_python_frames_when_attached() {
         "--duration",
         "1s",
     ];
-    // SAFETY: geteuid has no preconditions.
-    let attached = if unsafe { libc::geteuid() } == 0 {
-        uhr(&args);
-        Some(())
-    } else {
-        uhr_as_root(&args, &recording)
-    };
-    let _ = target.kill();
-    let _ = target.wait();
-    if attached.is_none() {
-        eprintln!("skipped: needs root through sudo without a password");
+    let attached = attach(&args, &recording);
+    drop(target);
+    if !attached {
         return;
     }
     let path = recording.to_str().unwrap();
-    let result = functions(path);
+    let rows = functions(path);
     for name in ["hot", "warm", "work"] {
-        runtime_function(&result, "python", name);
+        runtime_function(&rows, "python", name);
     }
     read_the_frames(&recording, "python", 0.0);
 }
@@ -611,10 +492,10 @@ fn names_each_function_made_in_turn(runtime: &Path, name: &str, program: &str, c
     let recording = dir.join("rec");
     let program = format!("{PROGRAMS}/{program}");
     record(&recording, &[runtime.to_str().unwrap(), &program]);
-    let result = functions(recording.to_str().unwrap());
+    let rows = functions(recording.to_str().unwrap());
     let shares: Vec<f64> = (0..count)
         .map(|i| {
-            runtime_function(&result, name, &format!("gen_{i}"))["total_share"]
+            runtime_function(&rows, name, &format!("gen_{i}"))["total_share"]
                 .as_f64()
                 .unwrap()
         })
@@ -640,33 +521,22 @@ fn names_code_put_where_a_runtime_kept_other_code() {
     }
 }
 
-/// That the functions of await.js that waited for inner() have the time it
-/// worked for, once resumed, with none of them on the stack.
-fn has_the_functions_that_waited(runtime: &Path, name: &str) {
+/// Records await.js run by `runtime`, whose functions that waited must
+/// have the time the one they waited for worked.
+fn names_the_functions_that_waited(runtime: &Path, name: &str) {
     let dir = scratch(&format!("macos_{name}_await"));
     let recording = dir.join("rec");
     let program = format!("{PROGRAMS}/await.js");
     record(&recording, &[runtime.to_str().unwrap(), &program, "60"]);
-    let result = functions(recording.to_str().unwrap());
-    let total = |function: &str| {
-        runtime_function(&result, name, function)["total_share"]
-            .as_f64()
-            .unwrap()
-    };
-    let work = total("work");
-    assert!(work > 0.5, "{work}");
-    for function in ["inner", "middle", "outer", "main"] {
-        let waited = total(function);
-        assert!(waited >= work - 0.05, "{function}: {waited} of {work}");
-    }
+    has_the_functions_that_waited(recording.to_str().unwrap(), name);
 }
 
 #[test]
 fn names_the_functions_that_wait_for_one() {
     if let Some(node) = node() {
-        has_the_functions_that_waited(&node, "node");
+        names_the_functions_that_waited(&node, "node");
     }
     if let Some(bun) = bun_whose_promises_say_who_waits() {
-        has_the_functions_that_waited(&bun, "bun");
+        names_the_functions_that_waited(&bun, "bun");
     }
 }

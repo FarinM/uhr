@@ -7,17 +7,8 @@
 mod common;
 
 use std::fs;
-use std::path::Path;
 
-use serde_json::Value;
-
-use common::{compile, scratch, uhr};
-
-fn json(args: &[&str]) -> Value {
-    let mut args = args.to_vec();
-    args.push("--json");
-    serde_json::from_slice(&uhr(&args).stdout).unwrap()
-}
+use common::{compile, find_node, json, require, scratch, uhr};
 
 /// The kernel hides every address or none.
 fn kallsyms_shows_addresses() -> bool {
@@ -26,16 +17,6 @@ fn kallsyms_shows_addresses() -> bool {
         .lines()
         .find(|l| matches!(l.split_whitespace().nth(1), Some("t" | "T")))
         .is_some_and(|l| !l.starts_with("0000000000000000"))
-}
-
-fn find<'a>(nodes: &'a Value, function: &str) -> Option<&'a Value> {
-    nodes.as_array()?.iter().find_map(|node| {
-        if node["function"] == function {
-            Some(node)
-        } else {
-            find(&node["children"], function)
-        }
-    })
 }
 
 #[test]
@@ -53,9 +34,7 @@ fn names_the_kernel_code_under_a_syscall() {
         program.to_str().unwrap(),
         "200000",
     ]);
-    let manifest: Value =
-        serde_json::from_slice(&fs::read(Path::new(recording).join("manifest.json")).unwrap())
-            .unwrap();
+    let manifest = common::manifest(recording);
     let query = json(&[
         "query",
         recording,
@@ -77,6 +56,7 @@ fn names_the_kernel_code_under_a_syscall() {
                 .any(|p| p["path"] == "[kernel]" && p["status"] == "unavailable"),
             "{coverage}"
         );
+        require::skip(require::KERNEL_ADDRESSES);
         return;
     }
 
@@ -114,7 +94,7 @@ fn names_the_kernel_code_under_a_syscall() {
         "--depth",
         "12",
     ]);
-    let callee = find(&paths["callees"], "vfs_read").expect("vfs_read under read_zero");
+    let callee = find_node(&paths["callees"], "vfs_read").expect("vfs_read under read_zero");
     assert_eq!(callee["origin"], "kernel");
     assert!(callee["share"].as_f64().unwrap() > 0.8, "{callee}");
 }

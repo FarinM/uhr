@@ -1,28 +1,11 @@
+mod common;
+
 use uhr_core::filter::Filter;
 use uhr_core::metric::Metric;
 use uhr_core::query::{GroupBy, Query, Rows, run};
 use uhr_core::recording::*;
 
-fn sample(pid: u32, tid: u32, time_ns: u64, mode: Mode, cpu_ns: u64) -> Sample {
-    Sample {
-        time_ns,
-        pid,
-        tid,
-        cpu: None,
-        mode,
-        stack: Some(0),
-        cpu_ns,
-    }
-}
-
-fn name(tid: u32, time_ns: Option<u64>, name: &str) -> ThreadName {
-    ThreadName {
-        pid: 1,
-        tid,
-        time_ns,
-        name: name.into(),
-    }
-}
+use common::{frame, manifest, name, sample};
 
 /// Each sample has a distinct power of two as its CPU time, so the total
 /// says which samples passed.
@@ -30,19 +13,7 @@ fn recording() -> Recording {
     let manifest = Manifest {
         start_ns: Some(1_000),
         end_ns: Some(3_000),
-        ..Manifest::new(
-            Platform {
-                os: "linux".into(),
-                arch: "x86_64".into(),
-            },
-            Target {
-                command: vec!["app".into()],
-                launched: true,
-                runtime_support: Some(Vec::new()),
-                exit: None,
-            },
-            KernelSymbols::Saved,
-        )
+        ..manifest()
     };
     Recording {
         thread_names: vec![
@@ -50,14 +21,7 @@ fn recording() -> Recording {
             name(2, Some(1_050), "app"),
             name(2, Some(1_200), "worker-1"),
         ],
-        frames: vec![Frame {
-            origin: Origin::Unresolved,
-            address: 0x10,
-            mapping: None,
-            file_offset: None,
-            return_address: false,
-            interpreted: None,
-        }],
+        frames: vec![frame(Origin::Unresolved, 0x10)],
         stacks: vec![vec![0]],
         samples: vec![
             sample(1, 1, 1_000, Mode::User, 1),

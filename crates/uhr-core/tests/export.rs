@@ -1,8 +1,12 @@
+mod common;
+
 use serde_json::Value;
 use uhr_core::export::{self, Error};
 use uhr_core::filter::Filter;
 use uhr_core::recording::*;
 use uhr_core::symbols::{FrameName, InlineFrame, Symbols};
+
+use common::frame;
 
 const START: u64 = 9_000_000_000_000_000_000;
 
@@ -224,14 +228,7 @@ fn expands_inline_and_mixed_stacks_with_source_lines() {
             decl_line: Some(10),
         },
     ];
-    recording.frames.push(Frame {
-        origin: Origin::Kernel,
-        address: 0xffff0000,
-        mapping: None,
-        file_offset: None,
-        return_address: false,
-        interpreted: None,
-    });
+    recording.frames.push(frame(Origin::Kernel, 0xffff0000));
     recording.frames.push(Frame {
         origin: Origin::Interpreted,
         address: 11,

@@ -8,12 +8,10 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use common::{compile, scratch, uhr};
+use common::{compile, scratch};
 
 fn json(command: &str, recording: &Path, args: &[&str]) -> Value {
-    let mut all = vec![command, recording.to_str().unwrap(), "--json"];
-    all.extend(args);
-    serde_json::from_slice(&uhr(&all).stdout).unwrap()
+    common::json(&[&[command, recording.to_str().unwrap()], args].concat())
 }
 
 #[test]
@@ -22,14 +20,7 @@ fn splits_one_recording_by_the_function_that_led_to_the_time() {
     let program = dir.join("paths");
     compile("paths", &program, "-O2");
     let recording = dir.join("rec");
-    uhr(&[
-        "record",
-        "-o",
-        recording.to_str().unwrap(),
-        "--",
-        program.to_str().unwrap(),
-        "100",
-    ]);
+    common::record(&recording, &[], &[program.to_str().unwrap(), "100"]);
 
     let query = |args: &[&str]| {
         let mut all = vec!["--group-by", "function"];

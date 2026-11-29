@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use common::{compile, compile_with_debug_info, scratch, uhr};
+use common::{compile, compile_with_debug_info, scratch, share, uhr};
 
 fn record(name: &str, debug_info: bool) -> PathBuf {
     let dir = scratch(name);
@@ -19,21 +19,12 @@ fn record(name: &str, debug_info: bool) -> PathBuf {
         compile("inline", &program, "-O2");
     }
     let recording = dir.join("rec");
-    uhr(&[
-        "record",
-        "-o",
-        recording.to_str().unwrap(),
-        "--",
-        program.to_str().unwrap(),
-        "100",
-    ]);
+    common::record(&recording, &[], &[program.to_str().unwrap(), "100"]);
     recording
 }
 
 fn json(command: &str, recording: &Path, args: &[&str]) -> Value {
-    let mut all = vec![command, recording.to_str().unwrap(), "--json"];
-    all.extend(args);
-    serde_json::from_slice(&uhr(&all).stdout).unwrap()
+    common::json(&[&[command, recording.to_str().unwrap()], args].concat())
 }
 
 fn row<'a>(rows: &'a Value, function: &str) -> &'a Value {
@@ -42,10 +33,6 @@ fn row<'a>(rows: &'a Value, function: &str) -> &'a Value {
         .iter()
         .find(|r| r["function"] == function)
         .unwrap_or_else(|| panic!("no {function} in {rows:#}"))
-}
-
-fn share(value: &Value, field: &str) -> f64 {
-    value[field].as_f64().unwrap()
 }
 
 #[test]

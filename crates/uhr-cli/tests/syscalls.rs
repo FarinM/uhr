@@ -4,31 +4,16 @@
 
 mod common;
 
-use std::fs;
-use std::path::Path;
-use std::process::{Command, Stdio};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
 use serde_json::Value;
 
-use common::{UHR, as_root, compile, scratch, uhr, uhr_as_root};
-
-/// While a test records as root, uhr's programs run at every process's
-/// syscalls, outside the syscall's own function, so the tests here take
-/// turns.
-static EBPF: Mutex<()> = Mutex::new(());
-
-fn one_at_a_time() -> MutexGuard<'static, ()> {
-    EBPF.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn json(args: &[&str]) -> Value {
-    let mut args = args.to_vec();
-    args.push("--json");
-    serde_json::from_slice(&uhr(&args).stdout).unwrap()
-}
+use common::{
+    Bystander, UHR, as_root, compile, json, one_at_a_time, record_as_root, require, scratch, uhr,
+    uhr_as_root, uhr_fails,
+};
 
 #[test]
 fn the_time_is_in_the_kernel_on_behalf_of_read_zero() {
@@ -86,6 +71,7 @@ fn the_time_is_in_the_kernel_on_behalf_of_read_zero() {
                 .any(|u| u.as_str().unwrap().starts_with("CPU time in the kernel")),
             "{unknown:?}"
         );
+        require::skip("perf to sample the kernel, for where the kernel's time went");
         return;
     }
 
@@ -169,10 +155,8 @@ fn the_time_is_in_the_kernel_on_behalf_of_read_zero() {
         .unwrap();
     assert!(under_program > 0.95, "{under_program}");
 
-    let manifest: Value =
-        serde_json::from_slice(&fs::read(Path::new(recording).join("manifest.json")).unwrap())
-            .unwrap();
-    if manifest["kernel_symbols"]["status"] != "saved" {
+    let manifest = common::manifest(recording);
+    if !require::kernel_symbols(manifest["kernel_symbols"]["status"] == "saved") {
         return;
     }
     let syscalls = json(&["query", recording, "--group-by", "syscall"]);
@@ -199,25 +183,12 @@ fn the_time_is_in_the_kernel_on_behalf_of_read_zero() {
 #[test]
 fn counts_every_call_of_each_syscall() {
     let _turn = one_at_a_time();
-    let dir = scratch("syscalls_counted");
-    let program = dir.join("syscalls");
-    compile("syscalls", &program, "-O2");
-    let recording = dir.join("rec");
+    let Some(recording) = record_as_root("syscalls_counted", "syscalls", &[], &["2000"]) else {
+        return;
+    };
     let rec = recording.to_str().unwrap();
-    let args = ["record", "-o", rec, "--", program.to_str().unwrap(), "2000"];
-    if uhr_as_root(&args, &recording).is_none() {
-        eprintln!("skipped: needs root through sudo without a password");
-        return;
-    }
-    let manifest: Value =
-        serde_json::from_slice(&fs::read(recording.join("manifest.json")).unwrap()).unwrap();
-    if let Some(missing) = manifest["missing_signals"]
-        .as_array()
-        .and_then(|m| m.first())
-    {
-        eprintln!("skipped: {}", missing["reason"]);
-        return;
-    }
+    let manifest = common::manifest(&recording);
+    assert_eq!(manifest["missing_signals"], serde_json::json!([]));
     let result = json(&["query", rec, "--group-by", "syscall", "--top", "100"]);
     let rows = result["rows"].as_array().unwrap();
     let read = rows.iter().find(|r| r["syscall"] == "read").unwrap();
@@ -240,32 +211,19 @@ fn counts_every_call_of_each_syscall() {
 #[test]
 fn leaves_out_the_syscalls_it_is_asked_to() {
     let _turn = one_at_a_time();
-    let dir = scratch("syscalls_skipped");
-    let program = dir.join("syscalls");
-    compile("syscalls", &program, "-O2");
-    let recording = dir.join("rec");
-    let rec = recording.to_str().unwrap();
-    let args = [
-        "record",
-        "-o",
-        rec,
-        "--skip-syscall",
-        "read",
-        "--",
-        program.to_str().unwrap(),
-        "20000",
-    ];
-    if uhr_as_root(&args, &recording).is_none() {
-        eprintln!("skipped: needs root through sudo without a password");
-        return;
-    }
-    let manifest: Value =
-        serde_json::from_slice(&fs::read(recording.join("manifest.json")).unwrap()).unwrap();
-    let streams = manifest["streams"].as_array().unwrap();
-    let Some(ebpf) = streams.iter().find(|s| s["id"] == "ebpf") else {
-        eprintln!("skipped: no syscall counts: {manifest}");
+    let Some(recording) = record_as_root(
+        "syscalls_skipped",
+        "syscalls",
+        &["--skip-syscall", "read"],
+        &["20000"],
+    ) else {
         return;
     };
+    let rec = recording.to_str().unwrap();
+    let manifest = common::manifest(&recording);
+    let streams = manifest["streams"].as_array().unwrap();
+    let ebpf = streams.iter().find(|s| s["id"] == "ebpf");
+    let ebpf = ebpf.unwrap_or_else(|| panic!("no syscall counts: {manifest}"));
     assert_eq!(
         ebpf["collector"]["skipped_syscalls"],
         serde_json::json!(["read"])
@@ -292,14 +250,16 @@ fn leaves_out_the_syscalls_it_is_asked_to() {
 fn refuses_to_skip_a_syscall_it_does_not_know() {
     let dir = scratch("syscalls_skip_unknown");
     let recording = dir.join("rec");
-    let output = Command::new(UHR)
-        .args(["record", "--skip-syscall", "nosuch", "-o"])
-        .arg(&recording)
-        .args(["--", "true"])
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let rec = recording.to_str().unwrap();
+    let stderr = uhr_fails(&[
+        "record",
+        "--skip-syscall",
+        "nosuch",
+        "-o",
+        rec,
+        "--",
+        "true",
+    ]);
     assert!(
         stderr.contains("no syscall is named \"nosuch\""),
         "{stderr}"
@@ -310,29 +270,16 @@ fn refuses_to_skip_a_syscall_it_does_not_know() {
 #[test]
 fn tells_its_own_programs_apart() {
     let _turn = one_at_a_time();
-    let dir = scratch("syscalls_own_programs");
-    let program = dir.join("syscalls");
-    compile("syscalls", &program, "-O2");
-    let recording = dir.join("rec");
-    let rec = recording.to_str().unwrap();
-    let args = [
-        "record",
-        "-o",
-        rec,
-        "--",
-        program.to_str().unwrap(),
-        "200000",
-    ];
-    if uhr_as_root(&args, &recording).is_none() {
-        eprintln!("skipped: needs root through sudo without a password");
+    let Some(recording) = record_as_root("syscalls_own_programs", "syscalls", &[], &["200000"])
+    else {
         return;
-    }
-    let manifest: Value =
-        serde_json::from_slice(&fs::read(recording.join("manifest.json")).unwrap()).unwrap();
-    if manifest["kernel_symbols"]["status"] != "saved"
-        || manifest["streams"].as_array().unwrap().len() < 2
-    {
-        eprintln!("skipped: no kernel symbols or no syscall counts");
+    };
+    let rec = recording.to_str().unwrap();
+    let manifest = common::manifest(&recording);
+    let streams = manifest["streams"].as_array().unwrap();
+    let ebpf = streams.iter().find(|s| s["id"] == "ebpf");
+    let ebpf = ebpf.unwrap_or_else(|| panic!("no syscall counts: {manifest}"));
+    if !require::kernel_symbols(manifest["kernel_symbols"]["status"] == "saved") {
         return;
     }
     let result = json(&["query", rec, "--group-by", "function", "--top", "1000"]);
@@ -352,8 +299,6 @@ fn tells_its_own_programs_apart() {
         "{programs:?}"
     );
 
-    let streams = manifest["streams"].as_array().unwrap();
-    let ebpf = streams.iter().find(|s| s["id"] == "ebpf").unwrap();
     let overhead = ebpf["coverage"]["overhead_ns"].as_f64().unwrap();
     let share = result["coverage"]["own_programs_share"].as_f64().unwrap();
     let time_ns = result["value"].as_f64().unwrap();
@@ -372,6 +317,9 @@ fn tells_its_own_programs_apart() {
 #[test]
 fn counts_no_syscalls_in_a_pid_namespace_of_its_own() {
     let _turn = one_at_a_time();
+    if !require::ebpf() {
+        return;
+    }
     let dir = scratch("syscalls_pid_namespace");
     let program = dir.join("syscalls");
     compile("syscalls", &program, "-O2");
@@ -381,12 +329,8 @@ fn counts_no_syscalls_in_a_pid_namespace_of_its_own() {
     let unshare = ["unshare", "--pid", "--fork", "--mount-proc"];
     let record = ["record", "-o", rec, "--", program.to_str().unwrap(), "2000"];
     let command = [&unshare[..], &[UHR], &record].concat();
-    if as_root(&command, &recording).is_none() {
-        eprintln!("skipped: needs root through sudo without a password");
-        return;
-    }
-    let manifest: Value =
-        serde_json::from_slice(&fs::read(recording.join("manifest.json")).unwrap()).unwrap();
+    as_root(&command, &recording);
+    let manifest = common::manifest(&recording);
     let missing = manifest["missing_signals"].as_array().unwrap();
     assert!(
         missing.iter().any(|m| m["signal"] == "syscall_calls"
@@ -395,74 +339,37 @@ fn counts_no_syscalls_in_a_pid_namespace_of_its_own() {
     );
 }
 
-#[test]
-fn follows_processes_after_many_have_come_and_gone() {
+/// That the reads of the last process or thread of `program`, run with
+/// `args`, were counted: it reads `reads` times, and the loader reads too.
+fn counts_the_last_reads(name: &str, program: &str, args: &[&str], reads: u64) {
     let _turn = one_at_a_time();
-    let dir = scratch("syscalls_churn");
-    let program = dir.join("churn");
-    compile("churn", &program, "-O2");
-    let recording = dir.join("rec");
-    let rec = recording.to_str().unwrap();
-    // More processes than uhr's eBPF programs can follow at once.
-    let args = [
-        "record",
-        "-o",
-        rec,
-        "--",
-        program.to_str().unwrap(),
-        "20000",
-    ];
-    if uhr_as_root(&args, &recording).is_none() {
-        eprintln!("skipped: needs root through sudo without a password");
-        return;
-    }
-    let result = json(&["query", rec, "--group-by", "syscall", "--top", "100"]);
-    let rows = result["rows"].as_array().unwrap();
-    let Some(read) = rows.iter().find(|r| r["syscall"] == "read") else {
-        eprintln!("skipped: no syscall counts: {result}");
+    let Some(recording) = record_as_root(name, program, &[], args) else {
         return;
     };
-    // The last process reads 1000 times, and the loader reads too.
+    let rec = recording.to_str().unwrap();
+    let result = json(&["query", rec, "--group-by", "syscall", "--top", "100"]);
+    let rows = result["rows"].as_array().unwrap();
+    let read = rows.iter().find(|r| r["syscall"] == "read");
+    let read = read.unwrap_or_else(|| panic!("no syscall counts: {result}"));
     let calls = read["calls"]["calls"].as_u64().unwrap();
-    assert!(calls >= 1000, "{read}");
+    assert!(calls >= reads, "{read}");
+}
+
+#[test]
+fn follows_processes_after_many_have_come_and_gone() {
+    // More processes than uhr's eBPF programs can follow at once.
+    counts_the_last_reads("syscalls_churn", "churn", &["20000"], 1000);
 }
 
 #[test]
 fn counts_a_thread_after_many_have_come_and_gone() {
-    let _turn = one_at_a_time();
-    let dir = scratch("syscalls_thread_exits");
-    let program = dir.join("thread_exits");
-    compile("thread_exits", &program, "-O2");
-    let recording = dir.join("rec");
-    let rec = recording.to_str().unwrap();
     // More threads than uhr's eBPF programs can keep a call in flight for.
-    let args = [
-        "record",
-        "-o",
-        rec,
-        "--",
-        program.to_str().unwrap(),
-        "70000",
-        "1000",
-    ];
-    if uhr_as_root(&args, &recording).is_none() {
-        eprintln!("skipped: needs root through sudo without a password");
-        return;
-    }
-    let result = json(&["query", rec, "--group-by", "syscall", "--top", "100"]);
-    let rows = result["rows"].as_array().unwrap();
-    let Some(read) = rows.iter().find(|r| r["syscall"] == "read") else {
-        eprintln!("skipped: no syscall counts: {result}");
-        return;
-    };
-    // The last thread reads 1000 times, and the loader reads too.
-    let calls = read["calls"]["calls"].as_u64().unwrap();
-    assert!(calls >= 1000, "{read}");
+    let args = ["70000", "1000"];
+    counts_the_last_reads("syscalls_thread_exits", "thread_exits", &args, 1000);
 }
 
-/// The calls of `syscall` counted in `recording` under the threads' name
-/// `thread`. `None` if they were not counted.
-/// The calls of `syscall` counted, of the threads `filter` keeps.
+/// The calls of `syscall` counted in `recording`, of the threads `filter`
+/// keeps. `None` if they were not counted.
 fn calls_of(recording: &str, filter: &[&str], syscall: &str) -> Option<u64> {
     let mut args = vec![
         "query",
@@ -484,16 +391,10 @@ fn calls_of(recording: &str, filter: &[&str], syscall: &str) -> Option<u64> {
 #[test]
 fn counts_the_calls_of_a_thread_by_the_name_it_had() {
     let _turn = one_at_a_time();
-    let dir = scratch("syscalls_by_thread_name");
-    let program = dir.join("renamed");
-    compile("renamed", &program, "-O2");
-    let recording = dir.join("rec");
-    let rec = recording.to_str().unwrap();
-    let args = ["record", "-o", rec, "--", program.to_str().unwrap()];
-    if uhr_as_root(&args, &recording).is_none() {
-        eprintln!("skipped: needs root through sudo without a password");
+    let Some(recording) = record_as_root("syscalls_by_thread_name", "renamed", &[], &[]) else {
         return;
-    }
+    };
+    let rec = recording.to_str().unwrap();
     assert_eq!(calls_of(rec, &["--thread", "renamed"], "getppid"), Some(3));
     // Named through its comm file, by the main thread.
     assert_eq!(calls_of(rec, &["--thread", "by-main"], "getppid"), Some(5));
@@ -507,16 +408,10 @@ fn counts_the_calls_of_a_thread_by_the_name_it_had() {
 #[test]
 fn counts_each_call_under_a_name_the_thread_had_as_another_renames_it() {
     let _turn = one_at_a_time();
-    let dir = scratch("syscalls_renaming");
-    let program = dir.join("renaming");
-    compile("renaming", &program, "-O2");
-    let recording = dir.join("rec");
-    let rec = recording.to_str().unwrap();
-    let args = ["record", "-o", rec, "--", program.to_str().unwrap()];
-    if uhr_as_root(&args, &recording).is_none() {
-        eprintln!("skipped: needs root through sudo without a password");
+    let Some(recording) = record_as_root("syscalls_renaming", "renaming", &[], &[]) else {
         return;
-    }
+    };
+    let rec = recording.to_str().unwrap();
     let all = calls_of(rec, &[], "getppid").unwrap();
     let named: u64 = ["renaming", "AAAAAAAAAAAAAAA", "BBBBBBBBBBBBBBB"]
         .map(|name| calls_of(rec, &["--thread", name], "getppid").unwrap_or(0))
@@ -528,8 +423,10 @@ fn counts_each_call_under_a_name_the_thread_had_as_another_renames_it() {
 #[test]
 fn has_no_thread_names_where_it_could_not_follow_renames() {
     let _turn = one_at_a_time();
-    if fs::metadata("/sys/kernel/btf/vmlinux").is_err() {
-        eprintln!("skipped: the kernel has no BTF");
+    if !require::ebpf() {
+        return;
+    }
+    if !require::kernel_btf() {
         return;
     }
     let dir = scratch("syscalls_renamed_without_btf");
@@ -545,10 +442,7 @@ fn has_no_thread_names_where_it_could_not_follow_renames() {
         &record,
     ]
     .concat();
-    if as_root(&command, &recording).is_none() {
-        eprintln!("skipped: needs root through sudo without a password");
-        return;
-    }
+    as_root(&command, &recording);
     assert_eq!(calls_of(rec, &[], "getppid"), Some(15));
     assert_eq!(calls_of(rec, &["--thread", "renamed"], "getppid"), None);
     let result = json(&["query", rec, "--group-by", "syscall"]);
@@ -564,6 +458,9 @@ fn has_no_thread_names_where_it_could_not_follow_renames() {
 #[test]
 fn counts_a_thread_that_execs_by_its_new_name() {
     let _turn = one_at_a_time();
+    if !require::ebpf() {
+        return;
+    }
     let dir = scratch("syscalls_exec_from_thread");
     let (launcher, program) = (dir.join("exec_from_thread"), dir.join("syscalls"));
     compile("exec_from_thread", &launcher, "-O2");
@@ -572,10 +469,7 @@ fn counts_a_thread_that_execs_by_its_new_name() {
     let rec = recording.to_str().unwrap();
     let (launcher, program) = (launcher.to_str().unwrap(), program.to_str().unwrap());
     let args = ["record", "-o", rec, "--", launcher, program, "2000"];
-    if uhr_as_root(&args, &recording).is_none() {
-        eprintln!("skipped: needs root through sudo without a password");
-        return;
-    }
+    uhr_as_root(&args, &recording);
     // Each round reads once, and the loader reads the program's libraries.
     let read = calls_of(rec, &["--thread", "syscalls"], "read").unwrap();
     assert!((2000..2010).contains(&read), "{read}");
@@ -586,16 +480,10 @@ fn counts_a_thread_that_execs_by_its_new_name() {
 #[test]
 fn counts_the_calls_in_a_time_range() {
     let _turn = one_at_a_time();
-    let dir = scratch("syscalls_by_time");
-    let program = dir.join("phases");
-    compile("phases", &program, "-O2");
-    let recording = dir.join("rec");
-    let rec = recording.to_str().unwrap();
-    let args = ["record", "-o", rec, "--", program.to_str().unwrap()];
-    if uhr_as_root(&args, &recording).is_none() {
-        eprintln!("skipped: needs root through sudo without a password");
+    let Some(recording) = record_as_root("syscalls_by_time", "phases", &[], &[]) else {
         return;
-    }
+    };
+    let rec = recording.to_str().unwrap();
     let getppid = |range: &[&str]| {
         let mut args = vec![
             "query",
@@ -630,32 +518,24 @@ fn counts_the_calls_in_a_time_range() {
 #[test]
 fn says_which_calls_were_still_running_at_the_end() {
     let _turn = one_at_a_time();
+    if !require::ebpf() {
+        return;
+    }
     let dir = scratch("syscalls_unfinished");
     let program = dir.join("naps");
     compile("naps", &program, "-O2");
-    let mut target = Command::new(&program)
-        .arg("200")
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
+    let target = Bystander::start(Command::new(&program).arg("200"));
     thread::sleep(Duration::from_millis(100));
     let recording = dir.join("rec");
     let rec = recording.to_str().unwrap();
     let pid = target.id().to_string();
     let args = ["record", "-o", rec, "--pid", &pid, "--duration", "1s"];
-    let recorded = uhr_as_root(&args, &recording);
-    target.kill().unwrap();
-    target.wait().unwrap();
-    if recorded.is_none() {
-        eprintln!("skipped: needs root through sudo without a password");
-        return;
-    }
+    uhr_as_root(&args, &recording);
+    drop(target);
     let result = json(&["query", rec, "--group-by", "syscall", "--top", "100"]);
     let rows = result["rows"].as_array().unwrap();
-    let Some(sleep) = rows.iter().find(|r| r["syscall"] == "clock_nanosleep") else {
-        eprintln!("skipped: no syscall counts: {result}");
-        return;
-    };
+    let sleep = rows.iter().find(|r| r["syscall"] == "clock_nanosleep");
+    let sleep = sleep.unwrap_or_else(|| panic!("no syscall counts: {result}"));
     // It sleeps five times in the second, the first begun before uhr
     // attached, so left out, and the last still going at the end.
     let calls = &sleep["calls"];
@@ -676,31 +556,5 @@ fn says_which_calls_were_still_running_at_the_end() {
 
 #[test]
 fn follows_a_process_that_took_the_id_of_one_gone() {
-    let _turn = one_at_a_time();
-    let dir = scratch("syscalls_reused_id");
-    let program = dir.join("reuse");
-    compile("reuse", &program, "-O2");
-    let recording = dir.join("rec");
-    let rec = recording.to_str().unwrap();
-    let args = [
-        "record",
-        "-o",
-        rec,
-        "--",
-        program.to_str().unwrap(),
-        "100000",
-    ];
-    if uhr_as_root(&args, &recording).is_none() {
-        eprintln!("skipped: needs root through sudo without a password");
-        return;
-    }
-    let result = json(&["query", rec, "--group-by", "syscall", "--top", "100"]);
-    let rows = result["rows"].as_array().unwrap();
-    let Some(read) = rows.iter().find(|r| r["syscall"] == "read") else {
-        eprintln!("skipped: no syscall counts: {result}");
-        return;
-    };
-    // The second process reads 100000 times, and the loader reads too.
-    let calls = read["calls"]["calls"].as_u64().unwrap();
-    assert!(calls >= 100000, "{read}");
+    counts_the_last_reads("syscalls_reused_id", "reuse", &["100000"], 100000);
 }

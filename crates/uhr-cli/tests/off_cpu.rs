@@ -6,43 +6,21 @@
 
 mod common;
 
-use std::fs;
-use std::path::Path;
 use std::process::Command;
 
 use serde_json::Value;
 
-use common::{UHR, compile, scratch, uhr};
-
-fn json(args: &[&str]) -> Value {
-    let mut args = args.to_vec();
-    args.push("--json");
-    serde_json::from_slice(&uhr(&args).stdout).unwrap()
-}
+use common::{
+    Bystander, compile, find_node, json, manifest, require, scratch, thread, uhr, uhr_fails,
+};
 
 fn record(name: &str, flags: &[&str]) -> String {
     let dir = scratch(name);
     let program = dir.join("waits");
     compile("waits", &program, "-O2");
     let recording = dir.join("rec");
-    let mut args = vec!["record", "-o", recording.to_str().unwrap()];
-    args.extend(flags);
-    args.extend(["--", program.to_str().unwrap()]);
-    uhr(&args);
+    common::record(&recording, flags, &[program.to_str().unwrap()]);
     recording.to_str().unwrap().to_owned()
-}
-
-fn manifest(recording: &str) -> Value {
-    serde_json::from_slice(&fs::read(Path::new(recording).join("manifest.json")).unwrap()).unwrap()
-}
-
-fn thread<'a>(overview: &'a Value, name: &str) -> &'a Value {
-    overview["threads"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|t| t["names"].as_array().unwrap().last().unwrap() == name)
-        .unwrap_or_else(|| panic!("no thread {name} in {overview}"))
 }
 
 fn number(value: &Value) -> f64 {
@@ -73,16 +51,6 @@ fn row<'a>(result: &'a Value, function: &str, origin: &str) -> &'a Value {
         .iter()
         .find(|r| r["function"] == function && r["origin"] == origin)
         .unwrap_or_else(|| panic!("no {origin} row {function} in {result}"))
-}
-
-fn find<'a>(nodes: &'a Value, function: &str) -> Option<&'a Value> {
-    nodes.as_array()?.iter().find_map(|node| {
-        if node["function"] == function {
-            Some(node)
-        } else {
-            find(&node["children"], function)
-        }
-    })
 }
 
 #[test]
@@ -132,6 +100,7 @@ fn tells_computing_from_waiting_and_why() {
     if !signals.contains(&"off_cpu_stacks".into()) {
         let all = off_cpu(&recording, &[]);
         assert_eq!(all["coverage"]["no_stack_share"], 1.0, "{all}");
+        require::skip("perf to sample the kernel, for the stacks threads went off CPU at");
         return;
     }
 
@@ -144,7 +113,7 @@ fn tells_computing_from_waiting_and_why() {
     let held = number(&locked["value"]) / number(&holder["alive_ns"]);
     assert!((0.9..=1.05).contains(&held), "{held}");
 
-    if manifest["kernel_symbols"]["status"] != "saved" {
+    if !require::kernel_symbols(manifest["kernel_symbols"]["status"] == "saved") {
         return;
     }
     let sleep = row(&napper, "do_nanosleep", "kernel");
@@ -159,7 +128,8 @@ fn tells_computing_from_waiting_and_why() {
         "--depth",
         "16",
     ]);
-    let futex = find(&paths["callees"], "futex_wait_queue").expect("the lock waits in a futex");
+    let futex =
+        find_node(&paths["callees"], "futex_wait_queue").expect("the lock waits in a futex");
     assert_eq!(futex["origin"], "kernel");
     assert!(
         number(&futex["value"]) > 0.95 * number(&paths["total"]),
@@ -214,19 +184,14 @@ fn records_no_context_switches_when_told_not_to() {
         "{overview}"
     );
 
-    let output = Command::new(UHR)
-        .args([
-            "query",
-            &recording,
-            "--group-by",
-            "function",
-            "--metric",
-            "off-cpu",
-        ])
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = uhr_fails(&[
+        "query",
+        &recording,
+        "--group-by",
+        "function",
+        "--metric",
+        "off-cpu",
+    ]);
     assert!(
         stderr.contains("context switches were not recorded"),
         "{stderr}"
@@ -238,11 +203,7 @@ fn attached_time_off_cpu_from_before_the_capture_is_of_unknown_state() {
     let dir = scratch("attached_off_cpu");
     let program = dir.join("waits");
     compile("waits", &program, "-O2");
-    let mut waits = Command::new(&program)
-        .arg("3000")
-        .stdout(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
+    let waits = Bystander::start(Command::new(&program).arg("3000"));
     // Long enough for its threads to start, and locker to wait for the
     // lock holder keeps for as long as it computes.
     std::thread::sleep(std::time::Duration::from_millis(300));
@@ -259,8 +220,7 @@ fn attached_time_off_cpu_from_before_the_capture_is_of_unknown_state() {
         "--duration",
         "500ms",
     ]);
-    let _ = waits.kill();
-    let _ = waits.wait();
+    drop(waits);
 
     let overview = json(&["overview", recording]);
     let locker = thread(&overview, "locker");

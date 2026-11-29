@@ -1,7 +1,8 @@
 //! Talks to `uhr mcp` as a client does: JSON-RPC, a message per line, over
 //! its stdin and stdout.
 
-use std::fs;
+mod common;
+
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -9,7 +10,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use serde_json::{Value, json};
 use uhr_core::recording::*;
 
-const UHR: &str = env!("CARGO_BIN_EXE_uhr");
+use common::{UHR, scratch};
 
 struct Client {
     server: Child,
@@ -119,8 +120,7 @@ fn symbolize(recording: &Path) {
 }
 
 fn unsymbolized(name: &str) -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
-    let _ = fs::remove_dir_all(&dir);
+    let dir = scratch(name);
     let code = 0x7f00_0000_0000;
     let functions = ["parse", "render", "main"];
     let starts = |at: usize| code + 0x1000 * at as u64;

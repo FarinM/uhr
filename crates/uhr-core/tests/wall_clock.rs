@@ -1,3 +1,5 @@
+mod common;
+
 use uhr_core::recording::*;
 use uhr_core::wall_clock::{self, Error, Time, format, offsets, parse, parse_offset, utc_of};
 
@@ -24,19 +26,7 @@ fn manifest() -> Manifest {
                 realtime_ns: noon + 11 * S as i64,
             },
         }),
-        ..Manifest::new(
-            Platform {
-                os: "linux".into(),
-                arch: "x86_64".into(),
-            },
-            Target {
-                command: vec!["app".into()],
-                launched: true,
-                runtime_support: Some(Vec::new()),
-                exit: None,
-            },
-            KernelSymbols::Saved,
-        )
+        ..common::manifest()
     }
 }
 

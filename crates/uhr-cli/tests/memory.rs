@@ -6,14 +6,14 @@ mod common;
 
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
 use serde_json::Value;
 
 use common::{
-    compile, glibc_names_memory, kernel_names_memory, scratch, uhr, uhr_with_glibc_tunables,
+    Bystander, compile, glibc_names_memory, require, scratch, uhr, uhr_with_glibc_tunables,
 };
 
 const MIB: u64 = 1 << 20;
@@ -84,23 +84,19 @@ fn reads_the_memory_of_a_process_it_attaches_to() {
     let dir = scratch("memory_attached");
     let program = dir.join("grow");
     compile("grow", &program, "-O2");
-    let mut running = Command::new(&program)
-        .args(["64", "0", "10000"])
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
+    let running = Bystander::start(Command::new(&program).args(["64", "0", "10000"]));
     // Long enough to have grown.
     thread::sleep(Duration::from_millis(500));
     let recording = dir.join("rec");
     let rec = recording.to_str().unwrap();
-    let pid = running.id().to_string();
+    let running_pid = running.id();
+    let pid = running_pid.to_string();
     let recorded = Command::new(common::UHR)
         .args(["record", "--no-symbolize", "-o", rec, "--pid", &pid])
         .args(["--duration", "500ms"])
         .output()
         .unwrap();
-    running.kill().unwrap();
-    running.wait().unwrap();
+    drop(running);
     assert!(
         recorded.status.success(),
         "{}",
@@ -111,7 +107,7 @@ fn reads_the_memory_of_a_process_it_attaches_to() {
     let rows = rows(&overview);
     assert_eq!(rows.len(), 1, "{rows:?}");
     let process = &rows[0];
-    assert_eq!(process["pid"], running.id());
+    assert_eq!(process["pid"], running_pid);
     assert!(
         number(&process["first"]["rss_anon_bytes"]) >= 64 * MIB,
         "{process}"
@@ -211,7 +207,7 @@ fn reads_a_process_whose_main_thread_ended() {
 #[test]
 fn an_attached_capture_keeps_threads_off_cpu_for_all_their_time() {
     let dir = scratch("memory_attached_window");
-    let mut sleeping = Command::new("sleep").arg("10").spawn().unwrap();
+    let sleeping = Bystander::start(Command::new("sleep").arg("10"));
     let recording = dir.join("rec");
     let rec = recording.to_str().unwrap();
     let pid = sleeping.id().to_string();
@@ -220,8 +216,7 @@ fn an_attached_capture_keeps_threads_off_cpu_for_all_their_time() {
         .args(["--duration", "300ms"])
         .output()
         .unwrap();
-    sleeping.kill().unwrap();
-    sleeping.wait().unwrap();
+    drop(sleeping);
     assert!(
         recorded.status.success(),
         "{}",
@@ -345,8 +340,7 @@ fn says_how_much_of_each_kind_of_region_is_resident() {
 
 #[test]
 fn says_how_much_is_resident_under_each_name_a_process_gave_its_memory() {
-    if !kernel_names_memory() {
-        eprintln!("skipped: needs Linux 5.17 or later, built with CONFIG_ANON_VMA_NAME");
+    if !require::named_memory() {
         return;
     }
     let dir = scratch("memory_by_name");

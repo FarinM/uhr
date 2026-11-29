@@ -13,30 +13,21 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use common::{UHR, compile, scratch, uhr, uhr_as_root};
+use common::{
+    Bystander, UHR, compile, give_back, json, manifest, record_as_root, require, scratch,
+    uhr_as_root, uhr_fails,
+};
 
-fn json(args: &[&str]) -> Value {
-    let mut args = args.to_vec();
-    args.push("--json");
-    serde_json::from_slice(&uhr(&args).stdout).unwrap()
-}
-
-/// The recording's streams, or `None` if uhr was built without its eBPF
-/// programs. As root, they sample otherwise.
-fn sampled_by_ebpf(recording: &Path) -> Option<Vec<Value>> {
-    let manifest: Value =
-        serde_json::from_slice(&fs::read(recording.join("manifest.json")).unwrap()).unwrap();
+/// The recording's streams, of which uhr's eBPF programs sampled, as they
+/// do as root.
+fn sampled_by_ebpf(recording: &Path) -> Vec<Value> {
+    let manifest = manifest(recording);
     let streams = manifest["streams"].as_array().unwrap().clone();
     let sampled = streams
         .iter()
         .any(|s| s["id"] == "ebpf" && !s["collector"]["sampling"].is_null());
-    if sampled {
-        return Some(streams);
-    }
-    let missing = manifest["missing_signals"].to_string();
-    assert!(missing.contains("built without"), "{manifest}");
-    eprintln!("skipped: uhr was built without its eBPF programs");
-    None
+    assert!(sampled, "uhr's eBPF programs did not sample: {manifest}");
+    streams
 }
 
 fn self_share(result: &Value, function: &str) -> f64 {
@@ -50,19 +41,11 @@ fn self_share(result: &Value, function: &str) -> f64 {
 
 #[test]
 fn samples_with_its_ebpf_programs_where_it_may() {
-    let dir = scratch("sampler_cpu_bound");
-    let program = dir.join("cpu_bound");
-    compile("cpu_bound", &program, "-O2");
-    let recording = dir.join("rec");
-    let rec = recording.to_str().unwrap();
-    let args = ["record", "-o", rec, "--", program.to_str().unwrap(), "100"];
-    if uhr_as_root(&args, &recording).is_none() {
-        eprintln!("skipped: needs root through sudo without a password");
-        return;
-    }
-    let Some(streams) = sampled_by_ebpf(&recording) else {
+    let Some(recording) = record_as_root("sampler_cpu_bound", "cpu_bound", &[], &["100"]) else {
         return;
     };
+    let rec = recording.to_str().unwrap();
+    let streams = sampled_by_ebpf(&recording);
     let ebpf = streams.iter().find(|s| s["id"] == "ebpf").unwrap();
     assert_eq!(ebpf["collector"]["sampling"]["frequency_hz"], 999);
     let signals = ebpf["signals"].as_array().unwrap();
@@ -83,28 +66,11 @@ fn samples_with_its_ebpf_programs_where_it_may() {
 
 #[test]
 fn lowers_the_frequency_to_the_kernels_limit() {
-    let dir = scratch("sampler_frequency");
-    let program = dir.join("cpu_bound");
-    compile("cpu_bound", &program, "-O2");
-    let recording = dir.join("rec");
-    let rec = recording.to_str().unwrap();
-    let args = [
-        "record",
-        "-o",
-        rec,
-        "-F",
-        "10000000",
-        "--",
-        program.to_str().unwrap(),
-        "5",
-    ];
-    if uhr_as_root(&args, &recording).is_none() {
-        eprintln!("skipped: needs root through sudo without a password");
-        return;
-    }
-    let Some(streams) = sampled_by_ebpf(&recording) else {
+    let flags = ["-F", "10000000"];
+    let Some(recording) = record_as_root("sampler_frequency", "cpu_bound", &flags, &["5"]) else {
         return;
     };
+    let streams = sampled_by_ebpf(&recording);
     let ebpf = streams.iter().find(|s| s["id"] == "ebpf").unwrap();
     let sampling = &ebpf["collector"]["sampling"];
     assert_eq!(sampling["requested_frequency_hz"], 10_000_000);
@@ -121,30 +87,22 @@ fn lowers_the_frequency_to_the_kernels_limit() {
 
 #[test]
 fn samples_only_while_attached() {
+    if !require::ebpf() {
+        return;
+    }
     let dir = scratch("sampler_attached");
     let program = dir.join("cpu_bound");
     compile("cpu_bound", &program, "-O2");
     // Far longer than the capture.
-    let mut target = Command::new(&program)
-        .arg("10000")
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
+    let target = Bystander::start(Command::new(&program).arg("10000"));
     thread::sleep(Duration::from_millis(200));
     let recording = dir.join("rec");
     let rec = recording.to_str().unwrap();
     let pid = target.id().to_string();
     let args = ["record", "-o", rec, "--pid", &pid, "--duration", "500ms"];
-    let recorded = uhr_as_root(&args, &recording);
-    target.kill().unwrap();
-    target.wait().unwrap();
-    if recorded.is_none() {
-        eprintln!("skipped: needs root through sudo without a password");
-        return;
-    }
-    if sampled_by_ebpf(&recording).is_none() {
-        return;
-    }
+    uhr_as_root(&args, &recording);
+    drop(target);
+    sampled_by_ebpf(&recording);
     // The one thread computes all along.
     let overview = json(&["overview", rec]);
     let cpu = overview["cpu_ns"].as_f64().unwrap() / 1e9;
@@ -153,20 +111,13 @@ fn samples_only_while_attached() {
 
 #[test]
 fn needs_its_ebpf_programs_when_told_to_sample_with_them() {
-    if unsafe { libc::geteuid() } == 0 {
-        eprintln!("skipped: root may load eBPF");
+    if !require::no_ebpf() {
         return;
     }
     let dir = scratch("sampler_refused");
     let recording = dir.join("rec");
-    let output = Command::new(UHR)
-        .args(["record", "--sampler", "ebpf", "-o"])
-        .arg(&recording)
-        .args(["--", "true"])
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let rec = recording.to_str().unwrap();
+    let stderr = uhr_fails(&["record", "--sampler", "ebpf", "-o", rec, "--", "true"]);
     assert!(
         stderr.contains("cannot record") && stderr.contains("eBPF"),
         "{stderr}"
@@ -176,11 +127,10 @@ fn needs_its_ebpf_programs_when_told_to_sample_with_them() {
 
 #[test]
 fn stops_sampling_when_perf_stops() {
-    let sudo = |args: &[&str]| Command::new("sudo").arg("-n").args(args).output().unwrap();
-    if !sudo(&["true"]).status.success() {
-        eprintln!("skipped: needs root through sudo without a password");
+    if !require::ebpf() {
         return;
     }
+    let sudo = |args: &[&str]| Command::new("sudo").arg("-n").args(args).output().unwrap();
     let dir = scratch("sampler_perf_stops");
     let recording = dir.join("rec");
     let rec = recording.to_str().unwrap();
@@ -215,20 +165,10 @@ fn stops_sampling_when_perf_stops() {
         sudo(&["kill", "-INT", &perf]).status.success(),
         "perf {perf:?}"
     );
-    assert!(recorder.wait().unwrap().success());
-    assert!(
-        sudo(&[
-            "chown",
-            "-R",
-            &format!("{}", unsafe { libc::getuid() }),
-            rec
-        ])
-        .status
-        .success()
-    );
-    if sampled_by_ebpf(&recording).is_none() {
-        return;
-    }
+    let recorded = recorder.wait().unwrap();
+    give_back(&recording);
+    assert!(recorded.success(), "uhr exited with {recorded}");
+    sampled_by_ebpf(&recording);
     // perf ran half a second, and the target computed two seconds after.
     let overview = json(&["overview", rec]);
     let cpu = overview["cpu_ns"].as_f64().unwrap() / 1e9;
@@ -237,6 +177,9 @@ fn stops_sampling_when_perf_stops() {
 
 #[test]
 fn counts_a_virtual_machines_guest_in_unknown_mode() {
+    if !require::ebpf() {
+        return;
+    }
     let dir = scratch("sampler_guest");
     let program = dir.join("guest");
     compile("guest", &program, "-O2");
@@ -247,14 +190,12 @@ fn counts_a_virtual_machines_guest_in_unknown_mode() {
         .output()
         .unwrap();
     if !probe.status.success() {
-        eprintln!("skipped: needs root through sudo and /dev/kvm");
+        require::skip("/dev/kvm, to run a virtual machine");
         return;
     }
     let args = ["record", "-o", rec, "--", program.to_str().unwrap(), "500"];
-    uhr_as_root(&args, &recording).unwrap();
-    if sampled_by_ebpf(&recording).is_none() {
-        return;
-    }
+    uhr_as_root(&args, &recording);
+    sampled_by_ebpf(&recording);
     // Not the host's code that entered the guest, as in kernel mode.
     let overview = json(&["overview", rec]);
     let unknown = overview["unknown_mode_cpu_ns"].as_f64().unwrap();
@@ -267,6 +208,9 @@ fn counts_a_virtual_machines_guest_in_unknown_mode() {
 
 #[test]
 fn samples_a_command_another_thread_ran() {
+    if !require::ebpf() {
+        return;
+    }
     let dir = scratch("sampler_exec_from_thread");
     let (launcher, program) = (dir.join("exec_from_thread"), dir.join("cpu_bound"));
     common::compile_with_flags("exec_from_thread", &launcher, &["-O2"]);
@@ -275,13 +219,8 @@ fn samples_a_command_another_thread_ran() {
     let rec = recording.to_str().unwrap();
     let target = [launcher.to_str().unwrap(), program.to_str().unwrap(), "100"];
     let args = [&["record", "-o", rec, "--"][..], &target].concat();
-    if uhr_as_root(&args, &recording).is_none() {
-        eprintln!("skipped: needs root through sudo without a password");
-        return;
-    }
-    if sampled_by_ebpf(&recording).is_none() {
-        return;
-    }
+    uhr_as_root(&args, &recording);
+    sampled_by_ebpf(&recording);
     // The command runs as the main thread, with its id.
     let result = json(&["query", rec, "--group-by", "function"]);
     let hot = self_share(&result, "hot");
@@ -290,6 +229,9 @@ fn samples_a_command_another_thread_ran() {
 
 #[test]
 fn unwinds_copies_of_stacks_without_frame_pointers() {
+    if !require::ebpf() {
+        return;
+    }
     let dir = scratch("sampler_dwarf");
     let program = dir.join("paths");
     common::compile_without_frame_pointers("paths", &program, "-O2");
@@ -305,13 +247,8 @@ fn unwinds_copies_of_stacks_without_frame_pointers() {
         program.to_str().unwrap(),
         "100",
     ];
-    if uhr_as_root(&args, &recording).is_none() {
-        eprintln!("skipped: needs root through sudo without a password");
-        return;
-    }
-    let Some(streams) = sampled_by_ebpf(&recording) else {
-        return;
-    };
+    uhr_as_root(&args, &recording);
+    let streams = sampled_by_ebpf(&recording);
     let ebpf = streams.iter().find(|s| s["id"] == "ebpf").unwrap();
     let stacks = &ebpf["coverage"]["stacks"];
     assert_eq!(stacks["unwinding"], "dwarf", "{stacks}");
@@ -330,6 +267,9 @@ fn unwinds_copies_of_stacks_without_frame_pointers() {
 
 #[test]
 fn does_not_unwind_32_bit_code_from_the_ldt() {
+    if !require::ebpf() {
+        return;
+    }
     let dir = scratch("sampler_ldt");
     let program = dir.join("ldt");
     common::compile_with_flags("ldt", &program, &["-m32", "-static", "-nostdlib", "-O2"]);
@@ -344,13 +284,8 @@ fn does_not_unwind_32_bit_code_from_the_ldt() {
         "--",
         program.to_str().unwrap(),
     ];
-    if uhr_as_root(&args, &recording).is_none() {
-        eprintln!("skipped: needs root through sudo without a password");
-        return;
-    }
-    let Some(streams) = sampled_by_ebpf(&recording) else {
-        return;
-    };
+    uhr_as_root(&args, &recording);
+    let streams = sampled_by_ebpf(&recording);
     let ebpf = streams.iter().find(|s| s["id"] == "ebpf").unwrap();
     let stacks = &ebpf["coverage"]["stacks"];
     let samples = stacks["samples"].as_u64().unwrap();

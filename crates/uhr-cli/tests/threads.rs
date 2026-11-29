@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use common::{compile, scratch, uhr};
+use common::{compile, json, scratch, thread};
 
 /// What a thread of the test program measured of itself.
 struct Measured {
@@ -23,14 +23,7 @@ fn record(name: &str) -> (PathBuf, HashMap<String, Measured>) {
     let program = dir.join("threads");
     compile("threads", &program, "-O2");
     let recording = dir.join("rec");
-    let output = uhr(&[
-        "record",
-        "-o",
-        recording.to_str().unwrap(),
-        "--",
-        program.to_str().unwrap(),
-        "100",
-    ]);
+    let output = common::record(&recording, &[], &[program.to_str().unwrap(), "100"]);
     let measured = String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter_map(|line| {
@@ -50,23 +43,8 @@ fn record(name: &str) -> (PathBuf, HashMap<String, Measured>) {
     (recording, measured)
 }
 
-fn json(args: &[&str]) -> Value {
-    let mut args = args.to_vec();
-    args.push("--json");
-    serde_json::from_slice(&uhr(&args).stdout).unwrap()
-}
-
 fn overview(recording: &Path) -> Value {
     json(&["overview", recording.to_str().unwrap()])
-}
-
-fn thread<'a>(overview: &'a Value, name: &str) -> &'a Value {
-    overview["threads"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|t| t["names"].as_array().unwrap().last().unwrap() == name)
-        .unwrap_or_else(|| panic!("no thread named {name}: {}", overview["threads"]))
 }
 
 fn query(recording: &Path, filter: &[&str]) -> Value {

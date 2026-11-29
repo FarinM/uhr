@@ -1,8 +1,12 @@
+mod common;
+
 use uhr_core::filter::Filter;
 use uhr_core::flamegraph::{FlameGraph, Query, run};
 use uhr_core::metric::Metric;
 use uhr_core::recording::*;
 use uhr_core::symbols::{FrameName, Symbols};
+
+use common::{binary_frame, frame, manifest};
 
 /// The binary's functions by frame id, then a kernel frame without a name,
 /// then two Ruby functions named `work`, from lines 2 and 7 of one file.
@@ -26,23 +30,11 @@ const WORK: [u32; 2] = [7, 8];
 ///   work main            3   two Ruby functions named work
 ///   work main            1
 fn recording() -> (Recording, Symbols) {
-    let binary = |address: u32| Frame {
-        origin: Origin::Binary,
-        address: address as u64,
-        mapping: Some(0),
-        file_offset: Some(address as u64),
-        return_address: false,
-        interpreted: None,
-    };
-    let mut frames: Vec<Frame> = FUNCTIONS.iter().map(|&(_, a)| binary(a)).collect();
-    frames.push(Frame {
-        origin: Origin::Kernel,
-        address: 0xffff_0000,
-        mapping: None,
-        file_offset: None,
-        return_address: false,
-        interpreted: None,
-    });
+    let mut frames: Vec<Frame> = FUNCTIONS
+        .iter()
+        .map(|&(_, address)| binary_frame(address as u64, 0))
+        .collect();
+    frames.push(frame(Origin::Kernel, 0xffff_0000));
     let mut interpreted_code = Vec::new();
     for (code, first_line) in [2, 7].into_iter().enumerate() {
         frames.push(Frame {
@@ -91,19 +83,7 @@ fn recording() -> (Recording, Symbols) {
     let manifest = Manifest {
         start_ns: Some(0),
         end_ns: Some(10),
-        ..Manifest::new(
-            Platform {
-                os: "linux".into(),
-                arch: "x86_64".into(),
-            },
-            Target {
-                command: vec!["app".into()],
-                launched: true,
-                runtime_support: Some(Vec::new()),
-                exit: None,
-            },
-            KernelSymbols::Saved,
-        )
+        ..manifest()
     };
     let recording = Recording {
         mappings: vec![Mapping {

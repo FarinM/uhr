@@ -9,15 +9,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
-use common::{scratch, uhr};
-
-const PROGRAMS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../test-programs");
-
-fn json(args: &[&str]) -> Value {
-    let mut args = args.to_vec();
-    args.push("--json");
-    serde_json::from_slice(&uhr(&args).stdout).unwrap()
-}
+use common::{PROGRAMS, functions, json, require, scratch, share};
 
 fn succeeds(command: &[&str]) -> bool {
     Command::new(command[0])
@@ -33,35 +25,14 @@ fn has_python_perf_support() -> bool {
 
 fn record(dir: &Path, flags: &[&str], command: &[&str]) -> String {
     let recording = dir.join("rec");
-    let recording = recording.to_str().unwrap();
-    let mut args = vec!["record", "-o", recording];
-    args.extend(flags);
-    args.push("--");
-    args.extend(command);
-    uhr(&args);
-    recording.to_owned()
-}
-
-fn functions(recording: &str) -> Vec<Value> {
-    let result = json(&[
-        "query",
-        recording,
-        "--group-by",
-        "function",
-        "--top",
-        "1000",
-    ]);
-    result["rows"].as_array().unwrap().clone()
+    common::record(&recording, flags, command);
+    recording.to_str().unwrap().to_owned()
 }
 
 fn jit<'a>(rows: &'a [Value], function: &str) -> &'a Value {
     rows.iter()
         .find(|r| r["origin"] == "jit" && r["function"] == function)
         .unwrap_or_else(|| panic!("no JIT function {function}"))
-}
-
-fn share(row: &Value, which: &str) -> f64 {
-    row[which].as_f64().unwrap()
 }
 
 /// The perf maps of the recorded processes are gone.
@@ -76,7 +47,7 @@ fn maps_removed(recording: &str) {
 #[test]
 fn names_python_functions_and_counts_the_interpreter_for_them() {
     if !has_python_perf_support() {
-        eprintln!("skipped: needs Python 3.12 or later");
+        require::skip("Python 3.12 or later, as python3");
         return;
     }
     let dir = scratch("python_functions");
@@ -116,7 +87,7 @@ fn names_python_functions_and_counts_the_interpreter_for_them() {
 #[test]
 fn names_javascript_functions() {
     if !succeeds(&["node", "--version"]) {
-        eprintln!("skipped: needs Node");
+        require::skip("Node");
         return;
     }
     let dir = scratch("javascript_functions");
@@ -145,7 +116,7 @@ fn names_javascript_functions() {
 #[test]
 fn leaves_runtimes_alone_when_told_to() {
     if !has_python_perf_support() {
-        eprintln!("skipped: needs Python 3.12 or later");
+        require::skip("Python 3.12 or later, as python3");
         return;
     }
     let dir = scratch("no_runtime_support");
@@ -155,10 +126,7 @@ fn leaves_runtimes_alone_when_told_to() {
         &["--no-runtime-support"],
         &["python3", &program, "10"],
     );
-    let manifest: Value = serde_json::from_slice(
-        &std::fs::read(Path::new(&recording).join("manifest.json")).unwrap(),
-    )
-    .unwrap();
+    let manifest = common::manifest(&recording);
     assert_eq!(manifest["target"]["runtime_support"], serde_json::json!([]));
     assert!(functions(&recording).iter().all(|r| r["origin"] != "jit"));
 }

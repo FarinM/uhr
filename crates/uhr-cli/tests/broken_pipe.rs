@@ -5,10 +5,7 @@
 
 mod common;
 
-use std::fs;
 use std::process::{Command, Output, Stdio};
-
-use serde_json::Value;
 
 fn closed_pipe() -> Stdio {
     let (reader, writer) = std::io::pipe().unwrap();
@@ -67,8 +64,7 @@ fn record_finishes_when_stderr_is_closed() {
         output.status
     );
 
-    let manifest: Value =
-        serde_json::from_slice(&fs::read(recording.join("manifest.json")).unwrap()).unwrap();
+    let manifest = common::manifest(&recording);
     assert_eq!(manifest["target"]["exit"]["signal"], 13);
     assert!(common::samples(&manifest) > 0, "{manifest}");
     assert!(recording.join("symbols.parquet").exists());

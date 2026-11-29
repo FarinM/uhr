@@ -1,14 +1,18 @@
+mod common;
+
 use uhr_core::call_paths;
 use uhr_core::filter::{self, Filter};
 use uhr_core::functions;
 use uhr_core::metric::{self, Metric, Unit};
 use uhr_core::query::{
-    Counted, Error, FunctionRow, GroupBy, Latency, ModuleRow, Query, QueryResult, RegionRow, Rows,
+    Error, FunctionRow, GroupBy, Latency, ModuleRow, Query, QueryResult, RegionRow, Rows,
     SyscallRow, WakerRow, WokenBy, run,
 };
 use uhr_core::recording::*;
 use uhr_core::symbols::{FrameName, InlineFrame, Source, SourceStatus, Symbols};
 use uhr_core::text;
+
+use common::{coverage, manifest, stacks};
 
 fn frame(address: u64, mapping: Option<u32>) -> Frame {
     Frame {
@@ -40,19 +44,7 @@ fn sample(stack: u32, cpu_ns: u64) -> Sample {
 /// Frames: 0 = leaf, 1 = recurse, 2 = recurse (another address), 3 = main,
 /// 4 = a placeholder in the binary, 5 = kernel.
 fn recording() -> Recording {
-    let manifest = Manifest::new(
-        Platform {
-            os: "linux".into(),
-            arch: "x86_64".into(),
-        },
-        Target {
-            command: vec!["app".into()],
-            launched: true,
-            runtime_support: Some(Vec::new()),
-            exit: None,
-        },
-        KernelSymbols::Saved,
-    );
+    let manifest = manifest();
     Recording {
         mappings: vec![Mapping {
             pid: Some(1),
@@ -248,24 +240,11 @@ fn perf_stream() -> Stream {
         },
         signals: vec![Signal::UserCPUSamples],
         missing_signals: Vec::new(),
-        coverage: StreamCoverage {
-            lost_events: 0,
-            stacks: Some(StackCoverage {
-                unwinding: Unwinding::FramePointers,
-                stack_copy_bytes: None,
-                samples: 4,
-                page_fault_samples: None,
-                off_cpu_intervals: None,
-                throttle_events: Some(3),
-                max_stack_depth: 127,
-                stacks_at_stack_limit: 0,
-                stacks_cut_at_stack_copy: None,
-                stacks_not_unwound: None,
-                interpreters: Vec::new(),
-            }),
-            overhead_ns: None,
-            known_biases: Vec::new(),
-        },
+        coverage: coverage(StackCoverage {
+            samples: 4,
+            throttle_events: Some(3),
+            ..stacks()
+        }),
     }
 }
 
@@ -1333,27 +1312,34 @@ fn with_counted_calls() -> (Recording, Symbols) {
     (recording, symbols)
 }
 
-fn counted_rows(result: &QueryResult) -> Vec<(Option<&str>, u64, Option<Counted>)> {
+fn counted_rows(result: &QueryResult) -> &[SyscallRow] {
     let Rows::Syscalls(rows) = &result.rows else {
         panic!("rows of another grouping: {:?}", result.rows)
     };
-    rows.iter()
-        .map(|r| (r.syscall.as_deref(), r.value, r.calls.clone()))
-        .collect()
+    rows
+}
+
+/// The syscall named `name` among `rows`.
+fn counted<'a>(rows: &'a [SyscallRow], name: &str) -> &'a SyscallRow {
+    let row = rows.iter().find(|r| r.syscall.as_deref() == Some(name));
+    row.unwrap_or_else(|| panic!("no {name} in {rows:?}"))
+}
+
+fn by_syscall(filter: Filter) -> Query {
+    Query {
+        group_by: GroupBy::Syscall,
+        filter,
+        ..query(20)
+    }
 }
 
 #[test]
 fn joins_the_counted_calls_to_the_syscalls_on_stacks() {
     let (recording, symbols) = with_counted_calls();
-    let by_syscall = |filter| Query {
-        group_by: GroupBy::Syscall,
-        filter,
-        ..query(20)
-    };
     let result = run(&recording, Some(&symbols), &by_syscall(Filter::default())).unwrap();
     let rows = counted_rows(&result);
-    let read = rows.iter().find(|r| r.0 == Some("read")).unwrap();
-    let read = read.2.as_ref().unwrap();
+    let read = counted(rows, "read");
+    let read = read.calls.as_ref().unwrap();
     assert_eq!((read.calls, read.time_ns), (4, 40));
     assert_eq!((read.unfinished, read.unfinished_ns), (1, 50));
     let range = |at_least_ns, below_ns| Latency {
@@ -1362,11 +1348,15 @@ fn joins_the_counted_calls_to_the_syscalls_on_stacks() {
     };
     assert_eq!(read.median, Some(range(2, Some(4))));
     assert_eq!(read.p99, Some(range(4, None)));
-    let futex = rows.iter().find(|r| r.0 == Some("futex")).unwrap();
-    assert_eq!(futex.2.as_ref().unwrap().calls, 0);
-    assert_eq!(rows.last().unwrap().0, Some("getppid"));
-    assert_eq!(rows.last().unwrap().1, 0);
-    assert!(rows.iter().filter(|r| r.0.is_none()).all(|r| r.2.is_none()));
+    let futex = counted(rows, "futex");
+    assert_eq!(futex.calls.as_ref().unwrap().calls, 0);
+    assert_eq!(rows.last().unwrap().syscall.as_deref(), Some("getppid"));
+    assert_eq!(rows.last().unwrap().value, 0);
+    assert!(
+        rows.iter()
+            .filter(|r| r.syscall.is_none())
+            .all(|r| r.calls.is_none())
+    );
 
     let thread_2 = Filter {
         tids: vec![2],
@@ -1375,7 +1365,7 @@ fn joins_the_counted_calls_to_the_syscalls_on_stacks() {
     let result = run(&recording, Some(&symbols), &by_syscall(thread_2)).unwrap();
     let rows = counted_rows(&result);
     assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0].2.as_ref().unwrap().calls, 1);
+    assert_eq!(rows[0].calls.as_ref().unwrap().calls, 1);
 
     let workers = Filter {
         thread_names: vec!["worker-*".into()],
@@ -1383,8 +1373,8 @@ fn joins_the_counted_calls_to_the_syscalls_on_stacks() {
     };
     let result = run(&recording, Some(&symbols), &by_syscall(workers)).unwrap();
     let read = counted_rows(&result);
-    let read = read.iter().find(|r| r.0 == Some("read")).unwrap();
-    assert_eq!(read.2.as_ref().unwrap().calls, 1, "{read:?}");
+    let read = counted(read, "read");
+    assert_eq!(read.calls.as_ref().unwrap().calls, 1, "{read:?}");
 
     let getppid = Filter {
         syscalls: vec!["getppid".into()],
@@ -1393,7 +1383,7 @@ fn joins_the_counted_calls_to_the_syscalls_on_stacks() {
     let result = run(&recording, Some(&symbols), &by_syscall(getppid)).unwrap();
     let rows = counted_rows(&result);
     assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0].2.as_ref().unwrap().calls, 1000);
+    assert_eq!(rows[0].calls.as_ref().unwrap().calls, 1000);
 }
 
 #[test]
@@ -1404,19 +1394,17 @@ fn counts_the_calls_of_a_renamed_thread_by_the_name_it_had() {
     renamed.calls = 2;
     renamed.latency = vec![2, 0, 0];
     recording.syscall_calls.push(renamed);
-    let by_name = |pattern: &str| Query {
-        group_by: GroupBy::Syscall,
-        filter: Filter {
+    let by_name = |pattern: &str| {
+        by_syscall(Filter {
             thread_names: vec![pattern.into()],
             syscalls: vec!["read".into()],
             ..Filter::default()
-        },
-        ..query(20)
+        })
     };
     let calls = |pattern| {
         let result = run(&recording, Some(&symbols), &by_name(pattern)).unwrap();
         let rows = counted_rows(&result);
-        rows[0].2.as_ref().map(|c| c.calls)
+        rows[0].calls.as_ref().map(|c| c.calls)
     };
     assert_eq!(calls("main"), Some(3));
     assert_eq!(calls("worker-1"), Some(2));
@@ -1443,26 +1431,17 @@ fn with_counted_intervals() -> (Recording, Symbols) {
 }
 
 fn read_calls(recording: &Recording, symbols: &Symbols, filter: Filter) -> Option<u64> {
-    let query = Query {
-        group_by: GroupBy::Syscall,
-        filter: Filter {
-            syscalls: vec!["read".into()],
-            ..filter
-        },
-        ..query(20)
-    };
+    let query = by_syscall(Filter {
+        syscalls: vec!["read".into()],
+        ..filter
+    });
     let result = run(recording, Some(symbols), &query).unwrap();
     let rows = counted_rows(&result);
-    rows.first()?.2.as_ref().map(|c| c.calls)
+    rows.first()?.calls.as_ref().map(|c| c.calls)
 }
 
 fn calls_window(recording: &Recording, symbols: &Symbols, filter: Filter) -> Option<(u64, u64)> {
-    let query = Query {
-        group_by: GroupBy::Syscall,
-        filter,
-        ..query(20)
-    };
-    let result = run(recording, Some(symbols), &query).unwrap();
+    let result = run(recording, Some(symbols), &by_syscall(filter)).unwrap();
     result.calls_window.map(|w| (w.start_ns, w.end_ns))
 }
 
@@ -1489,11 +1468,7 @@ fn counts_the_calls_of_the_intervals_a_time_range_touches() {
     );
 
     // The text says how long this recording's intervals last.
-    let query = Query {
-        group_by: GroupBy::Syscall,
-        filter: first,
-        ..query(20)
-    };
+    let query = by_syscall(first);
     let mut text = Vec::new();
     text::write_query(&mut text, &run(&recording, Some(&symbols), &query).unwrap()).unwrap();
     let text = String::from_utf8(text).unwrap();
@@ -1573,16 +1548,12 @@ fn has_no_calls_by_thread_name_where_the_names_were_not_kept() {
     for calls in &mut recording.syscall_calls {
         calls.thread_name = None;
     }
-    let query = Query {
-        group_by: GroupBy::Syscall,
-        filter: Filter {
-            thread_names: vec!["main".into()],
-            ..Filter::default()
-        },
-        ..query(20)
-    };
+    let query = by_syscall(Filter {
+        thread_names: vec!["main".into()],
+        ..Filter::default()
+    });
     let result = run(&recording, Some(&symbols), &query).unwrap();
-    assert!(counted_rows(&result).iter().all(|r| r.2.is_none()));
+    assert!(counted_rows(&result).iter().all(|r| r.calls.is_none()));
 }
 
 #[test]
@@ -1595,16 +1566,12 @@ fn has_no_calls_of_a_syscall_uhr_was_asked_not_to_count() {
         unreachable!()
     };
     skipped_syscalls.push("futex".into());
-    let query = Query {
-        group_by: GroupBy::Syscall,
-        ..query(20)
-    };
-    let result = run(&recording, Some(&symbols), &query).unwrap();
+    let result = run(&recording, Some(&symbols), &by_syscall(Filter::default())).unwrap();
     let rows = counted_rows(&result);
-    let futex = rows.iter().find(|r| r.0 == Some("futex")).unwrap();
-    assert!(futex.1 > 0 && futex.2.is_none(), "{futex:?}");
-    let read = rows.iter().find(|r| r.0 == Some("read")).unwrap();
-    assert_eq!(read.2.as_ref().unwrap().calls, 4);
+    let futex = counted(rows, "futex");
+    assert!(futex.value > 0 && futex.calls.is_none(), "{futex:?}");
+    let read = counted(rows, "read");
+    assert_eq!(read.calls.as_ref().unwrap().calls, 4);
 }
 
 fn in_syscalls(syscalls: &[&str], under: &[&str]) -> Query {
@@ -2181,14 +2148,14 @@ fn leaves_out_the_counted_calls_for_a_region() {
         })
     };
     let result = run(&recording, Some(&symbols), &by_syscall(Vec::new())).unwrap();
-    assert!(counted_rows(&result).iter().any(|r| r.2.is_some()));
+    assert!(counted_rows(&result).iter().any(|r| r.calls.is_some()));
     let result = run(
         &recording,
         Some(&symbols),
         &by_syscall(vec![RegionKind::Heap]),
     )
     .unwrap();
-    assert!(counted_rows(&result).iter().all(|r| r.2.is_none()));
+    assert!(counted_rows(&result).iter().all(|r| r.calls.is_none()));
 }
 
 /// Waits off CPU, by tid 1: blocked 10 to 30 under leaf and woken at 25 by

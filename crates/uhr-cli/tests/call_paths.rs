@@ -5,25 +5,17 @@
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use serde_json::Value;
 
-use common::{compile, scratch, uhr};
+use common::{compile, scratch, uhr, uhr_fails};
 
 fn record(name: &str) -> PathBuf {
     let dir = scratch(name);
     let program = dir.join("paths");
     compile("paths", &program, "-O2");
     let recording = dir.join("rec");
-    uhr(&[
-        "record",
-        "-o",
-        recording.to_str().unwrap(),
-        "--",
-        program.to_str().unwrap(),
-        "100",
-    ]);
+    common::record(&recording, &[], &[program.to_str().unwrap(), "100"]);
     recording
 }
 
@@ -109,15 +101,14 @@ fn follows_callees_down_to_where_the_time_is_spent() {
         );
     }
 
-    let output = Command::new(common::UHR)
-        .args([
-            "call-paths",
-            recording.to_str().unwrap(),
-            "--function",
-            "nothing",
-        ])
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("no function in the recorded stacks"));
+    let stderr = uhr_fails(&[
+        "call-paths",
+        recording.to_str().unwrap(),
+        "--function",
+        "nothing",
+    ]);
+    assert!(
+        stderr.contains("no function in the recorded stacks"),
+        "{stderr}"
+    );
 }
