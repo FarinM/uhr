@@ -11,6 +11,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 
 use aya::maps::{HashMap as BpfHashMap, MapData};
+use rustix::io::Errno;
 use tracing::{debug, warn};
 use uhr_core::recording::Mapping;
 use uhr_core::runtimes::stacks::{ReadCode, code_addresses};
@@ -173,6 +174,10 @@ enum State {
         /// When uhr last told the programs where threads' states are.
         threads_ns: Option<u64>,
     },
+    /// Walked from `since_ns` until its program ended. Its memory is not
+    /// kept open: a target can start more processes than uhr may hold
+    /// files.
+    Ended { since_ns: u64 },
     /// A runtime uhr cannot read.
     Done,
 }
@@ -211,7 +216,7 @@ fn find(receiver: Receiver<Walked>, mut maps: Maps, frame_pointers: bool) -> Int
         let execed = match state {
             // Where uhr can't tell how many times it exec'd, the programs
             // forget a process's walk when it execs.
-            State::Walking { since_ns, .. } if walked.exec == 0 => {
+            State::Walking { since_ns, .. } | State::Ended { since_ns } if walked.exec == 0 => {
                 walked.status == walk::NONE && walked.time_ns > *since_ns
             }
             _ => walked.exec > *exec,
@@ -221,6 +226,7 @@ fn find(receiver: Receiver<Walked>, mut maps: Maps, frame_pointers: bool) -> Int
             *state = LOOKING;
         }
         let program = (pid, *exec);
+        let mut opened = false;
         match state {
             State::Looking {
                 mapped,
@@ -228,7 +234,10 @@ fn find(receiver: Receiver<Walked>, mut maps: Maps, frame_pointers: bool) -> Int
                 wait_ns,
             } if mapped.is_none_or(|had| walked.mapped > had) || monotonic_ns() >= *next_ns => {
                 match look(program, &mut maps, &mut found, frame_pointers) {
-                    Ok(Looked::Found(next)) => *state = next,
+                    Ok(Looked::Found(next)) => {
+                        *state = next;
+                        opened = true;
+                    }
                     Ok(Looked::Later) => {
                         *mapped = (*mapped).max(Some(walked.mapped));
                         *next_ns = monotonic_ns() + *wait_ns;
@@ -281,6 +290,19 @@ fn find(receiver: Receiver<Walked>, mut maps: Maps, frame_pointers: bool) -> Int
                 }
             }
             _ => {}
+        }
+        if opened {
+            for (_, state) in states.values_mut() {
+                if let State::Walking {
+                    since_ns, memory, ..
+                } = state
+                    && memory.ended()
+                {
+                    *state = State::Ended {
+                        since_ns: *since_ns,
+                    };
+                }
+            }
         }
     }
     found
@@ -372,9 +394,21 @@ fn look(
     frame_pointers: bool,
 ) -> Result<Looked, String> {
     let pid = program.0;
-    let Ok(process) = LiveProcess::open(pid) else {
+    let process = match LiveProcess::open(pid) {
+        Ok(process) => process,
         // Gone, or not started yet.
-        return Ok(Looked::Later);
+        Err(error)
+            if matches!(
+                Errno::from_io_error(&error),
+                Some(Errno::NOENT | Errno::SRCH)
+            ) =>
+        {
+            return Ok(Looked::Later);
+        }
+        Err(error) => {
+            debug!(pid, %error, "opening the process to look for its runtime");
+            return Ok(Looked::Later);
+        }
     };
     let interpreter = match runtimes::interpreter(&process) {
         Ok(Some(interpreter)) => interpreter,
@@ -626,6 +660,15 @@ impl Memory for FileMemory {
     }
 }
 
+impl FileMemory {
+    /// Whether the program is gone: its process exited, or runs another.
+    fn ended(&self) -> bool {
+        // The kernel reads nothing of memory no process has any more, and
+        // fails to read an address that one has not mapped.
+        matches!(self.0.read_at(&mut [0], 0), Ok(0))
+    }
+}
+
 impl LiveProcess {
     fn open(pid: u32) -> io::Result<Self> {
         let maps = fs::read(format!("/proc/{pid}/maps"))?;
@@ -790,6 +833,17 @@ fn mappings(pid: u32, maps: &[u8]) -> Vec<Mapping> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn tells_when_the_program_whose_memory_it_holds_ended() {
+        let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+        let memory = FileMemory(File::open(format!("/proc/{}/mem", child.id())).unwrap());
+        assert!(!memory.ended());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(memory.ended());
+    }
 
     #[test]
     fn reads_the_files_a_process_maps() {
