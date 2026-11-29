@@ -547,16 +547,14 @@ fn add_ebpf(
             recording::Signal::UserStacks,
             recording::Signal::KernelStacks,
         ]);
+        let copied = sampled
+            .as_ref()
+            .and_then(|(stacks, _)| stacks.coverage.stack_copy_bytes);
+        let (_, unwinding_bias) = convert::unwinding(copied);
         known_biases.extend(
             [
                 convert::TIMER_BIAS,
-                match sampled
-                    .as_ref()
-                    .map(|(stacks, _)| stacks.coverage.unwinding)
-                {
-                    Some(recording::Unwinding::Dwarf) => convert::DWARF_BIAS,
-                    _ => convert::FRAME_POINTER_BIAS,
-                },
+                unwinding_bias,
                 "Time in BPF programs at kprobes and tracepoints, which other tools load, has no \
                  samples: the kernel runs no program at a perf event while one of those runs.",
             ]

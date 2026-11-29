@@ -1,9 +1,11 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+mod ebpf_samples;
+mod off_cpu;
+mod regions;
+
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs::File;
-use std::io::{self, BufReader, Read};
-use std::mem::size_of;
-use std::os::unix::fs::FileExt;
+use std::io::BufReader;
 use std::path::Path;
 
 use linux_perf_data::linux_perf_event_reader::constants::{
@@ -15,24 +17,25 @@ use linux_perf_data::linux_perf_event_reader::{
     PerfClock, PerfEventAttr, PerfEventType, RawEventRecord, SampleFormat, SampleRecord,
     SamplingPolicy, SoftwareCounterType, TaskWasPreempted,
 };
-use linux_perf_data::{PerfFileReader, PerfFileRecord};
+use linux_perf_data::{
+    AttributeDescription, PerfFile, PerfFileReader, PerfFileRecord, PerfRecordIter,
+};
 use tracing::warn;
 
-use super::unwind::{Unwinding as UserUnwinding, UserCopy};
+use self::ebpf_samples::{EbpfReader, ebpf_coverage, interrupt_entry};
+use self::off_cpu::OffCPU;
+use self::regions::Regions;
+use super::unwind::{Unwinding as UserUnwinding, UserCopy, UserStack};
 use super::{Error, Result, io_error};
 use crate::interpreters::Interpreters;
 use crate::kallsyms::{self, Kallsyms};
 use crate::memory::Naming;
-use crate::procfs;
 use uhr_core::recording::{
     Collector, Exit, FaultSample, FaultSampling, Frame, Interner, KERNEL, KernelSymbols, Manifest,
-    Mapping, MemoryRegion, MissingSignal, Mode, OffCPUInterval, Origin, Platform, Recording,
-    RegionKind, Sample, Sampling, Signal, StackCoverage, Stream, StreamCoverage, Target, Thread,
-    ThreadName, ThreadState, Unwinding, Waker, Wakeup,
+    Mapping, MissingSignal, Mode, Origin, Platform, Recording, Sample, Sampling, Signal,
+    StackCoverage, Stream, StreamCoverage, Target, Thread, ThreadName, Unwinding,
 };
 use uhr_core::runtimes::stacks;
-use uhr_core::runtimes::walker::Status;
-use uhr_ebpf::{MAX_FRAMES, SampleHeader, UserRegisters, event, mode, walk};
 
 pub(super) struct Input<'a> {
     pub perf_data: &'a Path,
@@ -84,10 +87,10 @@ pub(super) const FAULTS_BIAS: &str = "Page faults show where threads first touch
      around the one touched, memory touched before the capture faults no more, and freeing it is \
      not seen. One fault in every period is sampled, and stands for the period's faults, so code \
      that faults fewer times than that shows only by chance.";
-pub(super) const FRAME_POINTER_BIAS: &str = "Frame-pointer unwinding cuts stacks short in code \
+const FRAME_POINTER_BIAS: &str = "Frame-pointer unwinding cuts stacks short in code \
      built without frame pointers, and misses the caller of a leaf function that has no frame \
      setup.";
-pub(super) const DWARF_BIAS: &str = "DWARF unwinding falls back to frame pointers in code without unwind \
+const DWARF_BIAS: &str = "DWARF unwinding falls back to frame pointers in code without unwind \
      tables, such as JIT code, and stops at the end of each sample's stack copy.";
 const OFF_CPU_BIAS: &str = "Off-CPU time comes from context switches, without wakeups, so the \
      time a woken thread waits for a CPU counts as blocked rather than runnable.";
@@ -105,115 +108,11 @@ pub(super) fn convert(input: Input) -> Result<(Recording, Option<EbpfStacks>)> {
     let file = File::open(input.perf_data).map_err(io_error("opening", input.perf_data))?;
     let PerfFileReader {
         mut perf_file,
-        mut record_iter,
+        record_iter,
     } = PerfFileReader::parse_file(BufReader::new(file)).map_err(Error::PerfData)?;
-
-    // Started with sampling off, perf adds a dummy event that tracks the
-    // target meanwhile. It samples nothing.
-    let attributes: Vec<_> = perf_file
-        .event_attributes()
-        .iter()
-        .enumerate()
-        .filter(|(_, a)| !is_dummy(a.attributes()))
-        .collect();
-    let index = |wanted: fn(&PerfEventType) -> bool| {
-        attributes
-            .iter()
-            .find_map(|&(index, a)| wanted(&a.attributes().type_).then_some(index))
-    };
-    let cpu_clock = index(|t| matches!(t, PerfEventType::Software(SoftwareCounterType::CpuClock)));
-    let switches = index(|t| {
-        matches!(
-            t,
-            PerfEventType::Software(SoftwareCounterType::ContextSwitches)
-        )
-    });
-    let faults = index(|t| matches!(t, PerfEventType::Software(SoftwareCounterType::PageFaults)));
     // With uhr's eBPF programs sampling, perf only tracks the processes.
     let sampled = input.ebpf_samples.is_none();
-    let expected =
-        usize::from(sampled) + usize::from(switches.is_some()) + usize::from(faults.is_some());
-    if cpu_clock.is_some() != sampled
-        || (faults.is_some() && !sampled)
-        || attributes.len() != expected
-    {
-        let types: Vec<_> = attributes
-            .iter()
-            .map(|(_, a)| a.attributes().type_)
-            .collect();
-        let wanted = if sampled {
-            "a cpu-clock event, and maybe a context-switches and a page-faults event"
-        } else {
-            "at most a context-switches event"
-        };
-        return Err(unexpected(format!("expected {wanted}, found {types:?}")));
-    }
-    let all = perf_file.event_attributes();
-    let mut frequency_hz = None;
-    let mut kernel_excluded = false;
-    if let Some(cpu_clock) = cpu_clock {
-        let attr = all[cpu_clock].attributes();
-        check_clock(attr)?;
-        let SamplingPolicy::Frequency(frequency) = attr.sampling_policy else {
-            return Err(unexpected(format!(
-                "expected sampling by frequency, found {:?}",
-                attr.sampling_policy
-            )));
-        };
-        frequency_hz = Some(frequency);
-        kernel_excluded = attr.flags.contains(AttrFlags::EXCLUDE_KERNEL);
-    }
-    let mut fault_period = None;
-    if let Some(faults) = faults {
-        let attr = all[faults].attributes();
-        check_clock(attr)?;
-        let SamplingPolicy::Period(period) = attr.sampling_policy else {
-            return Err(unexpected(format!(
-                "expected page faults sampled by period, found {:?}",
-                attr.sampling_policy
-            )));
-        };
-        fault_period = Some(period.get());
-    }
-    // perf takes every stack the same way.
-    let stack_copy_bytes = cpu_clock.or(switches).and_then(|index| {
-        let attr = all[index].attributes();
-        let copied = SampleFormat::REGS_USER | SampleFormat::STACK_USER;
-        attr.sample_format
-            .contains(copied)
-            .then_some(attr.sample_stack_user)
-    });
-    // Threads go off CPU in the kernel, so without it there are no stacks.
-    let mut switch_stacks_excluded = false;
-    if let Some(index) = switches {
-        let attr = all[index].attributes();
-        check_clock(attr)?;
-        if !matches!(attr.sampling_policy, SamplingPolicy::Period(period) if period.get() == 1) {
-            return Err(unexpected(format!(
-                "expected a sample at every context switch, found {:?}",
-                attr.sampling_policy
-            )));
-        }
-        if !all
-            .iter()
-            .any(|a| a.attributes().flags.contains(AttrFlags::CONTEXT_SWITCH))
-        {
-            return Err(unexpected(
-                "context-switches samples without switch records".into(),
-            ));
-        }
-        switch_stacks_excluded = attr.flags.contains(AttrFlags::EXCLUDE_KERNEL);
-    }
-
-    // perf records the regions of memory that map no code too.
-    let regions_recorded = all
-        .iter()
-        .any(|a| a.attributes().flags.contains(AttrFlags::MMAP_DATA));
-
-    let ours: HashSet<u64> = all
-        .iter()
-        .flat_map(|a| a.event_ids.iter().copied())
-        .collect();
+    let events = Events::read(perf_file.event_attributes(), sampled)?;
 
     let mut state = State::new(input.max_stack_depth);
     if let Ok(kallsyms) = input.kallsyms {
@@ -221,270 +120,13 @@ pub(super) fn convert(input: Input) -> Result<(Recording, Option<EbpfStacks>)> {
         state.wake_functions = kallsyms.kernel_functions(|name| name == "try_to_wake_up");
     }
     let ebpf_copies = input.ebpf_samples.and_then(|s| s.stack_bytes);
-    if stack_copy_bytes.is_some() || ebpf_copies.is_some() {
+    if events.stack_copy_bytes.is_some() || ebpf_copies.is_some() {
         state.unwinding = Some(UserUnwinding::new());
     }
-    let mut ebpf = input.ebpf_samples.map(EbpfReader::open).transpose()?;
-    let mut held = input.launched_pid;
-    let mut foreign = 0;
-    let mut naming = input.naming.iter().peekable();
-    while let Some(record) = record_iter
-        .next_record(&mut perf_file)
-        .map_err(Error::PerfData)?
-    {
-        let PerfFileRecord::EventRecord { attr_index, record } = record else {
-            continue;
-        };
-        // Another perf that watches the same processes, as a uhr that uhr
-        // records runs, can have its records land here, and the reader would
-        // take them for the first event's. perf gives the records it
-        // synthesizes the id 0, which the kernel gives no event.
-        if record.id().is_some_and(|id| id != 0 && !ours.contains(&id)) {
-            foreign += 1;
-            continue;
-        }
-        let parsed = record
-            .parse()
-            .map_err(io_error("parsing a record in", input.perf_data))?;
-        if let Some(pid) = held {
-            match &parsed {
-                EventRecord::Comm(c) if c.is_execve && id(c.pid)? == pid => held = None,
-                _ if record_pid(&record, &parsed) == Some(pid) => continue,
-                _ => {}
-            }
-        }
-        // perf stamps the records it synthesizes at startup with 0.
-        let time = record.timestamp().filter(|&t| t != 0);
-        if let Some(time) = time {
-            // So a sample sees the mappings and threads of its time.
-            if let Some(ebpf) = ebpf.as_mut() {
-                ebpf.add(&mut state, Some(time))?;
-            }
-            // So a region mapped later is not named from a reading before.
-            while let Some(reading) = naming.next_if(|n| n.time_ns <= time) {
-                state.name(reading);
-            }
-            state.seen_at(time);
-        }
-        match parsed {
-            EventRecord::Sample(sample) if Some(attr_index) == cpu_clock => {
-                state.sample(&record, &sample)?
-            }
-            EventRecord::Sample(sample) if Some(attr_index) == switches => {
-                state.switch_sample(&record, &sample)?
-            }
-            EventRecord::Sample(sample) if Some(attr_index) == faults => {
-                state.fault_sample(&record, &sample, fault_period)?
-            }
-            EventRecord::Sample(_) => {
-                return Err(unexpected(
-                    "a sample of an event uhr did not ask for".into(),
-                ));
-            }
-            EventRecord::ContextSwitch(switch) if switches.is_some() => {
-                let common = record
-                    .common_data()
-                    .map_err(io_error("parsing a record in", input.perf_data))?;
-                let (Some(pid), Some(tid), Some(time)) = (common.pid, common.tid, common.timestamp)
-                else {
-                    return Err(unexpected("context switch without pid, tid or time".into()));
-                };
-                let (pid, tid) = (id(pid)?, id(tid)?);
-                match switch {
-                    ContextSwitchRecord::Out { preempted, .. } => {
-                        state.switch_out(pid, tid, time, preempted)
-                    }
-                    ContextSwitchRecord::In { .. } => state.switch_in(pid, tid, time),
-                }
-            }
-            EventRecord::Mmap(m) => state.mmap(Mmap {
-                pid: m.pid,
-                start: m.address,
-                len: m.length,
-                file_offset: m.page_offset,
-                kernel: is_kernel(m.pid, m.cpu_mode),
-                executable: m.is_executable,
-                path: lossy(&m.path.as_slice()),
-                build_id: None,
-                permissions: None,
-                time,
-            })?,
-            EventRecord::Mmap2(m) => state.mmap(Mmap {
-                pid: m.pid,
-                start: m.address,
-                len: m.length,
-                file_offset: m.page_offset,
-                kernel: is_kernel(m.pid, m.cpu_mode),
-                executable: m.protection & PROT_EXEC != 0,
-                path: lossy(&m.path.as_slice()),
-                build_id: match m.file_id {
-                    Mmap2FileId::BuildId(id) => Some(hex(&id)),
-                    Mmap2FileId::InodeAndVersion(_) => None,
-                },
-                permissions: Some(permissions(m.protection, m.flags)),
-                time,
-            })?,
-            EventRecord::Comm(c) => state.comm(
-                id(c.pid)?,
-                id(c.tid)?,
-                lossy(&c.name.as_slice()),
-                c.is_execve,
-                time,
-            ),
-            EventRecord::Fork(f) => {
-                let parent = u32::try_from(f.ppid).ok().zip(u32::try_from(f.ptid).ok());
-                state.fork(id(f.pid)?, id(f.tid)?, parent, time);
-            }
-            EventRecord::Exit(e) => state.exit(id(e.pid)?, id(e.tid)?, time),
-            EventRecord::Lost(l) => state.lost_events += l.count,
-            EventRecord::Throttle(_) => state.throttle_events += 1,
-            _ => {}
-        }
-    }
-    if let Some(ebpf) = ebpf.as_mut() {
-        ebpf.add(&mut state, None)?;
-    }
-    naming.for_each(|reading| state.name(reading));
-    if foreign > 0 {
-        warn!(
-            records = foreign,
-            "left out records of events perf did not open for this recording, which another perf that watches the same processes wrote"
-        );
-    }
+    replay(&mut perf_file, record_iter, &events, &input, &mut state)?;
+    end_capture(&mut state, &input);
 
-    // Stopping perf ends the capture, which can be long after the last
-    // event, and before the target's exit. Attached, it starts when perf
-    // samples, which can be long before the first event.
-    if let Some(stopped) = input.stopped_ns {
-        state.end_ns = Some(state.end_ns.map_or(stopped, |end| end.max(stopped)));
-    }
-    if let Some(attached) = input.attached_ns {
-        state.start_ns = Some(state.start_ns.map_or(attached, |start| start.min(attached)));
-    }
-    // Before the threads' times off CPU are closed at the end, so they
-    // still add up to the threads' lives.
-    if let Some((first, last)) = input.memory_span {
-        state.start_ns = Some(state.start_ns.map_or(first, |start| start.min(first)));
-        state.end_ns = Some(state.end_ns.map_or(last, |end| end.max(last)));
-    }
-    state.attached_ns = input.attached_ns;
-    state.finish_off_cpu();
-
-    let mut signals = Vec::new();
-    let mut missing_signals = Vec::new();
-    if sampled {
-        signals.extend([Signal::UserCPUSamples, Signal::UserStacks]);
-        let kernel_signals = [Signal::KernelCPUSamples, Signal::KernelStacks];
-        if kernel_excluded {
-            missing_signals.extend(kernel_signals.map(|signal| {
-                MissingSignal {
-                    signal,
-                    reason: "perf excluded the kernel, usually because perf_event_paranoid is 2 \
-                         or higher. Run `uhr doctor`."
-                        .into(),
-                }
-            }));
-        } else {
-            signals.extend(kernel_signals);
-        }
-    }
-    if faults.is_some() {
-        signals.push(Signal::PageFaults);
-    }
-    if regions_recorded {
-        signals.push(Signal::MemoryRegions);
-    }
-    if switches.is_some() {
-        signals.push(Signal::OffCPUTime);
-        if switch_stacks_excluded {
-            missing_signals.push(MissingSignal {
-                signal: Signal::OffCPUStacks,
-                reason: "perf excluded the kernel, where threads go off CPU, usually because \
-                     perf_event_paranoid is 2 or higher. Run `uhr doctor`."
-                    .into(),
-            });
-        } else {
-            signals.push(Signal::OffCPUStacks);
-        }
-    }
-
-    // perf takes no stacks when it only tracks the processes.
-    let stacks_taken = sampled || switches.is_some();
-    let mut known_biases = Vec::new();
-    if sampled {
-        known_biases.push(TIMER_BIAS);
-    }
-    if regions_recorded {
-        known_biases.push(
-            "The regions of memory come from the kernel's reports of mapping it, which leave out \
-             a region moved or grown with mremap, as realloc does with large blocks, so a page \
-             fault there is in no region.",
-        );
-        if input.memory_span.is_some() {
-            known_biases.push(
-                "A region has the name its process gave it from the next reading of the \
-                 process's smaps, so one gone by then, as when the process ended first, has \
-                 none.",
-            );
-        }
-    }
-    if faults.is_some() {
-        known_biases.push(FAULTS_BIAS);
-        if kernel_excluded {
-            known_biases.push(
-                "Page faults taken in the kernel, as when a syscall copies to or from the \
-                 process's memory, are not sampled: perf excluded the kernel.",
-            );
-        }
-    }
-    if stacks_taken {
-        known_biases.push(match stack_copy_bytes {
-            Some(_) => DWARF_BIAS,
-            None => FRAME_POINTER_BIAS,
-        });
-    }
-    if switches.is_some() && !input.ebpf_samples.is_some_and(|s| s.wakeups) {
-        known_biases.push(OFF_CPU_BIAS);
-    }
-    let stream = Stream {
-        id: "perf".into(),
-        collector: Collector::Perf {
-            version: input.perf_version,
-            sampling: frequency_hz.map(|frequency_hz| Sampling {
-                event: "cpu-clock".into(),
-                frequency_hz,
-                requested_frequency_hz: input.requested_frequency_hz,
-            }),
-            page_faults: fault_period.map(|period| FaultSampling {
-                event: "page-faults".into(),
-                period,
-            }),
-            context_switches: switches.is_some(),
-        },
-        signals,
-        missing_signals,
-        coverage: StreamCoverage {
-            lost_events: state.lost_events,
-            stacks: stacks_taken.then(|| StackCoverage {
-                unwinding: match stack_copy_bytes {
-                    Some(_) => Unwinding::Dwarf,
-                    None => Unwinding::FramePointers,
-                },
-                stack_copy_bytes,
-                samples: state.samples.len() as u64 - state.ebpf_samples,
-                page_fault_samples: faults.map(|_| state.page_faults.len() as u64),
-                off_cpu_intervals: switches.map(|_| state.off_cpu.len() as u64),
-                throttle_events: Some(state.throttle_events),
-                max_stack_depth: input.max_stack_depth,
-                stacks_at_stack_limit: state.stacks_at_stack_limit,
-                stacks_cut_at_stack_copy: stack_copy_bytes.map(|_| state.stacks_cut_at_stack_copy),
-                stacks_not_unwound: stack_copy_bytes.map(|_| state.stacks_not_unwound),
-                interpreters: Vec::new(),
-            }),
-            overhead_ns: None,
-            known_biases: known_biases.iter().map(|b| b.to_string()).collect(),
-        },
-    };
+    let stream = perf_stream(&events, &state, &input);
     let ebpf_stacks = input.ebpf_samples.map(|samples| EbpfStacks {
         coverage: ebpf_coverage(&state, input.max_stack_depth, samples),
         untracked: state.ebpf_untracked,
@@ -526,235 +168,371 @@ pub(super) fn convert(input: Input) -> Result<(Recording, Option<EbpfStacks>)> {
         stacks: state.stacks.into_rows(),
         samples: state.samples,
         page_faults: state.page_faults,
-        off_cpu: state.off_cpu,
+        off_cpu: state.off_cpu.into_intervals(),
         kernel_symbols,
         interpreted_code: state.interpreted.code,
-        regions: state.regions,
+        regions: state.regions.into_rows(),
         ..Recording::new(manifest)
     };
     Ok((recording, ebpf_stacks))
 }
 
-fn ebpf_coverage(state: &State, max_stack_depth: u32, samples: EbpfSamples) -> StackCoverage {
-    let stack_bytes = samples.stack_bytes;
-    StackCoverage {
-        unwinding: match stack_bytes {
-            Some(_) => Unwinding::Dwarf,
-            None => Unwinding::FramePointers,
-        },
-        stack_copy_bytes: stack_bytes,
-        samples: state.ebpf_samples,
-        page_fault_samples: samples
-            .page_faults
-            .then_some(state.page_faults.len() as u64),
-        off_cpu_intervals: None,
-        // The kernel reports throttling in an event's buffer, and the
-        // events the programs sample at have none.
-        throttle_events: None,
-        max_stack_depth: ebpf_depth(max_stack_depth),
-        stacks_at_stack_limit: state.ebpf_at_limit,
-        stacks_cut_at_stack_copy: stack_bytes.map(|_| state.ebpf_cut_at_copy),
-        stacks_not_unwound: stack_bytes.map(|_| state.ebpf_not_unwound),
-        interpreters: state.interpreted.coverage(),
-    }
+/// What perf recorded, by the events in its file, which are checked to be
+/// those uhr asks perf for.
+struct Events {
+    /// Which of the file's events each is, if perf opened it.
+    cpu_clock: Option<usize>,
+    switches: Option<usize>,
+    faults: Option<usize>,
+    /// perf sampled CPU time, rather than uhr's eBPF programs.
+    sampled: bool,
+    frequency_hz: Option<u64>,
+    /// perf left the kernel out of its CPU samples.
+    kernel_excluded: bool,
+    fault_period: Option<u64>,
+    /// The bytes of user stack perf copied with each stack, if it copied
+    /// any. It takes every stack the same way.
+    stack_copy_bytes: Option<u32>,
+    /// perf left the kernel out of the stacks of threads going off CPU,
+    /// which is where they go off, so there are none.
+    switch_stacks_excluded: bool,
+    /// perf recorded the regions of memory that map no code too.
+    regions_recorded: bool,
+    /// The ids the kernel gave the file's events.
+    ours: HashSet<u64>,
 }
 
-/// The deepest stack uhr's eBPF programs take, kernel and user frames
-/// together: the kernel's limit, or their room for frames if lower.
-fn ebpf_depth(max_stack_depth: u32) -> u32 {
-    max_stack_depth.min(MAX_FRAMES as u32)
-}
-
-/// The samples of uhr's eBPF programs, in the order they were taken. The
-/// ring buffer they come through has them in the order the CPUs wrote
-/// them, which is not quite that.
-struct EbpfReader<'a> {
-    path: &'a Path,
-    file: File,
-    /// The time, place in the file and length of each sample, by time.
-    index: Vec<(u64, u64, u32)>,
-    next: usize,
-    period_ns: u64,
-    /// The bytes of user stack each copy was asked for.
-    stack_bytes: Option<u32>,
-    interpreters: &'a Interpreters,
-    buffer: Vec<u8>,
-}
-
-impl<'a> EbpfReader<'a> {
-    fn open(samples: EbpfSamples<'a>) -> Result<Self> {
-        let path = samples.path;
-        let file = File::open(path).map_err(io_error("opening", path))?;
-        let mut reader = BufReader::new(&file);
-        let mut index = Vec::new();
-        let mut at = 0;
-        loop {
-            let mut len = [0; 4];
-            match reader.read_exact(&mut len) {
-                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
-                result => result.map_err(io_error("reading", path))?,
-            }
-            let len = u32::from_le_bytes(len);
-            if (len as usize) < size_of::<SampleHeader>() {
-                return Err(unexpected(format!("an eBPF sample of {len} bytes")));
-            }
-            // The time comes first.
-            let mut time = [0; 8];
-            reader
-                .read_exact(&mut time)
-                .map_err(io_error("reading", path))?;
-            reader
-                .seek_relative(i64::from(len) - 8)
-                .map_err(io_error("reading", path))?;
-            index.push((u64::from_ne_bytes(time), at + 4, len));
-            at += 4 + u64::from(len);
+impl Events {
+    /// `sampled` if perf was to sample CPU time.
+    fn read(all: &[AttributeDescription], sampled: bool) -> Result<Self> {
+        // Started with sampling off, perf adds a dummy event that tracks the
+        // target meanwhile. It samples nothing.
+        let attributes: Vec<_> = all
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| !is_dummy(a.attributes()))
+            .collect();
+        let index = |wanted: fn(&PerfEventType) -> bool| {
+            attributes
+                .iter()
+                .find_map(|&(index, a)| wanted(&a.attributes().type_).then_some(index))
+        };
+        let cpu_clock =
+            index(|t| matches!(t, PerfEventType::Software(SoftwareCounterType::CpuClock)));
+        let switches = index(|t| {
+            matches!(
+                t,
+                PerfEventType::Software(SoftwareCounterType::ContextSwitches)
+            )
+        });
+        let faults =
+            index(|t| matches!(t, PerfEventType::Software(SoftwareCounterType::PageFaults)));
+        let expected =
+            usize::from(sampled) + usize::from(switches.is_some()) + usize::from(faults.is_some());
+        if cpu_clock.is_some() != sampled
+            || (faults.is_some() && !sampled)
+            || attributes.len() != expected
+        {
+            let types: Vec<_> = attributes
+                .iter()
+                .map(|(_, a)| a.attributes().type_)
+                .collect();
+            let wanted = if sampled {
+                "a cpu-clock event, and maybe a context-switches and a page-faults event"
+            } else {
+                "at most a context-switches event"
+            };
+            return Err(unexpected(format!("expected {wanted}, found {types:?}")));
         }
-        index.sort_unstable();
+        let mut frequency_hz = None;
+        let mut kernel_excluded = false;
+        if let Some(cpu_clock) = cpu_clock {
+            let attr = all[cpu_clock].attributes();
+            frequency_hz = Some(sampling_frequency(attr)?);
+            kernel_excluded = attr.flags.contains(AttrFlags::EXCLUDE_KERNEL);
+        }
+        let fault_period = faults
+            .map(|faults| fault_sampling_period(all[faults].attributes()))
+            .transpose()?;
+        let stack_copy_bytes = cpu_clock.or(switches).and_then(|index| {
+            let attr = all[index].attributes();
+            let copied = SampleFormat::REGS_USER | SampleFormat::STACK_USER;
+            attr.sample_format
+                .contains(copied)
+                .then_some(attr.sample_stack_user)
+        });
+        let mut switch_stacks_excluded = false;
+        if let Some(index) = switches {
+            let attr = all[index].attributes();
+            check_switches(attr, all)?;
+            switch_stacks_excluded = attr.flags.contains(AttrFlags::EXCLUDE_KERNEL);
+        }
         Ok(Self {
-            path,
-            file,
-            index,
-            next: 0,
-            period_ns: samples.period_ns,
-            stack_bytes: samples.stack_bytes,
-            interpreters: samples.interpreters,
-            buffer: Vec::new(),
+            cpu_clock,
+            switches,
+            faults,
+            sampled,
+            frequency_hz,
+            kernel_excluded,
+            fault_period,
+            stack_copy_bytes,
+            switch_stacks_excluded,
+            regions_recorded: all
+                .iter()
+                .any(|a| a.attributes().flags.contains(AttrFlags::MMAP_DATA)),
+            ours: all
+                .iter()
+                .flat_map(|a| a.event_ids.iter().copied())
+                .collect(),
         })
     }
 
-    /// Adds the samples taken before `until` to `state`, or all that are
-    /// left.
-    fn add(&mut self, state: &mut State, until: Option<u64>) -> Result<()> {
-        while let Some(&(time, at, len)) = self.index.get(self.next) {
-            if until.is_some_and(|until| time >= until) {
-                break;
-            }
-            self.buffer.resize(len as usize, 0);
-            self.file
-                .read_exact_at(&mut self.buffer, at)
-                .map_err(io_error("reading", self.path))?;
-            // SAFETY: the sample is longer than the header, which is plain
-            // numbers, any bits of which are valid.
-            let header: SampleHeader =
-                unsafe { std::ptr::read_unaligned(self.buffer.as_ptr().cast()) };
-            let mut rest = &self.buffer[size_of::<SampleHeader>()..];
-            let wakeup = match header.event {
-                event::WAKEUP if rest.len() >= size_of::<uhr_ebpf::Wakeup>() => {
-                    let wakeup: uhr_ebpf::Wakeup;
-                    (wakeup, rest) = (
-                        // SAFETY: as for the header.
-                        unsafe { std::ptr::read_unaligned(rest.as_ptr().cast()) },
-                        &rest[size_of::<uhr_ebpf::Wakeup>()..],
-                    );
-                    Some(wakeup)
-                }
-                event::WAKEUP => {
-                    return Err(unexpected(format!("a wakeup of {len} bytes")));
-                }
-                _ => None,
-            };
-            let (kernel, user) = (header.kernel_frames as usize, header.user_frames as usize);
-            let ends = header.frame_ends != 0;
-            let count = kernel + user * (1 + usize::from(ends));
-            let copied = match header.copy {
-                0 => 0,
-                _ => size_of::<UserRegisters>() + header.stack_bytes as usize,
-            };
-            let walked = header.walked_frames as usize * header.walked_bytes as usize;
-            if rest.len() != count * 8 + copied + walked {
-                return Err(unexpected(format!(
-                    "an eBPF sample of {len} bytes with {count} frames, a {copied}-byte copy \
-                     and {walked} bytes of interpreter frames"
-                )));
-            }
-            let (frames, rest) = rest.split_at(count * 8);
-            let (rest, walked) = rest.split_at(copied);
-            let word =
-                |at: usize| u64::from_ne_bytes(frames[at * 8..at * 8 + 8].try_into().unwrap());
-            let frames: Vec<(u64, Option<u64>)> = (0..kernel)
-                .map(|i| (word(i), None))
-                .chain((0..user).map(|i| match ends {
-                    // 0 for the outermost.
-                    true => (
-                        word(kernel + 2 * i),
-                        Some(word(kernel + 2 * i + 1)).filter(|&e| e != 0),
-                    ),
-                    false => (word(kernel + i), None),
-                }))
-                .collect();
-            let copy = (header.copy != 0).then(|| {
-                let (registers, stack) = rest.split_at(size_of::<UserRegisters>());
-                // SAFETY: as for the header, plain numbers, as many bytes.
-                let registers: UserRegisters =
-                    unsafe { std::ptr::read_unaligned(registers.as_ptr().cast()) };
-                UserCopy {
-                    ip: registers.ip,
-                    sp: registers.sp,
-                    bp: registers.bp,
-                    compat: registers.compat != 0,
-                    stack,
-                    full: Some(header.stack_bytes) == self.stack_bytes,
-                }
-            });
-            match wakeup {
-                Some(wakeup) => state.wakeup(&header, &wakeup, frames.into_iter(), copy),
-                None => state.ebpf_sample(
-                    &header,
-                    frames.into_iter(),
-                    copy,
-                    Some((self.interpreters, walked)),
-                    self.period_ns,
-                ),
-            }
-            self.next += 1;
-        }
-        Ok(())
+    /// perf takes no stacks when it only tracks the processes.
+    fn stacks_taken(&self) -> bool {
+        self.sampled || self.switches.is_some()
     }
 }
 
-/// Whether the kernel function `name` is where it enters an interrupt or
-/// an exception, past which a stack taken in the interrupt goes on into the
-/// code it interrupted: on x86-64 each has an `asm_` stub, and on arm64 one
-/// for those taken in the kernel. A softirq can run on the stack of the
-/// thread that enabled them, with no entry, from `handle_softirqs`, or
-/// `__do_softirq` on older kernels.
-fn interrupt_entry(name: &str) -> bool {
-    name.starts_with("asm_")
-        || name.starts_with("el1h_64_")
-        || name == "handle_softirqs"
-        || name == "__do_softirq"
+/// Takes perf's records into `state` in the order of their times, and among
+/// them the samples of uhr's eBPF programs and what the processes named of
+/// their memory.
+fn replay(
+    perf_file: &mut PerfFile,
+    mut records: PerfRecordIter<BufReader<File>>,
+    events: &Events,
+    input: &Input,
+    state: &mut State,
+) -> Result<()> {
+    let mut ebpf = input.ebpf_samples.map(EbpfReader::open).transpose()?;
+    let mut held = input.launched_pid;
+    let mut foreign = 0;
+    let mut naming = input.naming.iter().peekable();
+    while let Some(record) = records.next_record(perf_file).map_err(Error::PerfData)? {
+        let PerfFileRecord::EventRecord { attr_index, record } = record else {
+            continue;
+        };
+        // Another perf that watches the same processes, as a uhr that uhr
+        // records runs, can have its records land here, and the reader would
+        // take them for the first event's. perf gives the records it
+        // synthesizes the id 0, which the kernel gives no event.
+        if record
+            .id()
+            .is_some_and(|id| id != 0 && !events.ours.contains(&id))
+        {
+            foreign += 1;
+            continue;
+        }
+        let parsed = record
+            .parse()
+            .map_err(io_error("parsing a record in", input.perf_data))?;
+        if let Some(pid) = held {
+            match &parsed {
+                EventRecord::Comm(c) if c.is_execve && id(c.pid)? == pid => held = None,
+                _ if record_pid(&record, &parsed) == Some(pid) => continue,
+                _ => {}
+            }
+        }
+        // perf stamps the records it synthesizes at startup with 0.
+        let time = record.timestamp().filter(|&t| t != 0);
+        if let Some(time) = time {
+            // So a sample sees the mappings and threads of its time.
+            if let Some(ebpf) = ebpf.as_mut() {
+                ebpf.add(state, Some(time))?;
+            }
+            // So a region mapped later is not named from a reading before.
+            while let Some(reading) = naming.next_if(|n| n.time_ns <= time) {
+                state.regions.name(reading);
+            }
+            state.seen_at(time);
+        }
+        let record = Record {
+            attr_index,
+            raw: &record,
+            parsed,
+            time,
+        };
+        state.record(events, record, input.perf_data)?;
+    }
+    if let Some(ebpf) = ebpf.as_mut() {
+        ebpf.add(state, None)?;
+    }
+    naming.for_each(|reading| state.regions.name(reading));
+    if foreign > 0 {
+        warn!(
+            records = foreign,
+            "left out records of events perf did not open for this recording, which another perf that watches the same processes wrote"
+        );
+    }
+    Ok(())
 }
 
-/// The first of `frames`, leaf first, in one of the sorted `functions`.
-fn first_in(functions: &[(u64, u64)], frames: &[(u64, Option<u64>)]) -> Option<usize> {
-    frames.iter().enumerate().position(|(i, &(address, _))| {
-        // All but the leaf are return addresses.
-        let address = address.saturating_sub(u64::from(i > 0));
-        let after = functions.partition_point(|&(start, _)| start <= address);
-        after
-            .checked_sub(1)
-            .is_some_and(|i| address < functions[i].1)
-    })
+/// One of perf's records: which of the file's events it is of, as read and
+/// as parsed, and its time, if it has one.
+struct Record<'a> {
+    attr_index: usize,
+    raw: &'a RawEventRecord<'a>,
+    parsed: EventRecord<'a>,
+    time: Option<u64>,
 }
 
-/// How long before a thread's switch out a wakeup can still be the one that
-/// ends the wait. The kernel reports a wakeup before it locks the run queue,
-/// so a thread on its way off the CPU can be woken before its switch out
-/// shows, nearly always by under 16 us under contended locks on Linux 6.8.
-/// One earlier than this is one the thread ran on from.
-const WOKEN_BEFORE_OUT_NS: u64 = 1_000_000;
+/// Sets when the capture started and ended, which its events alone don't
+/// say, and ends the times off CPU there.
+fn end_capture(state: &mut State, input: &Input) {
+    // Stopping perf ends the capture, which can be long after the last
+    // event, and before the target's exit. Attached, it starts when perf
+    // samples, which can be long before the first event.
+    if let Some(stopped) = input.stopped_ns {
+        state.end_ns = Some(state.end_ns.map_or(stopped, |end| end.max(stopped)));
+    }
+    if let Some(attached) = input.attached_ns {
+        state.start_ns = Some(state.start_ns.map_or(attached, |start| start.min(attached)));
+    }
+    // Before the threads' times off CPU are closed at the end, so they
+    // still add up to the threads' lives.
+    if let Some((first, last)) = input.memory_span {
+        state.start_ns = Some(state.start_ns.map_or(first, |start| start.min(first)));
+        state.end_ns = Some(state.end_ns.map_or(last, |end| end.max(last)));
+    }
+    state.attached_ns = input.attached_ns;
+    state.finish_off_cpu();
+}
 
-/// The wakeup that ended a blocked thread's wait, `woken`, from no earlier
-/// than its switch out.
-fn woken_after(out: &SwitchedOut, woken: Option<Wakeup>) -> Option<Wakeup> {
-    let woken = woken.filter(|w| {
-        out.state == ThreadState::Blocked
-            && w.time_ns.saturating_add(WOKEN_BEFORE_OUT_NS) >= out.time_ns
-    })?;
-    Some(Wakeup {
-        time_ns: woken.time_ns.max(out.time_ns),
-        ..woken
-    })
+/// How user stacks were walked where `stack_copy_bytes` of each were copied,
+/// if any were, and what that way of walking them leaves out.
+pub(super) fn unwinding(stack_copy_bytes: Option<u32>) -> (Unwinding, &'static str) {
+    match stack_copy_bytes {
+        Some(_) => (Unwinding::Dwarf, DWARF_BIAS),
+        None => (Unwinding::FramePointers, FRAME_POINTER_BIAS),
+    }
+}
+
+/// The signals perf captured, and those it was asked for and left out.
+fn perf_signals(events: &Events) -> (Vec<Signal>, Vec<MissingSignal>) {
+    let mut signals = Vec::new();
+    let mut missing_signals = Vec::new();
+    if events.sampled {
+        signals.extend([Signal::UserCPUSamples, Signal::UserStacks]);
+        let kernel_signals = [Signal::KernelCPUSamples, Signal::KernelStacks];
+        if events.kernel_excluded {
+            missing_signals.extend(kernel_signals.map(|signal| {
+                MissingSignal {
+                    signal,
+                    reason: "perf excluded the kernel, usually because perf_event_paranoid is 2 \
+                         or higher. Run `uhr doctor`."
+                        .into(),
+                }
+            }));
+        } else {
+            signals.extend(kernel_signals);
+        }
+    }
+    if events.faults.is_some() {
+        signals.push(Signal::PageFaults);
+    }
+    if events.regions_recorded {
+        signals.push(Signal::MemoryRegions);
+    }
+    if events.switches.is_some() {
+        signals.push(Signal::OffCPUTime);
+        if events.switch_stacks_excluded {
+            missing_signals.push(MissingSignal {
+                signal: Signal::OffCPUStacks,
+                reason: "perf excluded the kernel, where threads go off CPU, usually because \
+                     perf_event_paranoid is 2 or higher. Run `uhr doctor`."
+                    .into(),
+            });
+        } else {
+            signals.push(Signal::OffCPUStacks);
+        }
+    }
+    (signals, missing_signals)
+}
+
+/// What is known to skew what perf recorded.
+fn perf_biases(events: &Events, input: &Input) -> Vec<&'static str> {
+    let mut known_biases = Vec::new();
+    if events.sampled {
+        known_biases.push(TIMER_BIAS);
+    }
+    if events.regions_recorded {
+        known_biases.push(
+            "The regions of memory come from the kernel's reports of mapping it, which leave out \
+             a region moved or grown with mremap, as realloc does with large blocks, so a page \
+             fault there is in no region.",
+        );
+        if input.memory_span.is_some() {
+            known_biases.push(
+                "A region has the name its process gave it from the next reading of the \
+                 process's smaps, so one gone by then, as when the process ended first, has \
+                 none.",
+            );
+        }
+    }
+    if events.faults.is_some() {
+        known_biases.push(FAULTS_BIAS);
+        if events.kernel_excluded {
+            known_biases.push(
+                "Page faults taken in the kernel, as when a syscall copies to or from the \
+                 process's memory, are not sampled: perf excluded the kernel.",
+            );
+        }
+    }
+    if events.stacks_taken() {
+        let (_, bias) = unwinding(events.stack_copy_bytes);
+        known_biases.push(bias);
+    }
+    if events.switches.is_some() && !input.ebpf_samples.is_some_and(|s| s.wakeups) {
+        known_biases.push(OFF_CPU_BIAS);
+    }
+    known_biases
+}
+
+/// The stream of what perf recorded.
+fn perf_stream(events: &Events, state: &State, input: &Input) -> Stream {
+    let (signals, missing_signals) = perf_signals(events);
+    let stack_copy_bytes = events.stack_copy_bytes;
+    let (unwinding, _) = unwinding(stack_copy_bytes);
+    Stream {
+        id: "perf".into(),
+        collector: Collector::Perf {
+            version: input.perf_version.clone(),
+            sampling: events.frequency_hz.map(|frequency_hz| Sampling {
+                event: "cpu-clock".into(),
+                frequency_hz,
+                requested_frequency_hz: input.requested_frequency_hz,
+            }),
+            page_faults: events.fault_period.map(|period| FaultSampling {
+                event: "page-faults".into(),
+                period,
+            }),
+            context_switches: events.switches.is_some(),
+        },
+        signals,
+        missing_signals,
+        coverage: StreamCoverage {
+            lost_events: state.lost_events,
+            stacks: events.stacks_taken().then(|| StackCoverage {
+                unwinding,
+                stack_copy_bytes,
+                samples: state.samples.len() as u64 - state.ebpf_samples,
+                page_fault_samples: events.faults.map(|_| state.page_faults.len() as u64),
+                off_cpu_intervals: events
+                    .switches
+                    .map(|_| state.off_cpu.intervals().len() as u64),
+                throttle_events: Some(state.throttle_events),
+                max_stack_depth: input.max_stack_depth,
+                stacks_at_stack_limit: state.perf_stacks.at_limit,
+                stacks_cut_at_stack_copy: stack_copy_bytes.map(|_| state.perf_stacks.cut_at_copy),
+                stacks_not_unwound: stack_copy_bytes.map(|_| state.perf_stacks.not_unwound),
+                interpreters: Vec::new(),
+            }),
+            overhead_ns: None,
+            known_biases: perf_biases(events, input)
+                .iter()
+                .map(|b| b.to_string())
+                .collect(),
+        },
+    }
 }
 
 pub(crate) fn is_dummy(attr: &PerfEventAttr) -> bool {
@@ -762,11 +540,6 @@ pub(crate) fn is_dummy(attr: &PerfEventAttr) -> bool {
         attr.type_,
         PerfEventType::Software(SoftwareCounterType::Dummy)
     )
-}
-
-fn first(times: &mut HashMap<(u32, u32), u64>, thread: (u32, u32), time_ns: u64) {
-    let earliest = times.entry(thread).or_insert(time_ns);
-    *earliest = (*earliest).min(time_ns);
 }
 
 /// The process a record is about, if it names one.
@@ -780,6 +553,50 @@ fn record_pid(record: &RawEventRecord, parsed: &EventRecord) -> Option<u32> {
         _ => record.common_data().ok()?.pid?,
     };
     u32::try_from(pid).ok()
+}
+
+/// The frequency perf sampled CPU time at, with the event it did so with.
+fn sampling_frequency(attr: &PerfEventAttr) -> Result<u64> {
+    check_clock(attr)?;
+    match attr.sampling_policy {
+        SamplingPolicy::Frequency(frequency) => Ok(frequency),
+        policy => Err(unexpected(format!(
+            "expected sampling by frequency, found {policy:?}"
+        ))),
+    }
+}
+
+/// How many page faults each of perf's samples of them stands for, with the
+/// event it sampled them with.
+fn fault_sampling_period(attr: &PerfEventAttr) -> Result<u64> {
+    check_clock(attr)?;
+    match attr.sampling_policy {
+        SamplingPolicy::Period(period) => Ok(period.get()),
+        policy => Err(unexpected(format!(
+            "expected page faults sampled by period, found {policy:?}"
+        ))),
+    }
+}
+
+/// Checks that perf, with the event `attr`, sampled every context switch,
+/// and that one of its events recorded them.
+fn check_switches(attr: &PerfEventAttr, all: &[AttributeDescription]) -> Result<()> {
+    check_clock(attr)?;
+    if !matches!(attr.sampling_policy, SamplingPolicy::Period(period) if period.get() == 1) {
+        return Err(unexpected(format!(
+            "expected a sample at every context switch, found {:?}",
+            attr.sampling_policy
+        )));
+    }
+    if !all
+        .iter()
+        .any(|a| a.attributes().flags.contains(AttrFlags::CONTEXT_SWITCH))
+    {
+        return Err(unexpected(
+            "context-switches samples without switch records".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn check_clock(attr: &PerfEventAttr) -> Result<()> {
@@ -825,23 +642,16 @@ fn permissions(protection: u32, flags: u32) -> String {
     .collect()
 }
 
-/// The rows of the regions in a process's `space` that hold any of
-/// `start..end`.
-fn overlapping(
-    space: &BTreeMap<u64, usize>,
-    regions: &[MemoryRegion],
-    start: u64,
-    end: u64,
-) -> Vec<usize> {
-    let before = space
-        .range(..start)
-        .next_back()
-        .map(|(_, &row)| row)
-        .filter(|&row| regions[row].end > start);
-    before
-        .into_iter()
-        .chain(space.range(start..end).map(|(_, &row)| row))
-        .collect()
+/// The ids of a thread: its process's, and its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ThreadId {
+    pid: u32,
+    tid: u32,
+}
+
+#[cfg(test)]
+fn ids(pid: u32, tid: u32) -> ThreadId {
+    ThreadId { pid, tid }
 }
 
 #[derive(Clone, Copy)]
@@ -852,15 +662,16 @@ enum ChainContext {
     Other,
 }
 
+#[derive(Default)]
 struct State {
     max_stack_depth: u32,
     start_ns: Option<u64>,
     end_ns: Option<u64>,
     /// The current lifetime of each thread id. Earlier lifetimes of reused
     /// ids move to `ended`.
-    threads: HashMap<(u32, u32), Thread>,
+    threads: HashMap<ThreadId, Thread>,
     ended: Vec<Thread>,
-    names: HashMap<(u32, u32), String>,
+    names: HashMap<ThreadId, String>,
     thread_names: Vec<ThreadName>,
     mappings: Vec<Mapping>,
     /// Mapping ids live in each process, oldest first. A later mapping
@@ -874,46 +685,23 @@ struct State {
     stacks: Interner<Vec<u32>>,
     samples: Vec<Sample>,
     page_faults: Vec<FaultSample>,
-    regions: Vec<MemoryRegion>,
-    /// Each process's regions as mapped now, which don't overlap, by start.
-    spaces: HashMap<u32, BTreeMap<u64, usize>>,
-    /// The end and name of each region each process had named at the last
-    /// reading of its `smaps`, by start.
-    named: HashMap<u32, BTreeMap<u64, (u64, String)>>,
-    /// The stack perf took of a thread about to go off CPU, until its
-    /// switch record comes.
-    switch_stacks: HashMap<(u32, u32), u32>,
-    /// Threads off CPU, until their switch back in.
-    switched_out: HashMap<(u32, u32), SwitchedOut>,
-    /// The last wakeup of each thread, until its switch back in.
-    woken: HashMap<(u32, u32), Wakeup>,
-    /// When each thread was last switched in.
-    last_in: HashMap<(u32, u32), u64>,
-    /// The wakeup that ended the time off CPU a thread was in when an
-    /// attached capture started, which says it had blocked.
-    woken_first: HashMap<(u32, u32), Wakeup>,
+    regions: Regions,
     /// Where the kernel's functions that enter interrupts are, sorted.
     interrupt_entries: Vec<(u64, u64)>,
     /// Where the kernel's function that reports wakeups is.
     wake_functions: Vec<(u64, u64)>,
-    off_cpu: Vec<OffCPUInterval>,
+    off_cpu: OffCPU,
     /// When perf started sampling a process uhr attached to.
     attached_ns: Option<u64>,
-    /// When each thread was first seen on CPU, and first switched in.
-    first_on_cpu: HashMap<(u32, u32), u64>,
-    first_in: HashMap<(u32, u32), u64>,
     lost_events: u64,
     throttle_events: u64,
-    stacks_at_stack_limit: u64,
+    /// The stacks perf took, and those uhr's eBPF programs took.
+    perf_stacks: StackCounts,
+    ebpf_stacks: StackCounts,
     ebpf_samples: u64,
-    ebpf_at_limit: u64,
     ebpf_untracked: u64,
-    ebpf_cut_at_copy: u64,
-    ebpf_not_unwound: u64,
     /// Only for recordings with a stack copy in each sample.
     unwinding: Option<UserUnwinding>,
-    stacks_cut_at_stack_copy: u64,
-    stacks_not_unwound: u64,
     /// The code interpreted frames ran, and how the walks went.
     interpreted: stacks::Interpreters,
 }
@@ -928,67 +716,140 @@ struct Taken {
     period: u64,
 }
 
-/// A sample's frames, leaf first, and where each ends on the stack, where
-/// known.
-struct EbpfFrames {
-    stack: Vec<u32>,
-    ends: Vec<Option<u64>>,
-    /// With a stack copy, whether unwinding it was cut at its end, and
-    /// whether it could not be unwound.
-    unwound: Option<(bool, bool)>,
+/// How unwinding a stack's copy went.
+#[derive(Clone, Copy)]
+struct Unwound {
+    /// It stopped at the end of the copy, so outer callers are missing.
+    cut: bool,
+    /// The stack is of 32-bit code, of which only the instruction it was
+    /// taken at is kept.
+    not_unwound: bool,
 }
 
-struct SwitchedOut {
-    time_ns: u64,
-    state: ThreadState,
-    stack: Option<u32>,
+impl Unwound {
+    fn of(user: &UserStack) -> Self {
+        Self {
+            cut: user.cut,
+            not_unwound: user.not_unwound,
+        }
+    }
+}
+
+/// How the stacks one collector took came out.
+#[derive(Default)]
+struct StackCounts {
+    /// Stacks as deep as the collector takes them, which it may have cut
+    /// there.
+    at_limit: u64,
+    /// Of stacks with a copy to unwind.
+    cut_at_copy: u64,
+    not_unwound: u64,
+}
+
+impl StackCounts {
+    /// Counts a stack of `depth` frames taken with room for `limit`, whose
+    /// user frames came from unwinding a copy as `unwound` says. Returns
+    /// whether the stack lost its outer end.
+    fn add(&mut self, depth: usize, limit: usize, unwound: Option<Unwound>) -> bool {
+        let cut = unwound.is_some_and(|unwound| unwound.cut);
+        let at_limit = depth >= limit;
+        self.at_limit += u64::from(at_limit);
+        self.cut_at_copy += u64::from(cut);
+        self.not_unwound += u64::from(unwound.is_some_and(|unwound| unwound.not_unwound));
+        cut || at_limit
+    }
 }
 
 impl State {
     fn new(max_stack_depth: u32) -> Self {
         Self {
             max_stack_depth,
-            start_ns: None,
-            end_ns: None,
-            threads: HashMap::new(),
-            ended: Vec::new(),
-            names: HashMap::new(),
-            thread_names: Vec::new(),
-            mappings: Vec::new(),
-            processes: HashMap::new(),
-            own_mappings: HashMap::new(),
-            kernel_mappings: Vec::new(),
-            frames: Interner::default(),
-            stacks: Interner::default(),
-            samples: Vec::new(),
-            switch_stacks: HashMap::new(),
-            switched_out: HashMap::new(),
-            woken: HashMap::new(),
-            last_in: HashMap::new(),
-            woken_first: HashMap::new(),
-            interrupt_entries: Vec::new(),
-            wake_functions: Vec::new(),
-            page_faults: Vec::new(),
-            regions: Vec::new(),
-            spaces: HashMap::new(),
-            named: HashMap::new(),
-            off_cpu: Vec::new(),
-            attached_ns: None,
-            first_on_cpu: HashMap::new(),
-            first_in: HashMap::new(),
-            lost_events: 0,
-            throttle_events: 0,
-            stacks_at_stack_limit: 0,
-            ebpf_samples: 0,
-            ebpf_at_limit: 0,
-            ebpf_untracked: 0,
-            ebpf_cut_at_copy: 0,
-            ebpf_not_unwound: 0,
-            unwinding: None,
-            stacks_cut_at_stack_copy: 0,
-            stacks_not_unwound: 0,
-            interpreted: stacks::Interpreters::default(),
+            ..Self::default()
         }
+    }
+
+    /// Takes one of perf's records, of the file `perf_data`.
+    fn record(&mut self, events: &Events, record: Record, perf_data: &Path) -> Result<()> {
+        let Record {
+            attr_index,
+            raw,
+            parsed,
+            time,
+        } = record;
+        match parsed {
+            EventRecord::Sample(sample) if Some(attr_index) == events.cpu_clock => {
+                self.sample(raw, &sample)?
+            }
+            EventRecord::Sample(sample) if Some(attr_index) == events.switches => {
+                self.switch_sample(raw, &sample)?
+            }
+            EventRecord::Sample(sample) if Some(attr_index) == events.faults => {
+                self.fault_sample(raw, &sample, events.fault_period)?
+            }
+            EventRecord::Sample(_) => {
+                return Err(unexpected(
+                    "a sample of an event uhr did not ask for".into(),
+                ));
+            }
+            EventRecord::ContextSwitch(switch) if events.switches.is_some() => {
+                let common = raw
+                    .common_data()
+                    .map_err(io_error("parsing a record in", perf_data))?;
+                let (Some(pid), Some(tid), Some(time)) = (common.pid, common.tid, common.timestamp)
+                else {
+                    return Err(unexpected("context switch without pid, tid or time".into()));
+                };
+                let thread = thread_id(pid, tid)?;
+                match switch {
+                    ContextSwitchRecord::Out { preempted, .. } => {
+                        self.switch_out(thread, time, preempted)
+                    }
+                    ContextSwitchRecord::In { .. } => self.off_cpu.switch_in(thread, time),
+                }
+            }
+            EventRecord::Mmap(m) => self.mmap(Mmap {
+                pid: m.pid,
+                start: m.address,
+                len: m.length,
+                file_offset: m.page_offset,
+                kernel: is_kernel(m.pid, m.cpu_mode),
+                executable: m.is_executable,
+                path: lossy(&m.path.as_slice()),
+                build_id: None,
+                permissions: None,
+                time,
+            })?,
+            EventRecord::Mmap2(m) => self.mmap(Mmap {
+                pid: m.pid,
+                start: m.address,
+                len: m.length,
+                file_offset: m.page_offset,
+                kernel: is_kernel(m.pid, m.cpu_mode),
+                executable: m.protection & PROT_EXEC != 0,
+                path: lossy(&m.path.as_slice()),
+                build_id: match m.file_id {
+                    Mmap2FileId::BuildId(id) => Some(hex(&id)),
+                    Mmap2FileId::InodeAndVersion(_) => None,
+                },
+                permissions: Some(permissions(m.protection, m.flags)),
+                time,
+            })?,
+            EventRecord::Comm(c) => self.comm(
+                thread_id(c.pid, c.tid)?,
+                lossy(&c.name.as_slice()),
+                c.is_execve,
+                time,
+            ),
+            EventRecord::Fork(f) => {
+                let parent = thread_id(f.ppid, f.ptid).ok();
+                self.fork(thread_id(f.pid, f.tid)?, parent, time);
+            }
+            EventRecord::Exit(e) => self.exit(thread_id(e.pid, e.tid)?, time),
+            EventRecord::Lost(l) => self.lost_events += l.count,
+            EventRecord::Throttle(_) => self.throttle_events += 1,
+            _ => {}
+        }
+        Ok(())
     }
 
     /// The capture runs from its first event to its last.
@@ -997,8 +858,9 @@ impl State {
         self.end_ns = Some(self.end_ns.map_or(time, |t| t.max(time)));
     }
 
-    fn thread(&mut self, pid: u32, tid: u32) -> &mut Thread {
-        self.threads.entry((pid, tid)).or_insert(Thread {
+    fn thread(&mut self, thread: ThreadId) -> &mut Thread {
+        let ThreadId { pid, tid } = thread;
+        self.threads.entry(thread).or_insert(Thread {
             pid,
             tid,
             parent_pid: None,
@@ -1009,23 +871,24 @@ impl State {
         })
     }
 
-    fn comm(&mut self, pid: u32, tid: u32, name: String, exec: bool, time: Option<u64>) {
+    fn comm(&mut self, thread: ThreadId, name: String, exec: bool, time: Option<u64>) {
+        let ThreadId { pid, tid } = thread;
         if exec {
             self.processes.insert(pid, Vec::new());
-            self.exec_regions(pid, time);
+            self.regions.exec(pid, time);
             // Another thread's exec takes the ids of the main thread, whose
             // exit came first, and goes on as a new one.
             let ended = self
                 .threads
-                .get(&(pid, tid))
+                .get(&thread)
                 .is_some_and(|t| t.end_ns.is_some());
-            if ended && let Some(earlier) = self.threads.remove(&(pid, tid)) {
+            if ended && let Some(earlier) = self.threads.remove(&thread) {
                 self.ended.push(earlier);
-                self.thread(pid, tid).start_ns = time;
+                self.thread(thread).start_ns = time;
             }
         }
-        self.thread(pid, tid);
-        self.names.insert((pid, tid), name.clone());
+        self.thread(thread);
+        self.names.insert(thread, name.clone());
         self.thread_names.push(ThreadName {
             pid,
             tid,
@@ -1034,35 +897,34 @@ impl State {
         });
     }
 
-    fn fork(&mut self, pid: u32, tid: u32, parent: Option<(u32, u32)>, time: Option<u64>) {
-        if let Some((ppid, _)) = parent.filter(|&(ppid, _)| ppid != pid) {
-            let inherited = self.processes.get(&ppid).cloned();
+    fn fork(&mut self, thread: ThreadId, parent: Option<ThreadId>, time: Option<u64>) {
+        let ThreadId { pid, tid } = thread;
+        if let Some(parent) = parent.filter(|parent| parent.pid != pid) {
+            let inherited = self.processes.get(&parent.pid).cloned();
             self.processes.insert(pid, inherited.unwrap_or_default());
-            self.fork_regions(pid, ppid, time);
+            self.regions.fork(pid, parent.pid, time);
         }
         // A thread id seen before means the kernel reused it.
-        if let Some(earlier) = self.threads.remove(&(pid, tid)) {
+        if let Some(earlier) = self.threads.remove(&thread) {
             self.ended.push(earlier);
         }
-        // Left from an earlier thread with this id, whose exit was lost.
-        self.switched_out.remove(&(pid, tid));
-        self.switch_stacks.remove(&(pid, tid));
+        self.off_cpu.started(thread);
         self.threads.insert(
-            (pid, tid),
+            thread,
             Thread {
                 pid,
                 tid,
-                parent_pid: parent.map(|(ppid, _)| ppid),
-                parent_tid: parent.map(|(_, ptid)| ptid),
+                parent_pid: parent.map(|parent| parent.pid),
+                parent_tid: parent.map(|parent| parent.tid),
                 start_ns: time,
                 end_ns: None,
                 main: pid == tid,
             },
         );
         // The kernel sends no COMM event for the name a child inherits.
-        self.names.remove(&(pid, tid));
+        self.names.remove(&thread);
         if let Some(name) = parent.and_then(|p| self.names.get(&p)).cloned() {
-            self.comm(pid, tid, name, false, time);
+            self.comm(thread, name, false, time);
         }
     }
 
@@ -1080,7 +942,7 @@ impl State {
         if !m.kernel
             && let Some(permissions) = &m.permissions
         {
-            self.region(id(m.pid)?, &m, permissions);
+            self.regions.map(id(m.pid)?, &m, permissions);
         }
         // perf's own records for the kernel and its modules carry no
         // protection bits.
@@ -1124,263 +986,6 @@ impl State {
             Some(pid) => self.processes.entry(pid).or_default().push(mapping_id),
         }
         Ok(())
-    }
-
-    /// A region a process mapped. Each process's regions are kept as the
-    /// kernel reports them: one that grows in place is reported again, and
-    /// stays one, and what a region maps over was unmapped by then, so the
-    /// regions there end.
-    fn region(&mut self, pid: u32, m: &Mmap, permissions: &str) {
-        let (start, end) = (m.start, m.start.saturating_add(m.len));
-        // The kernel names memory that maps no file `//anon` here. perf
-        // lists what was mapped before it started as `maps` does, with the
-        // names processes gave their memory.
-        let path = match m.path.as_str() {
-            "//anon" => None,
-            path => Some(procfs::memory_name(Some(path)).unwrap_or_else(|| path.to_owned())),
-        };
-        if self.grow(pid, m, permissions, path.as_deref()) {
-            return;
-        }
-        self.unmap(pid, start, end, m.time, None);
-        let row = self.regions.len();
-        self.regions.push(MemoryRegion {
-            pid,
-            start,
-            end,
-            permissions: permissions.to_owned(),
-            file_offset: m.file_offset,
-            kind: procfs::region_kind(permissions, path.as_deref()),
-            path,
-            time_ns: m.time,
-            unmapped_ns: None,
-        });
-        self.spaces.entry(pid).or_default().insert(start, row);
-    }
-
-    /// Grows the region of `pid` that the mapping `m` extends: up, as a
-    /// heap or an arena grows, or down, as a stack does. Returns whether one
-    /// grew. The kernel reports a heap's first `brk` unnamed, as it names
-    /// the heap only once it has grown, so a heap that grows from there
-    /// names it. It reports none of the names processes give their memory,
-    /// so a region keeps its name as it grows while the last reading of its
-    /// process's `smaps` had it.
-    fn grow(&mut self, pid: u32, m: &Mmap, permissions: &str, path: Option<&str>) -> bool {
-        let (start, end, file_offset) = (m.start, m.start.saturating_add(m.len), m.file_offset);
-        let Some(space) = self.spaces.get(&pid) else {
-            return false;
-        };
-        let up = space.get(&start).copied();
-        let down = space
-            .range(..end)
-            .next_back()
-            .map(|(_, &row)| row)
-            .filter(|&row| self.regions[row].end == end && start < self.regions[row].start);
-        // A file's region grows only up, from where in the file it starts.
-        let anonymous = path.is_none_or(|path| path.starts_with('['));
-        let grows = |row: usize, up: bool| {
-            let region = &self.regions[row];
-            let named = region.path.as_deref() == path
-                || up && region.path.is_none() && path == Some("[heap]")
-                || path.is_none()
-                    && region.path.as_deref().is_some_and(|name| {
-                        self.named_at_last_reading(pid, region.start, region.end, name)
-                    });
-            region.permissions == permissions
-                && named
-                && (anonymous || up && region.file_offset == file_offset)
-        };
-        let (row, extension) = match (up, down) {
-            (Some(row), _) if grows(row, true) && self.regions[row].end <= end => {
-                (row, self.regions[row].end..end)
-            }
-            (_, Some(row)) if grows(row, false) => (row, start..self.regions[row].start),
-            _ => return false,
-        };
-        // It keeps when it was mapped, so it grows only where nothing was
-        // mapped since: every address mapped is in a region until another
-        // maps over it, so where none is, none was. Or over memory that
-        // could not be touched, which a thread's arena grows over as it
-        // makes its reserved memory usable.
-        let over = overlapping(space, &self.regions, extension.start, extension.end);
-        if over
-            .into_iter()
-            .any(|row| !self.regions[row].permissions.starts_with("---"))
-        {
-            return false;
-        }
-        if !extension.is_empty() {
-            self.unmap(pid, extension.start, extension.end, m.time, Some(row));
-        }
-        let region = &mut self.regions[row];
-        if path == Some("[heap]") && region.path.is_none() {
-            region.path = Some("[heap]".into());
-            region.kind = RegionKind::Heap;
-        }
-        if start < region.start {
-            let space = self.spaces.entry(pid).or_default();
-            space.remove(&region.start);
-            space.insert(start, row);
-            region.file_offset = file_offset;
-            region.start = start;
-        }
-        region.end = region.end.max(end);
-        true
-    }
-
-    /// Ends the regions of `pid` in `start..end` at `time`, but `except`,
-    /// as a region mapped there took their place. The parts of them outside
-    /// it are still mapped, and become regions of their own.
-    fn unmap(&mut self, pid: u32, start: u64, end: u64, time: Option<u64>, except: Option<usize>) {
-        let Some(space) = self.spaces.get(&pid) else {
-            return;
-        };
-        let over = overlapping(space, &self.regions, start, end);
-        for row in over.into_iter().filter(|&row| Some(row) != except) {
-            self.cut(pid, row, start, end);
-            let region = &mut self.regions[row];
-            region.unmapped_ns = Some(time.unwrap_or(0));
-            if let Some(space) = self.spaces.get_mut(&pid) {
-                space.remove(&region.start);
-            }
-        }
-    }
-
-    /// Cuts the region of `pid` at `row` down to its part in `start..end`.
-    /// Its parts outside become regions of their own, mapped as it was.
-    fn cut(&mut self, pid: u32, row: usize, start: u64, end: u64) {
-        let region = self.regions[row].clone();
-        let space = self.spaces.entry(pid).or_default();
-        space.remove(&region.start);
-        let piece = |from: u64, to: u64| MemoryRegion {
-            start: from,
-            end: to,
-            file_offset: region.file_offset + (from - region.start),
-            ..region.clone()
-        };
-        for (from, to) in [(region.start, start), (end, region.end)] {
-            if from < to {
-                space.insert(from, self.regions.len());
-                self.regions.push(piece(from, to));
-            }
-        }
-        let (from, to) = (region.start.max(start), region.end.min(end));
-        space.insert(from, row);
-        self.regions[row] = piece(from, to);
-    }
-
-    /// What a process had named of its memory at a reading of its `smaps`,
-    /// which the kernel's reports of mapping it don't say: its regions there
-    /// take the names. A process names memory right after mapping it, so a
-    /// region has its name from when it was mapped, but one whose name it
-    /// changed or took away is a new region from the reading.
-    fn name(&mut self, reading: &Naming) {
-        let pid = reading.pid;
-        let mut named = self.named.remove(&pid).unwrap_or_default();
-        for start in &reading.gone {
-            named.remove(start);
-        }
-        for (start, end, name) in &reading.named {
-            named.insert(*start, (*end, name.clone()));
-        }
-        // All of them, as a region mapped where one named alike was before
-        // reads the same in `smaps`.
-        for (&start, (end, name)) in &named {
-            let Some(space) = self.spaces.get(&pid) else {
-                break;
-            };
-            for row in overlapping(space, &self.regions, start, *end) {
-                match self.regions[row].path.as_deref() {
-                    None => {
-                        self.cut(pid, row, start, *end);
-                        self.regions[row].path = Some(name.clone());
-                    }
-                    Some(path) if path != name && procfs::memory_name(Some(path)).is_some() => {
-                        self.rename(pid, row, start, *end, reading.time_ns, Some(name.clone()));
-                    }
-                    // A file, the heap or a stack, which the reports said
-                    // was mapped there, or memory named so already.
-                    _ => {}
-                }
-            }
-        }
-        for &(start, end) in &reading.unnamed {
-            let Some(space) = self.spaces.get(&pid) else {
-                break;
-            };
-            for row in overlapping(space, &self.regions, start, end) {
-                let path = self.regions[row].path.as_deref();
-                if procfs::memory_name(path).is_some() {
-                    self.rename(pid, row, start, end, reading.time_ns, None);
-                }
-            }
-        }
-        self.named.insert(pid, named);
-    }
-
-    /// Ends the part in `start..end` of the region of `pid` at `row` at
-    /// `time`, and maps it again from then with the name `path`.
-    fn rename(
-        &mut self,
-        pid: u32,
-        row: usize,
-        start: u64,
-        end: u64,
-        time: u64,
-        path: Option<String>,
-    ) {
-        self.cut(pid, row, start, end);
-        let region = &mut self.regions[row];
-        region.unmapped_ns = Some(time);
-        let renamed = MemoryRegion {
-            path,
-            time_ns: Some(time),
-            unmapped_ns: None,
-            ..region.clone()
-        };
-        let space = self.spaces.entry(pid).or_default();
-        space.insert(renamed.start, self.regions.len());
-        self.regions.push(renamed);
-    }
-
-    /// Whether the last reading of the `smaps` of `pid` had memory in
-    /// `start..end` named `name`.
-    fn named_at_last_reading(&self, pid: u32, start: u64, end: u64, name: &str) -> bool {
-        let Some(named) = self.named.get(&pid) else {
-            return false;
-        };
-        named
-            .range(..end)
-            .rev()
-            .take_while(|(_, (to, _))| *to > start)
-            .any(|(_, (_, is))| is == name)
-    }
-
-    /// A process's exec gave it new memory, so its regions end.
-    fn exec_regions(&mut self, pid: u32, time: Option<u64>) {
-        for (_, row) in self.spaces.remove(&pid).unwrap_or_default() {
-            self.regions[row].unmapped_ns = Some(time.unwrap_or(0));
-        }
-    }
-
-    /// A forked process starts with its parent's memory, so with copies of
-    /// its regions.
-    fn fork_regions(&mut self, pid: u32, parent: u32, time: Option<u64>) {
-        // Of an earlier process with its pid: the readings of this one say
-        // all it names.
-        self.named.remove(&pid);
-        let Some(regions) = self.spaces.get(&parent).cloned() else {
-            return;
-        };
-        let space = self.spaces.entry(pid).or_default();
-        for (start, row) in regions {
-            space.insert(start, self.regions.len());
-            self.regions.push(MemoryRegion {
-                pid,
-                time_ns: time,
-                ..self.regions[row].clone()
-            });
-        }
     }
 
     fn sample(&mut self, record: &RawEventRecord, sample: &SampleRecord) -> Result<()> {
@@ -1438,9 +1043,10 @@ impl State {
         ) else {
             return Err(unexpected("sample without pid, tid, time or period".into()));
         };
-        let (pid, tid) = (id(pid)?, id(tid)?);
-        self.thread(pid, tid);
-        self.seen_on_cpu(pid, tid, time_ns);
+        let thread = thread_id(pid, tid)?;
+        let ThreadId { pid, tid } = thread;
+        self.thread(thread);
+        self.off_cpu.seen_on_cpu(thread, time_ns);
         Ok(Taken {
             time_ns,
             pid,
@@ -1455,228 +1061,6 @@ impl State {
         })
     }
 
-    /// A sample of uhr's eBPF programs, with its kernel frames and then its
-    /// user frames, each leaf first, or with the user registers and stack
-    /// to unwind instead of the user frames.
-    fn ebpf_sample(
-        &mut self,
-        header: &SampleHeader,
-        frames: impl Iterator<Item = (u64, Option<u64>)>,
-        copy: Option<UserCopy>,
-        walked: Option<(&Interpreters, &[u8])>,
-        period_ns: u64,
-    ) {
-        let (pid, tid, time_ns) = (header.tgid, header.tid, header.time_ns);
-        // perf follows a thread from its start, or from when it attached,
-        // until it exits. One the target started while perf attached has no
-        // record, nor do its mappings, and a later thread with the ids of one
-        // that exited is another.
-        let alive = self
-            .threads
-            .get(&(pid, tid))
-            .is_some_and(|thread| thread.end_ns.is_none_or(|end| time_ns <= end));
-        if !alive {
-            self.ebpf_untracked += 1;
-            return;
-        }
-        self.seen_at(time_ns);
-        self.thread(pid, tid);
-        self.seen_on_cpu(pid, tid, time_ns);
-        let EbpfFrames {
-            mut stack,
-            mut ends,
-            unwound,
-        } = self.ebpf_frames(header, frames, copy);
-        let limit = ebpf_depth(self.max_stack_depth) as usize;
-        // Whether the native stack lost its outer end.
-        let mut cut_short = false;
-        if let Some((cut, not_unwound)) = unwound {
-            cut_short |= cut;
-            self.ebpf_cut_at_copy += u64::from(cut);
-            self.ebpf_not_unwound += u64::from(not_unwound);
-        }
-        let (mode, context) = match header.mode {
-            mode::KERNEL => (Mode::Kernel, ChainContext::Kernel),
-            mode::USER => (Mode::User, ChainContext::User),
-            _ => (Mode::Unknown, ChainContext::Other),
-        };
-        // In a guest, or both walks failed.
-        if stack.is_empty() {
-            stack.push(self.frame(pid, context, header.ip, false));
-            ends.push(None);
-        }
-        if stack.len() >= limit {
-            self.ebpf_at_limit += 1;
-            cut_short = true;
-        }
-        if let Some((interpreters, walked)) = walked {
-            self.add_walked(header, &mut stack, &ends, interpreters, walked, cut_short);
-        }
-        let stack = self.stacks.intern(stack);
-        if header.event == event::PAGE_FAULT {
-            self.page_faults.push(FaultSample {
-                time_ns,
-                pid,
-                tid,
-                cpu: Some(header.cpu),
-                mode,
-                stack,
-                faults: header.period,
-                address: header.address,
-            });
-            return;
-        }
-        self.ebpf_samples += 1;
-        self.samples.push(Sample {
-            time_ns,
-            pid,
-            tid,
-            cpu: Some(header.cpu),
-            mode,
-            stack: Some(stack),
-            cpu_ns: period_ns,
-        });
-    }
-
-    /// The frames of a sample of uhr's eBPF programs, its kernel frames and
-    /// then its user frames, or with the user frames unwound from `copy`.
-    fn ebpf_frames(
-        &mut self,
-        header: &SampleHeader,
-        frames: impl Iterator<Item = (u64, Option<u64>)>,
-        copy: Option<UserCopy>,
-    ) -> EbpfFrames {
-        let pid = header.tgid;
-        let kernel = header.kernel_frames as usize;
-        let mut stack = Vec::new();
-        let mut ends = Vec::new();
-        for (i, (address, end)) in frames.enumerate() {
-            let context = if i < kernel {
-                ChainContext::Kernel
-            } else {
-                ChainContext::User
-            };
-            let first = i == 0 || i == kernel;
-            stack.push(self.frame(pid, context, address, !first));
-            ends.push(end);
-        }
-        let mut unwound = None;
-        if let (Some(copy), Some(unwinding)) = (copy, self.unwinding.as_mut()) {
-            let ids = self.processes.get(&pid).map_or(&[][..], Vec::as_slice);
-            let limit = ebpf_depth(self.max_stack_depth) as usize;
-            let room = limit.saturating_sub(stack.len());
-            let user = unwinding.unwind(&copy, pid, ids, &self.mappings, room);
-            unwound = Some((user.cut, user.not_unwound));
-            for (address, return_address, end) in user.frames {
-                stack.push(self.frame(pid, ChainContext::User, address, return_address));
-                ends.push(end);
-            }
-        }
-        EbpfFrames {
-            stack,
-            ends,
-            unwound,
-        }
-    }
-
-    /// The kernel waking a thread of the target's, as uhr's eBPF programs
-    /// saw it, with the stack of what the CPU ran: an interrupt, or the
-    /// thread that woke it. It ends the thread's time off CPU once it is
-    /// switched back in, if `woken_after` takes it.
-    fn wakeup(
-        &mut self,
-        header: &SampleHeader,
-        wakeup: &uhr_ebpf::Wakeup,
-        frames: impl Iterator<Item = (u64, Option<u64>)>,
-        copy: Option<UserCopy>,
-    ) {
-        self.seen_at(header.time_ns);
-        let mut frames: Vec<_> = frames.collect();
-        let waker = match wakeup.interrupt {
-            0 => {
-                let name = wakeup.comm.split(|&b| b == 0).next().unwrap_or_default();
-                Waker::Thread {
-                    pid: header.tgid,
-                    tid: header.tid,
-                    name: lossy(name),
-                }
-            }
-            _ => {
-                // The code the interrupt interrupted had no part in it.
-                if let Some(entry) = first_in(&self.interrupt_entries, &frames) {
-                    frames.truncate(entry + 1);
-                }
-                Waker::Interrupt
-            }
-        };
-        // Frames before it are the kernel's way to the program, which is
-        // longer on arm64, or with another probe on the tracepoint.
-        let own = first_in(&self.wake_functions, &frames).unwrap_or(0);
-        frames.drain(..own);
-        let header = &SampleHeader {
-            kernel_frames: header.kernel_frames - own as u32,
-            ..*header
-        };
-        let EbpfFrames { stack, unwound, .. } = self.ebpf_frames(header, frames.into_iter(), copy);
-        if let Some((cut, not_unwound)) = unwound {
-            self.ebpf_cut_at_copy += u64::from(cut);
-            self.ebpf_not_unwound += u64::from(not_unwound);
-        }
-        if stack.len() + own >= ebpf_depth(self.max_stack_depth) as usize {
-            self.ebpf_at_limit += 1;
-        }
-        let stack = (!stack.is_empty()).then(|| self.stacks.intern(stack));
-        self.woken.insert(
-            (wakeup.tgid, wakeup.tid),
-            Wakeup {
-                time_ns: header.time_ns,
-                waker,
-                stack,
-            },
-        );
-    }
-
-    /// Puts the interpreter frames a sample walked into its native stack,
-    /// leaf first. `cut_short` if the native stack lost its outer end.
-    fn add_walked(
-        &mut self,
-        header: &SampleHeader,
-        stack: &mut Vec<u32>,
-        ends: &[Option<u64>],
-        interpreters: &Interpreters,
-        walked: &[u8],
-        cut_short: bool,
-    ) {
-        let program = (header.tgid, header.exec);
-        let (at, first) = interpreters.of(program, header.time_ns);
-        let Some(of) = at.or(first) else {
-            return;
-        };
-        let status = match header.walk {
-            walk::NONE => None,
-            walk::NO_THREAD => Some(Status::NoThread),
-            walk::UNSEARCHED => Some(Status::Unsearched),
-            walk::FAILED => Some(Status::Failed),
-            walk::CUT => Some(Status::Cut),
-            _ => Some(Status::Done),
-        };
-        let code = |address| interpreters.code(program, address, header.time_ns);
-        let walk = stacks::Walk {
-            program,
-            walked: at,
-            of,
-            status,
-            records: walked,
-            // Each frame after its address.
-            record_bytes: header.walked_bytes.max(9) as usize,
-            awaited: header.awaited as usize,
-            code: &code,
-            cut_short,
-            frame_pointers: header.frame_ends != 0,
-        };
-        self.interpreted.add(&mut self.frames, stack, ends, &walk);
-    }
-
     /// perf samples a thread right before it goes off CPU, and the switch
     /// record follows.
     fn switch_sample(&mut self, record: &RawEventRecord, sample: &SampleRecord) -> Result<()> {
@@ -1686,163 +1070,27 @@ impl State {
                 "context-switches sample without pid, tid or time".into(),
             ));
         };
-        let (pid, tid) = (id(pid)?, id(tid)?);
-        let stack = self.stack(pid, time_ns, record, sample)?;
-        self.switch_stack(pid, tid, time_ns, stack);
+        let thread = thread_id(pid, tid)?;
+        let stack = self.stack(thread.pid, time_ns, record, sample)?;
+        self.off_cpu.switch_stack(thread, time_ns, stack);
         Ok(())
     }
 
-    fn switch_stack(&mut self, pid: u32, tid: u32, time_ns: u64, stack: u32) {
-        self.seen_on_cpu(pid, tid, time_ns);
-        // Records with the same time can come in either order.
-        match self.switched_out.get_mut(&(pid, tid)) {
-            Some(out) if out.stack.is_none() && out.time_ns == time_ns => out.stack = Some(stack),
-            _ => {
-                self.switch_stacks.insert((pid, tid), stack);
-            }
-        }
+    fn switch_out(&mut self, thread: ThreadId, time_ns: u64, preempted: TaskWasPreempted) {
+        self.thread(thread);
+        self.off_cpu.switch_out(thread, time_ns, preempted);
     }
 
-    fn switch_out(&mut self, pid: u32, tid: u32, time_ns: u64, preempted: TaskWasPreempted) {
-        self.thread(pid, tid);
-        first(&mut self.first_on_cpu, (pid, tid), time_ns);
-        let state = match preempted {
-            TaskWasPreempted::Yes => ThreadState::Runnable,
-            TaskWasPreempted::No => ThreadState::Blocked,
-        };
-        let stack = self.switch_stacks.remove(&(pid, tid));
-        // This drops one still off CPU: its switch back in was lost, so when
-        // it ended is unknown.
-        self.switched_out.insert(
-            (pid, tid),
-            SwitchedOut {
-                time_ns,
-                state,
-                stack,
-            },
-        );
+    fn exit(&mut self, thread: ThreadId, time: Option<u64>) {
+        self.thread(thread).end_ns = time;
+        self.off_cpu.exited(thread);
     }
 
-    fn switch_in(&mut self, pid: u32, tid: u32, time_ns: u64) {
-        let key = (pid, tid);
-        first(&mut self.first_in, key, time_ns);
-        // A stack left from before belongs to a switch out that was lost.
-        self.switch_stacks.remove(&key);
-        let since = self.last_in.insert(key, time_ns);
-        let woken = self.woken_since(key, since, time_ns);
-        match self.switched_out.remove(&key) {
-            Some(out) => self.off_cpu.push(OffCPUInterval {
-                start_ns: out.time_ns,
-                end_ns: time_ns,
-                pid,
-                tid,
-                state: out.state,
-                stack: out.stack,
-                wakeup: woken_after(&out, woken),
-            }),
-            None if since.is_none() => {
-                if let Some(woken) = woken {
-                    self.woken_first.insert(key, woken);
-                }
-            }
-            None => {}
-        }
-    }
-
-    /// The last wakeup of the thread `key` after `since`, when it was last
-    /// switched in, until `until`.
-    fn woken_since(&mut self, key: (u32, u32), since: Option<u64>, until: u64) -> Option<Wakeup> {
-        self.woken
-            .remove(&key)
-            .filter(|w| since.is_none_or(|since| w.time_ns > since) && w.time_ns <= until)
-    }
-
-    /// A thread seen on CPU after it went off lost its switch back in, so
-    /// when it came back is unknown.
-    fn seen_on_cpu(&mut self, pid: u32, tid: u32, time_ns: u64) {
-        first(&mut self.first_on_cpu, (pid, tid), time_ns);
-        if self
-            .switched_out
-            .get(&(pid, tid))
-            .is_some_and(|out| out.time_ns < time_ns)
-        {
-            self.switched_out.remove(&(pid, tid));
-            self.woken.remove(&(pid, tid));
-        }
-    }
-
-    fn exit(&mut self, pid: u32, tid: u32, time: Option<u64>) {
-        self.thread(pid, tid).end_ns = time;
-        // A thread runs to exit, so these lost their switch back in.
-        self.switched_out.remove(&(pid, tid));
-        self.switch_stacks.remove(&(pid, tid));
-        self.woken.remove(&(pid, tid));
-        self.last_in.remove(&(pid, tid));
-    }
-
-    /// Threads still off CPU stay off until the capture ends. Attached,
-    /// a thread that ran before the capture and first switched in was off
-    /// CPU from its start until then, and one never seen all along, for
-    /// reasons unknown.
+    /// Ends the times off CPU where the capture does.
     fn finish_off_cpu(&mut self) {
-        if let (Some(_), Some(start_ns), Some(end_ns)) =
-            (self.attached_ns, self.start_ns, self.end_ns)
-        {
-            for thread in self.threads.values().chain(&self.ended) {
-                if thread.start_ns.is_some() {
-                    continue;
-                }
-                let key = (thread.pid, thread.tid);
-                let (back, on) = (self.first_in.get(&key), self.first_on_cpu.get(&key));
-                let until = match (back, on) {
-                    (Some(&back), None) => back,
-                    (Some(&back), Some(&on)) if back <= on => back,
-                    (None, None) => end_ns,
-                    _ => continue,
-                };
-                let until = until.min(thread.end_ns.unwrap_or(end_ns));
-                if start_ns < until {
-                    // A wakeup says it had blocked, and one never scheduled
-                    // since still has its own.
-                    let wakeup = match back {
-                        Some(_) => self.woken_first.remove(&key),
-                        None => self.woken.remove(&key),
-                    };
-                    let wakeup = wakeup.filter(|w| (start_ns..=until).contains(&w.time_ns));
-                    let state = match wakeup {
-                        Some(_) => ThreadState::Blocked,
-                        None => ThreadState::Unknown,
-                    };
-                    self.off_cpu.push(OffCPUInterval {
-                        start_ns,
-                        end_ns: until,
-                        pid: thread.pid,
-                        tid: thread.tid,
-                        state,
-                        stack: None,
-                        wakeup,
-                    });
-                }
-            }
-        }
-        if let Some(end_ns) = self.end_ns {
-            let out: Vec<_> = self.switched_out.drain().collect();
-            for ((pid, tid), out) in out {
-                let since = self.last_in.get(&(pid, tid)).copied();
-                let woken = self.woken_since((pid, tid), since, end_ns);
-                self.off_cpu.push(OffCPUInterval {
-                    start_ns: out.time_ns,
-                    end_ns,
-                    pid,
-                    tid,
-                    state: out.state,
-                    stack: out.stack,
-                    wakeup: woken_after(&out, woken),
-                });
-            }
-        }
-        self.off_cpu
-            .sort_by_key(|i| (i.start_ns, i.pid, i.tid, i.end_ns));
+        let threads = self.threads.values().chain(&self.ended);
+        let attached_from = self.attached_ns.and(self.start_ns);
+        self.off_cpu.finish(threads, attached_from, self.end_ns);
     }
 
     fn stack(
@@ -1890,11 +1138,15 @@ impl State {
             }
             None => None,
         };
+        let unwound = user.as_ref().map(Unwound::of);
         if let Some(user) = user {
-            self.stacks_cut_at_stack_copy += u64::from(user.cut);
-            self.stacks_not_unwound += u64::from(user.not_unwound);
-            for (address, return_address, _) in user.frames {
-                stack.push(self.frame(pid, ChainContext::User, address, return_address));
+            for frame in user.frames {
+                stack.push(self.frame(
+                    pid,
+                    ChainContext::User,
+                    frame.address,
+                    frame.return_address,
+                ));
             }
         }
         if stack.is_empty()
@@ -1910,9 +1162,8 @@ impl State {
         if stack.is_empty() {
             return Err(unexpected(format!("sample at {time_ns} has no address")));
         }
-        if stack.len() >= self.max_stack_depth as usize {
-            self.stacks_at_stack_limit += 1;
-        }
+        let limit = self.max_stack_depth as usize;
+        self.perf_stacks.add(stack.len(), limit, unwound);
         Ok(self.stacks.intern(stack))
     }
 
@@ -2115,6 +1366,13 @@ fn id(value: i32) -> Result<u32> {
     u32::try_from(value).map_err(|_| unexpected(format!("unexpected negative pid or tid {value}")))
 }
 
+fn thread_id(pid: i32, tid: i32) -> Result<ThreadId> {
+    Ok(ThreadId {
+        pid: id(pid)?,
+        tid: id(tid)?,
+    })
+}
+
 fn lossy(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
@@ -2153,500 +1411,12 @@ mod tests {
         assert_eq!(permissions(PROT_READ | PROT_WRITE, MAP_SHARED), "rw-s");
     }
 
-    /// A mapping by process `pid` of `start..end`, with these permissions,
-    /// at `time`.
-    fn mapped(
-        pid: i32,
-        (start, end): (u64, u64),
-        path: &str,
-        permissions: &str,
-        time: u64,
-    ) -> Mmap {
-        Mmap {
-            len: end - start,
-            file_offset: start,
-            permissions: Some(permissions.into()),
-            time: Some(time),
-            ..mmap(pid, start, path, false, permissions.contains('x'))
-        }
-    }
-
-    /// A region's pid, start, end and kind, and when it was mapped and
-    /// unmapped.
-    type Region = (u32, u64, u64, RegionKind, Option<u64>, Option<u64>);
-
-    fn regions(state: &State) -> Vec<Region> {
-        state
-            .regions
-            .iter()
-            .map(|r| (r.pid, r.start, r.end, r.kind, r.time_ns, r.unmapped_ns))
-            .collect()
-    }
-
-    #[test]
-    fn keeps_a_region_that_grows_in_place_as_one() {
-        let mut state = State::new(127);
-        // The kernel reports a heap's first brk unnamed.
-        for (end, path, time) in [(0x6000, "//anon", 10), (0x8000, "[heap]", 20)] {
-            state
-                .mmap(mapped(1, (0x5000, end), path, "rw-p", time))
-                .unwrap();
-        }
-        // A stack grows down.
-        for (start, time) in [(0xf000, 30), (0xd000, 40)] {
-            state
-                .mmap(mapped(1, (start, 0x10000), "[stack]", "rw-p", time))
-                .unwrap();
-        }
-        assert_eq!(
-            regions(&state),
-            [
-                (1, 0x5000, 0x8000, RegionKind::Heap, Some(10), None),
-                (1, 0xd000, 0x10000, RegionKind::Stack, Some(30), None),
-            ]
-        );
-        // Neither maps code.
-        assert!(state.mappings.is_empty());
-    }
-
-    #[test]
-    fn grows_no_region_over_one_below_it() {
-        let mut state = State::new(127);
-        state
-            .mmap(mapped(1, (0x1000, 0x3000), "//anon", "rw-p", 10))
-            .unwrap();
-        state
-            .mmap(mapped(1, (0x4000, 0x5000), "[stack]", "rw-p", 20))
-            .unwrap();
-        state
-            .mmap(mapped(1, (0x2000, 0x5000), "[stack]", "rw-p", 30))
-            .unwrap();
-        let mut current: Vec<_> = regions(&state)
-            .into_iter()
-            .filter(|&(_, _, _, _, _, unmapped)| unmapped.is_none())
-            .collect();
-        current.sort();
-        assert_eq!(
-            current,
-            [
-                (1, 0x1000, 0x2000, RegionKind::Anonymous, Some(10), None),
-                (1, 0x2000, 0x5000, RegionKind::Stack, Some(30), None),
-            ]
-        );
-    }
-
-    #[test]
-    fn grows_a_threads_arena_over_the_memory_it_reserved() {
-        let mut state = State::new(127);
-        state
-            .mmap(mapped(1, (0x100000, 0x500000), "//anon", "---p", 10))
-            .unwrap();
-        for (end, time) in [(0x101000, 20), (0x102000, 30), (0x103000, 40)] {
-            state
-                .mmap(mapped(1, (0x100000, end), "//anon", "rw-p", time))
-                .unwrap();
-        }
-        let mut usable: Vec<_> = regions(&state)
-            .into_iter()
-            .filter(|&(_, _, _, _, _, unmapped)| unmapped.is_none())
-            .collect();
-        usable.sort();
-        assert_eq!(
-            usable,
-            [
-                (1, 0x100000, 0x103000, RegionKind::Anonymous, Some(20), None),
-                (1, 0x103000, 0x500000, RegionKind::Anonymous, Some(10), None),
-            ]
-        );
-    }
-
-    #[test]
-    fn names_the_regions_where_a_process_named_its_memory() {
-        let mut state = State::new(127);
-        let reading = |time_ns, named: &[(u64, u64, &str)], gone: &[u64]| Naming {
-            time_ns,
-            pid: 1,
-            named: named
-                .iter()
-                .map(|&(start, end, name)| (start, end, name.to_owned()))
-                .collect(),
-            gone: gone.to_vec(),
-            unnamed: Vec::new(),
-        };
-        state
-            .mmap(mapped(1, (0x10000, 0x50000), "//anon", "rw-p", 10))
-            .unwrap();
-        state
-            .mmap(mapped(1, (0x60000, 0x70000), "/data/table", "r--p", 10))
-            .unwrap();
-        state.name(&reading(
-            20,
-            &[
-                (0x20000, 0x30000, "[anon:a]"),
-                (0x60000, 0x70000, "[anon:a]"),
-            ],
-            &[],
-        ));
-        // Made read-only where it was named, which reads no differently.
-        state
-            .mmap(mapped(1, (0x20000, 0x30000), "//anon", "r--p", 30))
-            .unwrap();
-        state.name(&reading(40, &[], &[]));
-        state.name(&reading(50, &[(0x20000, 0x30000, "[anon:b]")], &[0x20000]));
-        let mut named: Vec<_> = state
-            .regions
-            .iter()
-            .map(|r| (r.start, r.end, r.path.as_deref(), r.time_ns, r.unmapped_ns))
-            .collect();
-        named.sort();
-        assert_eq!(
-            named,
-            [
-                (0x10000, 0x20000, None, Some(10), None),
-                (0x20000, 0x30000, Some("[anon:a]"), Some(10), Some(30)),
-                (0x20000, 0x30000, Some("[anon:a]"), Some(30), Some(50)),
-                (0x20000, 0x30000, Some("[anon:b]"), Some(50), None),
-                (0x30000, 0x50000, None, Some(10), None),
-                (0x60000, 0x70000, Some("/data/table"), Some(10), None),
-            ]
-        );
-    }
-
-    #[test]
-    fn names_no_region_as_an_earlier_process_with_its_pid_named_it() {
-        let mut state = State::new(127);
-        let reading = |time_ns, start, name: &str| Naming {
-            time_ns,
-            pid: 1,
-            named: vec![(start, start + 0x10000, name.to_owned())],
-            gone: Vec::new(),
-            unnamed: Vec::new(),
-        };
-        let anonymous = |time| mapped(1, (0x10000, 0x20000), "//anon", "rw-p", time);
-        state.mmap(anonymous(10)).unwrap();
-        state.name(&reading(20, 0x10000, "[anon:a]"));
-        state.fork(1, 1, Some((2, 2)), Some(30));
-        state.mmap(anonymous(40)).unwrap();
-        state.name(&reading(50, 0x30000, "[anon:b]"));
-        let current: Vec<_> = state
-            .regions
-            .iter()
-            .filter(|r| r.unmapped_ns.is_none())
-            .map(|r| (r.start, r.path.as_deref(), r.time_ns))
-            .collect();
-        assert_eq!(current, [(0x10000, None, Some(40))]);
-    }
-
-    #[test]
-    fn takes_the_name_of_a_region_away_as_its_process_did() {
-        let mut state = State::new(127);
-        let reading =
-            |time_ns, pid, named: &[(u64, u64, &str)], gone: &[u64], unnamed: &[(u64, u64)]| {
-                Naming {
-                    time_ns,
-                    pid,
-                    named: named
-                        .iter()
-                        .map(|&(start, end, name)| (start, end, name.to_owned()))
-                        .collect(),
-                    gone: gone.to_vec(),
-                    unnamed: unnamed.to_vec(),
-                }
-            };
-        state
-            .mmap(mapped(1, (0x10000, 0x30000), "//anon", "rw-p", 10))
-            .unwrap();
-        state.name(&reading(20, 1, &[(0x10000, 0x30000, "[anon:a]")], &[], &[]));
-        // With its parent's names, which it took away before it was read.
-        state.fork(2, 2, Some((1, 1)), Some(30));
-        state.name(&reading(40, 2, &[], &[], &[(0x10000, 0x30000)]));
-        state.name(&reading(
-            50,
-            1,
-            &[(0x10000, 0x20000, "[anon:a]")],
-            &[0x10000],
-            &[(0x20000, 0x30000)],
-        ));
-        let mut named: Vec<_> = state
-            .regions
-            .iter()
-            .map(|r| {
-                (
-                    r.pid,
-                    r.start,
-                    r.end,
-                    r.path.as_deref(),
-                    r.time_ns,
-                    r.unmapped_ns,
-                )
-            })
-            .collect();
-        named.sort();
-        assert_eq!(
-            named,
-            [
-                (1, 0x10000, 0x20000, Some("[anon:a]"), Some(10), None),
-                (1, 0x20000, 0x30000, None, Some(50), None),
-                (1, 0x20000, 0x30000, Some("[anon:a]"), Some(10), Some(50)),
-                (2, 0x10000, 0x30000, None, Some(40), None),
-                (2, 0x10000, 0x30000, Some("[anon:a]"), Some(30), Some(40)),
-            ]
-        );
-    }
-
-    #[test]
-    fn keeps_the_name_of_a_region_as_it_grows_while_the_last_reading_had_it() {
-        let mut state = State::new(127);
-        let reading = |time_ns, named: &[(u64, u64, &str)], gone: &[u64]| Naming {
-            time_ns,
-            pid: 1,
-            named: named
-                .iter()
-                .map(|&(start, end, name)| (start, end, name.to_owned()))
-                .collect(),
-            gone: gone.to_vec(),
-            unnamed: Vec::new(),
-        };
-        let anonymous = |range, permissions, time| mapped(1, range, "//anon", permissions, time);
-        // Reserved, and made usable in part, as a thread's malloc arena is.
-        state
-            .mmap(anonymous((0x100000, 0x500000), "---p", 10))
-            .unwrap();
-        state
-            .mmap(anonymous((0x100000, 0x200000), "rw-p", 20))
-            .unwrap();
-        state
-            .mmap(anonymous((0x600000, 0x700000), "rw-p", 10))
-            .unwrap();
-        state.name(&reading(
-            30,
-            &[
-                (0x100000, 0x200000, "[anon:arena]"),
-                (0x200000, 0x500000, "[anon:arena]"),
-                (0x600000, 0x700000, "[anon:b]"),
-            ],
-            &[],
-        ));
-        state
-            .mmap(anonymous((0x100000, 0x300000), "rw-p", 40))
-            .unwrap();
-        // The other unmapped, and what is mapped where it was then reported
-        // as if it grew.
-        state.name(&reading(
-            50,
-            &[
-                (0x100000, 0x300000, "[anon:arena]"),
-                (0x300000, 0x500000, "[anon:arena]"),
-            ],
-            &[0x100000, 0x200000, 0x600000],
-        ));
-        state
-            .mmap(anonymous((0x600000, 0x800000), "rw-p", 60))
-            .unwrap();
-        let mut named: Vec<_> = state
-            .regions
-            .iter()
-            .map(|r| (r.start, r.end, r.path.as_deref(), r.time_ns, r.unmapped_ns))
-            .collect();
-        named.sort();
-        assert_eq!(
-            named,
-            [
-                (0x100000, 0x200000, None, Some(10), Some(20)),
-                (0x100000, 0x300000, Some("[anon:arena]"), Some(20), None),
-                (0x200000, 0x300000, Some("[anon:arena]"), Some(10), Some(40)),
-                (0x300000, 0x500000, Some("[anon:arena]"), Some(10), None),
-                (0x600000, 0x700000, Some("[anon:b]"), Some(10), Some(60)),
-                (0x600000, 0x800000, None, Some(60), None),
-            ]
-        );
-    }
-
-    #[test]
-    fn ends_the_regions_that_a_later_one_maps_over() {
-        let mut state = State::new(127);
-        let anonymous = |time| mapped(1, (0x10000, 0x50000), "//anon", "rw-p", time);
-        state.mmap(anonymous(10)).unwrap();
-        // Over the upper half, after the first was unmapped.
-        let file = Mmap {
-            file_offset: 0,
-            ..mapped(1, (0x30000, 0x50000), "/data.bin", "r--p", 20)
-        };
-        state.mmap(file).unwrap();
-        state.mmap(anonymous(30)).unwrap();
-        assert_eq!(
-            regions(&state),
-            [
-                (
-                    1,
-                    0x30000,
-                    0x50000,
-                    RegionKind::Anonymous,
-                    Some(10),
-                    Some(20)
-                ),
-                (
-                    1,
-                    0x10000,
-                    0x30000,
-                    RegionKind::Anonymous,
-                    Some(10),
-                    Some(30)
-                ),
-                (1, 0x30000, 0x50000, RegionKind::File, Some(20), Some(30)),
-                (1, 0x10000, 0x50000, RegionKind::Anonymous, Some(30), None),
-            ]
-        );
-    }
-
-    #[test]
-    fn gives_a_forked_process_its_parents_regions_until_it_execs() {
-        let mut state = State::new(127);
-        state
-            .mmap(mapped(1, (0x5000, 0x6000), "[heap]", "rw-p", 10))
-            .unwrap();
-        state.fork(2, 2, Some((1, 1)), Some(20));
-        state.comm(2, 2, "child".into(), true, Some(30));
-        assert_eq!(
-            regions(&state),
-            [
-                (1, 0x5000, 0x6000, RegionKind::Heap, Some(10), None),
-                (2, 0x5000, 0x6000, RegionKind::Heap, Some(20), Some(30)),
-            ]
-        );
-    }
-
-    #[test]
-    fn leaves_out_ebpf_samples_of_threads_perf_has_no_record_of_then() {
-        let mut state = State::new(127);
-        // A kernel thread, which has no mappings, and a thread that exits.
-        state.comm(1, 1, "rcu_preempt".into(), false, None);
-        state.comm(3, 3, "short".into(), false, None);
-        state.exit(3, 3, Some(4));
-        let header = |tgid| SampleHeader {
-            time_ns: 5,
-            ip: 0xffff_0000_1000,
-            period: 1000,
-            address: 0,
-            event: event::CPU_CLOCK,
-            tgid,
-            tid: tgid,
-            cpu: 0,
-            mode: mode::KERNEL,
-            kernel_frames: 1,
-            user_frames: 0,
-            stack_bytes: 0,
-            copy: 0,
-            walk: 0,
-            walked_frames: 0,
-            walked_bytes: 0,
-            frame_ends: 0,
-            exec: 0,
-            mapped: 0,
-            awaited: 0,
-        };
-        for pid in [1, 2, 3] {
-            state.ebpf_sample(
-                &header(pid),
-                [(0xffff_0000_1000, None)].into_iter(),
-                None,
-                None,
-                1000,
-            );
-        }
-        assert_eq!((state.samples.len(), state.ebpf_untracked), (1, 2));
-        assert_eq!(state.samples[0].pid, 1);
-        assert!(!state.threads.contains_key(&(2, 2)));
-    }
-
-    #[test]
-    fn takes_an_exec_by_another_thread_for_a_new_main_thread() {
-        let mut state = State::new(127);
-        state.comm(1, 1, "app".into(), false, None);
-        state.fork(1, 2, Some((1, 1)), Some(1));
-        state.exit(1, 1, Some(5));
-        state.comm(1, 1, "worker".into(), true, Some(6));
-        let header = SampleHeader {
-            time_ns: 7,
-            ip: 0x1010,
-            period: 1000,
-            address: 0,
-            event: event::CPU_CLOCK,
-            tgid: 1,
-            tid: 1,
-            cpu: 0,
-            mode: mode::USER,
-            kernel_frames: 0,
-            user_frames: 1,
-            stack_bytes: 0,
-            copy: 0,
-            walk: 0,
-            walked_frames: 0,
-            walked_bytes: 0,
-            frame_ends: 0,
-            exec: 0,
-            mapped: 0,
-            awaited: 0,
-        };
-        state.ebpf_sample(&header, [(0x1010, None)].into_iter(), None, None, 1000);
-        assert_eq!((state.samples.len(), state.ebpf_untracked), (1, 0));
-        let threads = state.take_threads();
-        let main: Vec<_> = threads
-            .iter()
-            .filter(|t| t.tid == 1)
-            .map(|t| (t.start_ns, t.end_ns))
-            .collect();
-        assert_eq!(main, [(None, Some(5)), (Some(6), None)]);
-    }
-
-    #[test]
-    fn puts_ebpf_samples_of_page_faults_apart_with_their_period() {
-        let mut state = State::new(127);
-        state.comm(1, 1, "app".into(), false, None);
-        let header = |event, period, address| SampleHeader {
-            time_ns: 7,
-            ip: 0x1010,
-            period,
-            address,
-            event,
-            tgid: 1,
-            tid: 1,
-            cpu: 0,
-            mode: mode::USER,
-            kernel_frames: 0,
-            user_frames: 1,
-            stack_bytes: 0,
-            copy: 0,
-            walk: 0,
-            walked_frames: 0,
-            walked_bytes: 0,
-            frame_ends: 0,
-            exec: 0,
-            mapped: 0,
-            awaited: 0,
-        };
-        for header in [
-            header(event::CPU_CLOCK, 1000, 0),
-            header(event::PAGE_FAULT, 167, 0x7f00_0000),
-        ] {
-            state.ebpf_sample(&header, [(0x1010, None)].into_iter(), None, None, 1000);
-        }
-        assert_eq!((state.samples.len(), state.ebpf_samples), (1, 1));
-        let faults: Vec<_> = state
-            .page_faults
-            .iter()
-            .map(|f| (f.pid, f.faults, f.address))
-            .collect();
-        assert_eq!(faults, [(1, 167, 0x7f00_0000)]);
-        assert_eq!(Some(state.page_faults[0].stack), state.samples[0].stack);
-    }
-
     #[test]
     fn gives_a_child_its_own_copy_of_memory_that_is_not_a_file() {
         let mut state = State::new(127);
         state.mmap(mmap(1, 0x1000, "/app", false, true)).unwrap();
         state.mmap(mmap(1, 0x8000, "//anon", false, true)).unwrap();
-        state.fork(2, 2, Some((1, 1)), Some(10));
+        state.fork(ids(2, 2), Some(ids(1, 1)), Some(10));
         let frames = |state: &mut State, pid| {
             [0x1010, 0x8010].map(|address| state.frame(pid, ChainContext::User, address, false))
         };
@@ -2768,374 +1538,11 @@ mod tests {
     }
 
     #[test]
-    fn attached_threads_were_off_cpu_until_first_seen() {
-        let attached = || {
-            let mut state = State::new(127);
-            (state.start_ns, state.end_ns) = (Some(100), Some(1_000));
-            // Running before the capture: 1 first switches in, 2 is seen on
-            // CPU first, and 3 is never seen.
-            for tid in [1, 2, 3] {
-                state.comm(7, tid, "t".into(), false, None);
-            }
-            state.fork(7, 4, Some((7, 1)), Some(150));
-            state.switch_in(7, 1, 300);
-            state.seen_on_cpu(7, 2, 200);
-            state.switch_in(7, 2, 400);
-            state.switch_in(7, 4, 500);
-            state
-        };
-        let unknown = |state: State| -> Vec<_> {
-            state
-                .off_cpu
-                .iter()
-                .filter(|i| i.state == ThreadState::Unknown)
-                .map(|i| (i.tid, i.start_ns, i.end_ns, i.stack))
-                .collect()
-        };
-
-        let mut state = attached();
-        state.attached_ns = Some(100);
-        state.finish_off_cpu();
-        assert_eq!(unknown(state), [(1, 100, 300, None), (3, 100, 1_000, None)]);
-
-        // Launched, every thread ran in the capture.
-        let mut state = attached();
-        state.finish_off_cpu();
-        assert!(unknown(state).is_empty());
-    }
-
-    #[test]
-    fn pairs_each_switch_out_with_the_next_switch_in() {
-        let mut state = State::new(127);
-        state.switch_in(1, 2, 5);
-        state.switch_stack(1, 2, 10, 0);
-        state.switch_out(1, 2, 11, TaskWasPreempted::No);
-        state.switch_in(1, 2, 20);
-        state.switch_out(1, 2, 25, TaskWasPreempted::Yes);
-        state.switch_out(1, 2, 26, TaskWasPreempted::No);
-        // The same time as its switch out, but after it.
-        state.switch_stack(1, 2, 26, 1);
-        state.switch_in(1, 2, 30);
-        // Its switch out was lost.
-        state.switch_stack(1, 2, 35, 2);
-        state.switch_in(1, 2, 40);
-        state.switch_out(1, 2, 45, TaskWasPreempted::No);
-        state.switch_out(1, 3, 50, TaskWasPreempted::No);
-        state.exit(1, 3, Some(55));
-        state.end_ns = Some(60);
-        state.finish_off_cpu();
-
-        let intervals: Vec<_> = state
-            .off_cpu
-            .iter()
-            .map(|i| (i.tid, i.start_ns, i.end_ns, i.state, i.stack))
-            .collect();
-        assert_eq!(
-            intervals,
-            [
-                (2, 11, 20, ThreadState::Blocked, Some(0)),
-                (2, 26, 30, ThreadState::Blocked, Some(1)),
-                (2, 45, 60, ThreadState::Blocked, None),
-            ]
-        );
-    }
-
-    /// A wakeup at `time_ns` by the thread `by` of process 1, or by an
-    /// interrupt, with `kernel_frames` of the kernel's frames.
-    fn woken_by(time_ns: u64, by: Option<u32>, kernel_frames: u32) -> SampleHeader {
-        SampleHeader {
-            time_ns,
-            ip: 0,
-            period: 0,
-            address: 0,
-            event: event::WAKEUP,
-            tgid: 1,
-            tid: by.unwrap_or(0),
-            cpu: 0,
-            mode: mode::KERNEL,
-            kernel_frames,
-            user_frames: 0,
-            stack_bytes: 0,
-            copy: 0,
-            walk: walk::NONE,
-            walked_frames: 0,
-            walked_bytes: 0,
-            frame_ends: 0,
-            exec: 0,
-            mapped: 0,
-            awaited: 0,
-        }
-    }
-
-    /// What the eBPF programs say of the thread `woken` of process 1 woken,
-    /// by the thread `by` of process 1, or by an interrupt.
-    fn wakeup_of(woken: u32, by: Option<u32>) -> uhr_ebpf::Wakeup {
-        uhr_ebpf::Wakeup {
-            tgid: 1,
-            tid: woken,
-            interrupt: u32::from(by.is_none()),
-            pad: 0,
-            comm: *b"waker\0\0\0\0\0\0\0\0\0\0\0",
-        }
-    }
-
-    /// Has the thread `woken` of process 1 woken at `time_ns`, by the
-    /// thread `by` of process 1, or by an interrupt.
-    fn wake(state: &mut State, woken: u32, time_ns: u64, by: Option<u32>) {
-        let frames = [(0xffff_0000_1000, None)].into_iter();
-        let header = woken_by(time_ns, by, 1);
-        state.wakeup(&header, &wakeup_of(woken, by), frames, None);
-    }
-
-    /// The frames of the stack the thread 3 of process 1 was woken with.
-    fn waker_stack(state: &State) -> Vec<&Frame> {
-        let stack = state.woken[&(1, 3)].stack.unwrap();
-        let frames = state.stacks[stack as usize].iter();
-        frames.map(|&frame| &state.frames[frame as usize]).collect()
-    }
-
-    /// An interval's thread, times and state, and when it was woken and by
-    /// which thread, 0 for an interrupt.
-    type Woken = (u32, u64, u64, ThreadState, Option<(u64, u32)>);
-
-    fn woken(state: &State) -> Vec<Woken> {
-        state
-            .off_cpu
-            .iter()
-            .map(|i| {
-                let wakeup = i.wakeup.as_ref().map(|w| match &w.waker {
-                    Waker::Thread { tid, name, .. } => {
-                        assert_eq!(name, "waker");
-                        (w.time_ns, *tid)
-                    }
-                    Waker::Interrupt => (w.time_ns, 0),
-                });
-                (i.tid, i.start_ns, i.end_ns, i.state, wakeup)
-            })
-            .collect()
-    }
-
-    #[test]
-    fn ends_each_wait_where_its_thread_was_woken() {
-        let mut state = State::new(127);
-        state.switch_in(1, 2, 5);
-        state.switch_out(1, 2, 10, TaskWasPreempted::No);
-        wake(&mut state, 2, 15, Some(9));
-        state.switch_in(1, 2, 20);
-        // Preempted, it needs no wakeup.
-        state.switch_out(1, 2, 25, TaskWasPreempted::Yes);
-        state.switch_in(1, 2, 30);
-        // Woken as the kernel took it off the run queue, just before its
-        // switch out shows.
-        wake(&mut state, 2, 34, None);
-        state.switch_out(1, 2, 35, TaskWasPreempted::No);
-        state.switch_in(1, 2, 40);
-        // Its wakeup was lost.
-        state.switch_out(1, 2, 45, TaskWasPreempted::No);
-        state.switch_in(1, 2, 50);
-        // A wakeup with the time of its switch in, which came after it.
-        wake(&mut state, 2, 50, Some(9));
-        state.switch_out(1, 2, 51, TaskWasPreempted::No);
-        state.switch_in(1, 2, 52);
-        // Woken, but still waiting for a CPU at the end.
-        state.switch_out(1, 3, 52, TaskWasPreempted::No);
-        wake(&mut state, 3, 55, Some(2));
-        state.end_ns = Some(60);
-        state.finish_off_cpu();
-        assert_eq!(
-            woken(&state),
-            [
-                (2, 10, 20, ThreadState::Blocked, Some((15, 9))),
-                (2, 25, 30, ThreadState::Runnable, None),
-                (2, 35, 40, ThreadState::Blocked, Some((35, 0))),
-                (2, 45, 50, ThreadState::Blocked, None),
-                (2, 51, 52, ThreadState::Blocked, None),
-                (3, 52, 60, ThreadState::Blocked, Some((55, 2))),
-            ]
-        );
-        // The waker's stack.
-        let stack = state.off_cpu[0].wakeup.as_ref().unwrap().stack.unwrap();
-        assert_eq!(state.stacks[stack as usize].len(), 1);
-    }
-
-    #[test]
-    fn takes_a_wakeup_only_shortly_before_a_switch_out() {
-        let mut state = State::new(127);
-        state.switch_in(1, 2, 5);
-        wake(&mut state, 2, 10, Some(9));
-        let out = 10 + WOKEN_BEFORE_OUT_NS;
-        state.switch_out(1, 2, out, TaskWasPreempted::No);
-        state.switch_in(1, 2, out + 10);
-        wake(&mut state, 2, out + 20, Some(9));
-        let late = out + 21 + WOKEN_BEFORE_OUT_NS;
-        state.switch_out(1, 2, late, TaskWasPreempted::No);
-        state.switch_in(1, 2, late + 10);
-        state.finish_off_cpu();
-        assert_eq!(
-            woken(&state),
-            [
-                (2, out, out + 10, ThreadState::Blocked, Some((out, 9))),
-                (2, late, late + 10, ThreadState::Blocked, None),
-            ]
-        );
-    }
-
-    #[test]
-    fn takes_no_wakeup_from_before_its_thread_last_ran() {
-        let mut state = State::new(127);
-        state.switch_out(1, 2, 10, TaskWasPreempted::No);
-        wake(&mut state, 2, 15, Some(9));
-        // Its switch back in was lost.
-        state.seen_on_cpu(1, 2, 22);
-        state.switch_out(1, 2, 30, TaskWasPreempted::No);
-        state.switch_in(1, 2, 40);
-        state.finish_off_cpu();
-        assert_eq!(woken(&state), [(2, 30, 40, ThreadState::Blocked, None)]);
-    }
-
-    #[test]
-    fn a_wakeup_says_a_thread_off_cpu_when_uhr_attached_had_blocked() {
-        let mut state = State::new(127);
-        (state.start_ns, state.end_ns) = (Some(100), Some(1_000));
-        for tid in [1, 2, 3, 4] {
-            state.comm(1, tid, "t".into(), false, None);
-        }
-        wake(&mut state, 1, 250, None);
-        state.switch_in(1, 1, 300);
-        state.switch_in(1, 2, 400);
-        // Woken, but still waiting for a CPU at the end.
-        wake(&mut state, 3, 500, Some(1));
-        state.attached_ns = Some(100);
-        state.finish_off_cpu();
-        assert_eq!(
-            woken(&state),
-            [
-                (1, 100, 300, ThreadState::Blocked, Some((250, 0))),
-                (2, 100, 400, ThreadState::Unknown, None),
-                (3, 100, 1_000, ThreadState::Blocked, Some((500, 1))),
-                (4, 100, 1_000, ThreadState::Unknown, None),
-            ]
-        );
-    }
-
-    #[test]
-    fn cuts_an_interrupts_stack_where_the_kernel_entered_it() {
-        let mut state = State::new(127);
-        state.interrupt_entries = vec![(0x3000, 0x3100)];
-        // The entry returns to what the interrupt interrupted.
-        let frames = [0x1000, 0x2010, 0x3010, 0x4010].map(|address| (address, None));
-        let header = woken_by(15, None, 4);
-        state.wakeup(&header, &wakeup_of(3, None), frames.into_iter(), None);
-        let addresses: Vec<u64> = waker_stack(&state).iter().map(|f| f.address).collect();
-        assert_eq!(addresses, [0x1000, 0x2010, 0x3010]);
-    }
-
-    #[test]
-    fn counts_wakers_stacks_cut_at_the_limit() {
-        let mut state = State::new(4);
-        state.interrupt_entries = vec![(0x3000, 0x3100)];
-        state.wake_functions = vec![(0x2000, 0x2100)];
-        // Dropping the frame before the function leaves it short of the limit.
-        let frames = [0x1000, 0x2010, 0x4010, 0x4020].map(|address| (address, None));
-        let header = woken_by(15, Some(9), 4);
-        state.wakeup(&header, &wakeup_of(3, Some(9)), frames.into_iter(), None);
-        assert_eq!(state.ebpf_at_limit, 1);
-        // It ended at the interrupt's entry, past which the rest did not count.
-        let frames = [0x2010, 0x3010, 0x4010, 0x4020].map(|address| (address, None));
-        let header = woken_by(16, None, 4);
-        state.wakeup(&header, &wakeup_of(3, None), frames.into_iter(), None);
-        assert_eq!(state.ebpf_at_limit, 1);
-    }
-
-    #[test]
-    fn takes_softirq_functions_for_entries() {
-        for name in [
-            "handle_softirqs",
-            "__do_softirq",
-            "asm_sysvec_apic_timer_interrupt",
-        ] {
-            assert!(interrupt_entry(name), "{name}");
-        }
-        for name in ["__local_bh_enable_ip", "do_softirq", "irq_exit_rcu"] {
-            assert!(!interrupt_entry(name), "{name}");
-        }
-    }
-
-    #[test]
-    fn starts_a_wakers_stack_where_the_kernel_reports_the_wakeup() {
-        let mut state = State::new(127);
-        state.wake_functions = vec![(0x2000, 0x2100)];
-        // A `__traceiter_*` frame, the function, its caller and a user frame.
-        let frames = [0x1000, 0x2010, 0x3010, 0x7000].map(|address| (address, None));
-        let mut header = woken_by(15, Some(9), 3);
-        header.user_frames = 1;
-        state.wakeup(&header, &wakeup_of(3, Some(9)), frames.into_iter(), None);
-        let stack = waker_stack(&state);
-        let addresses: Vec<u64> = stack.iter().map(|f| f.address).collect();
-        assert_eq!(addresses, [0x2010, 0x3010, 0x7000]);
-        let kernel: Vec<bool> = stack.iter().map(|f| f.origin == Origin::Kernel).collect();
-        assert_eq!(kernel, [true, true, false]);
-    }
-
-    #[test]
-    fn drops_waits_a_thread_was_seen_on_cpu_during() {
-        let mut state = State::new(127);
-        state.switch_out(1, 2, 10, TaskWasPreempted::No);
-        // Sampled right as it went off CPU.
-        state.seen_on_cpu(1, 2, 10);
-        state.switch_in(1, 2, 20);
-        // Its switch back in was lost.
-        state.switch_out(1, 2, 30, TaskWasPreempted::No);
-        state.seen_on_cpu(1, 2, 35);
-        state.switch_in(1, 2, 40);
-        // Its switch back in was lost, and so was its next switch out.
-        state.switch_out(1, 2, 45, TaskWasPreempted::No);
-        state.switch_stack(1, 2, 50, 0);
-        state.switch_in(1, 2, 55);
-        state.switch_out(1, 2, 60, TaskWasPreempted::Yes);
-        state.seen_on_cpu(1, 2, 65);
-        state.end_ns = Some(70);
-        state.finish_off_cpu();
-
-        let intervals: Vec<_> = state
-            .off_cpu
-            .iter()
-            .map(|i| (i.start_ns, i.end_ns))
-            .collect();
-        assert_eq!(intervals, [(10, 20)]);
-    }
-
-    #[test]
-    fn drops_waits_of_an_earlier_thread_with_the_same_id() {
-        let mut state = State::new(127);
-        // Thread 5 lost its switch back in and its exit.
-        state.fork(5, 5, Some((1, 1)), Some(10));
-        state.switch_out(5, 5, 20, TaskWasPreempted::No);
-        // Thread 6 lost its switch out and its exit.
-        state.fork(5, 6, Some((1, 1)), Some(10));
-        state.switch_stack(5, 6, 30, 0);
-        state.fork(5, 5, Some((1, 1)), Some(1_000));
-        state.switch_in(5, 5, 1_001);
-        // Its first switch in and the stack of its switch out were lost.
-        state.fork(5, 6, Some((1, 1)), Some(1_000));
-        state.switch_out(5, 6, 1_010, TaskWasPreempted::Yes);
-        state.switch_in(5, 6, 1_020);
-        state.finish_off_cpu();
-
-        let intervals: Vec<_> = state
-            .off_cpu
-            .iter()
-            .map(|i| (i.tid, i.start_ns, i.end_ns, i.stack))
-            .collect();
-        assert_eq!(intervals, [(6, 1_010, 1_020, None)]);
-    }
-
-    #[test]
     fn keeps_every_lifetime_of_a_reused_thread_id() {
         let mut state = State::new(127);
-        state.fork(5, 5, Some((1, 1)), Some(10));
-        state.thread(5, 5).end_ns = Some(20);
-        state.fork(5, 5, Some((1, 1)), Some(30));
+        state.fork(ids(5, 5), Some(ids(1, 1)), Some(10));
+        state.thread(ids(5, 5)).end_ns = Some(20);
+        state.fork(ids(5, 5), Some(ids(1, 1)), Some(30));
         let threads = state.take_threads();
         let lifetimes: Vec<_> = threads.iter().map(|t| (t.start_ns, t.end_ns)).collect();
         assert_eq!(lifetimes, [(Some(10), Some(20)), (Some(30), None)]);
@@ -3144,10 +1551,10 @@ mod tests {
     #[test]
     fn forked_children_inherit_the_parent_name() {
         let mut state = State::new(127);
-        state.comm(1, 1, "server".into(), true, Some(5));
-        state.fork(2, 2, Some((1, 1)), Some(10));
-        state.fork(2, 3, Some((2, 2)), Some(11));
-        state.comm(2, 3, "worker".into(), false, Some(12));
+        state.comm(ids(1, 1), "server".into(), true, Some(5));
+        state.fork(ids(2, 2), Some(ids(1, 1)), Some(10));
+        state.fork(ids(2, 3), Some(ids(2, 2)), Some(11));
+        state.comm(ids(2, 3), "worker".into(), false, Some(12));
 
         let names: Vec<_> = state
             .thread_names
@@ -3163,7 +1570,7 @@ mod tests {
                 (3, Some(12), "worker"),
             ]
         );
-        let child = &state.threads[&(2, 3)];
+        let child = &state.threads[&ids(2, 3)];
         assert_eq!((child.parent_pid, child.parent_tid), (Some(2), Some(2)));
     }
 

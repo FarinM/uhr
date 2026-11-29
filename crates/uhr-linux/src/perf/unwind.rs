@@ -19,7 +19,7 @@ type Data = Arc<[u8]>;
 /// x86-64 Linux maps files in 4 KiB pages.
 const PAGE: u64 = 4096;
 
-/// User stacks from the stack copy perf takes with each sample, unwound
+/// User stacks from the copy of the stack taken with each sample, unwound
 /// with the unwind tables of the mapped files. Where a file has none, as
 /// for JIT code, framehop falls back to frame pointers.
 pub(super) struct Unwinding {
@@ -72,10 +72,17 @@ pub(super) struct UserCopy<'a> {
     pub(super) full: bool,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct UserFrame {
+    pub(super) address: u64,
+    pub(super) return_address: bool,
+    /// Where the frame ends on the stack, if unwinding got past it.
+    pub(super) end: Option<u64>,
+}
+
 pub(super) struct UserStack {
-    /// Leaf first, whether each is a return address, and where its frame
-    /// ends on the stack, if unwinding got past it.
-    pub(super) frames: Vec<(u64, bool, Option<u64>)>,
+    /// Leaf first.
+    pub(super) frames: Vec<UserFrame>,
     /// Unwinding stopped at the end of the stack copy, so outer callers are
     /// missing.
     pub(super) cut: bool,
@@ -112,8 +119,13 @@ impl Unwinding {
         } = *copy;
         // The x86-64 unwinder would read a 32-bit stack as 8-byte words.
         if compat {
+            let leaf = UserFrame {
+                address: ip,
+                return_address: false,
+                end: None,
+            };
             return UserStack {
-                frames: [(ip, false, None)].into_iter().take(max_frames).collect(),
+                frames: [leaf].into_iter().take(max_frames).collect(),
                 cut: false,
                 not_unwound: true,
             };
@@ -153,9 +165,11 @@ impl Unwinding {
                     .unwind_frame(frame, &mut regs, &mut self.cache, &mut read_stack);
             // Unwound, the stack pointer is the caller's: where the frame
             // ends.
-            let frame_end = matches!(caller, Ok(Some(_))).then(|| regs.sp());
-            let return_address = matches!(frame, FrameAddress::ReturnAddress(_));
-            frames.push((frame.address(), return_address, frame_end));
+            frames.push(UserFrame {
+                address: frame.address(),
+                return_address: matches!(frame, FrameAddress::ReturnAddress(_)),
+                end: matches!(caller, Ok(Some(_))).then(|| regs.sp()),
+            });
             match caller {
                 Ok(Some(address)) => match FrameAddress::from_return_address(address) {
                     Some(next) => frame = next,
@@ -580,7 +594,12 @@ mod tests {
                 full,
             };
             let user = Unwinding::new().unwind(&copy, 1, &[], &[], 10);
-            assert_eq!(user.frames, [(0x1000, false, None)]);
+            let leaf = UserFrame {
+                address: 0x1000,
+                return_address: false,
+                end: None,
+            };
+            assert_eq!(user.frames, [leaf]);
             assert_eq!(user.cut, full);
         }
     }
