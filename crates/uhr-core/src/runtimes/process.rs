@@ -427,8 +427,10 @@ fn returns_its_argument(
         // BTI, then `ldr x0, [x0, #8]`, `ret`.
         object::Architecture::Aarch64 => {
             let words: Vec<u32> = code
-                .chunks_exact(4)
-                .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
+                .as_chunks()
+                .0
+                .iter()
+                .map(|&word| u32::from_le_bytes(word))
                 .collect();
             let words = match words.first() {
                 Some(0xd503_245f | 0xd503_201f) => &words[1..],

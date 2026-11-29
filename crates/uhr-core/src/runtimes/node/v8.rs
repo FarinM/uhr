@@ -519,8 +519,10 @@ impl V8 {
                 true => units.extend(bytes.iter().map(|&b| u16::from(b))),
                 false => units.extend(
                     bytes
-                        .chunks_exact(2)
-                        .map(|unit| u16::from_ne_bytes([unit[0], unit[1]])),
+                        .as_chunks()
+                        .0
+                        .iter()
+                        .map(|&unit| u16::from_ne_bytes(unit)),
                 ),
             }
         }
@@ -635,8 +637,10 @@ impl V8 {
                 8 * length.min(MAX_LINES),
             )?;
             let ends: Vec<u32> = bytes
-                .chunks_exact(8)
-                .filter_map(|word| self.smi(u64::from_ne_bytes(word.try_into().unwrap())))
+                .as_chunks()
+                .0
+                .iter()
+                .filter_map(|&word| self.smi(u64::from_ne_bytes(word)))
                 .map(|end| end.max(0) as u32)
                 .collect();
             // Past the ends read, which line a position is on is not known.

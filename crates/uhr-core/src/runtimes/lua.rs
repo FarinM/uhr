@@ -244,7 +244,9 @@ impl Interpreter for PucLua {
                 (absolute * ABSOLUTE_LINE_SIZE) as usize,
             )?;
             let mut absolute = absolute
-                .chunks_exact(ABSOLUTE_LINE_SIZE as usize)
+                .as_chunks::<{ ABSOLUTE_LINE_SIZE as usize }>()
+                .0
+                .iter()
                 .map(|entry| u32::from_ne_bytes(entry[4..8].try_into().unwrap()));
             let mut line = i64::from(first_line);
             for (i, &delta) in deltas.iter().enumerate() {

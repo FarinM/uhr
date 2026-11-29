@@ -229,7 +229,8 @@ impl Interpreter for ZendEngine {
                 opcodes,
                 (ops * OP_SIZE) as usize,
             )?;
-            for (i, op) in code.chunks_exact(OP_SIZE as usize).enumerate() {
+            let ops = code.as_chunks::<{ OP_SIZE as usize }>().0;
+            for (i, op) in ops.iter().enumerate() {
                 let line = u32::from_ne_bytes(op[OP_LINE..OP_LINE + 4].try_into().unwrap());
                 let at = opcodes + OP_SIZE * i as u64;
                 lines.push((at..at + OP_SIZE, line));

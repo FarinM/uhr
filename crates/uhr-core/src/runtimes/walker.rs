@@ -414,8 +414,10 @@ mod tests {
             .chunks_exact(walked.record_bytes)
             .map(|record| {
                 let words: Vec<u64> = record
-                    .chunks_exact(8)
-                    .map(|w| u64::from_ne_bytes(w.try_into().unwrap()))
+                    .as_chunks()
+                    .0
+                    .iter()
+                    .map(|&word| u64::from_ne_bytes(word))
                     .collect();
                 (words[0], words[1..].to_vec())
             })

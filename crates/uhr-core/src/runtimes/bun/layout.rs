@@ -496,8 +496,10 @@ fn string_at(
     let bytes = memory.bytes(chars, 2 * length)?;
     Some(text::utf16(
         bytes
-            .chunks_exact(2)
-            .map(|unit| u16::from_ne_bytes([unit[0], unit[1]])),
+            .as_chunks()
+            .0
+            .iter()
+            .map(|&unit| u16::from_ne_bytes(unit)),
     ))
 }
 
@@ -544,7 +546,8 @@ impl Stack {
                 stack.add(at, &chunk, &range);
             } else {
                 // A chunk can reach past the end of the stack.
-                for (i, page) in chunk.chunks_exact_mut(PAGE as usize).enumerate() {
+                let pages = chunk.as_chunks_mut::<{ PAGE as usize }>().0;
+                for (i, page) in pages.iter_mut().enumerate() {
                     let page_at = at + i as u64 * PAGE;
                     if probe.memory().read(page_at, page).is_ok() {
                         stack.add(page_at, page, &range);
@@ -557,8 +560,8 @@ impl Stack {
     }
 
     fn add(&mut self, at: u64, bytes: &[u8], range: &Range<u64>) {
-        for (i, word) in bytes.chunks_exact(8).enumerate() {
-            let word = u64::from_ne_bytes(word.try_into().expect("eight bytes"));
+        for (i, &word) in bytes.as_chunks().0.iter().enumerate() {
+            let word = u64::from_ne_bytes(word);
             let address = at + i as u64 * 8;
             if range.contains(&address) {
                 self.words.insert(address, word);

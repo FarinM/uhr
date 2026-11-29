@@ -147,7 +147,7 @@ impl ImageInfos {
         let mut entries = vec![0; count as usize * ENTRY_SIZE];
         memory.read(array, &mut entries)?;
         let mut images = Vec::with_capacity(count as usize + 1);
-        for entry in entries.chunks_exact(ENTRY_SIZE) {
+        for entry in entries.as_chunks::<ENTRY_SIZE>().0 {
             let address = u64::from_ne_bytes(entry[..8].try_into().unwrap());
             let path = u64::from_ne_bytes(entry[8..16].try_into().unwrap());
             if address == 0 {

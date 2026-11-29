@@ -305,8 +305,10 @@ fn interpreter(probe: &dyn Process, ran: &Mapping, build_id: &[u8]) -> Option<Ra
         .inspect_err(|error| debug!(%error, "reading the table of Bun's opcodes"))
         .ok()?;
     let starts: Vec<u64> = words
-        .chunks_exact(8)
-        .map(|word| u64::from_ne_bytes(word.try_into().expect("eight bytes")))
+        .as_chunks()
+        .0
+        .iter()
+        .map(|&word| u64::from_ne_bytes(word))
         .filter(|&start| start != 0)
         .collect();
     let code: Vec<Range<u64>> = probe
@@ -430,8 +432,10 @@ impl JavaScriptCore {
         }
         let bytes = bytes_at(memory, what, chars, 2 * length as usize)?;
         let units = bytes
-            .chunks_exact(2)
-            .map(|unit| u16::from_ne_bytes([unit[0], unit[1]]));
+            .as_chunks()
+            .0
+            .iter()
+            .map(|&unit| u16::from_ne_bytes(unit));
         Ok(text::utf16(units))
     }
 
