@@ -15,7 +15,7 @@ use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
 use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
 
-use crate::launch::Process;
+use crate::procfs;
 
 use uhr_core::perf_map::PerfMap;
 use uhr_core::runtimes::jit_code;
@@ -39,7 +39,7 @@ impl Owners {
     /// one it runs as now, if it still runs.
     pub(crate) fn of(&self, pid: u32, started_as: u32) -> Vec<u32> {
         let seen = self.0.get(&pid).into_iter().flatten().copied();
-        let now = Process::file_owner(pid).ok();
+        let now = procfs::file_owner(pid).ok();
         iter::once(started_as).chain(seen).chain(now).collect()
     }
 }
@@ -54,7 +54,9 @@ pub(crate) struct Watch {
 impl Watch {
     pub(crate) fn stop(self) -> Owners {
         drop(self.stop);
-        self.thread.join().unwrap_or_default()
+        self.thread
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     }
 }
 
@@ -80,7 +82,7 @@ pub(crate) fn watch(dir: &Path) -> io::Result<Watch> {
                     let Some(pid) = event.file_name().and_then(map_pid) else {
                         continue;
                     };
-                    if let Ok(user) = Process::file_owner(pid) {
+                    if let Ok(user) = procfs::file_owner(pid) {
                         owners.0.entry(pid).or_default().insert(user);
                     }
                 }

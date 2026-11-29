@@ -3,6 +3,7 @@
 #![cfg(target_os = "linux")]
 
 mod btf;
+pub mod clock;
 pub mod doctor;
 pub mod ebpf;
 mod interpreters;

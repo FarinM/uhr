@@ -393,7 +393,10 @@ impl State {
             interpreters,
             records,
         } = walked;
-        let program = (header.tgid, header.exec);
+        let program = stacks::Program {
+            pid: header.tgid,
+            exec: header.exec,
+        };
         let (at, first) = interpreters.of(program, header.time_ns);
         let Some(of) = at.or(first) else {
             return;

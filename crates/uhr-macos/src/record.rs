@@ -23,7 +23,7 @@ use uhr_core::recording::{
     Manifest, Mapping, MemoryReading, MissingSignal, Origin, Platform, Recording, Sampling, Signal,
     StackCoverage, Stream, StreamCoverage, Thread, ThreadName, Unwinding, WallClock,
 };
-use uhr_core::runtimes::stacks::Interpreters;
+use uhr_core::runtimes::stacks::{Interpreters, Program};
 use uhr_core::symbols;
 
 use crate::held::{Chunks, Held};
@@ -655,7 +655,7 @@ impl Process {
             unwinder: Unwinder::new(),
             chunks: Chunks::default(),
             syscalls: HashMap::new(),
-            runtime: Runtime::new((pid, exec)),
+            runtime: Runtime::new(Program { pid, exec }),
             threads: HashMap::new(),
             unnumbered: HashMap::new(),
             memory_due: Instant::now(),

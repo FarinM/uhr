@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{self, BufReader, Read};
 use std::path::Path;
 use std::process::{ChildStderr, Command, ExitStatus, Stdio};
 
@@ -9,8 +9,35 @@ use uhr_core::error::with_causes;
 
 use crate::ebpf;
 use crate::kallsyms;
-use crate::launch::Held;
+use crate::launch::{self, Held};
 use crate::perf::{Perf, RecordOptions, Sampler, Target, Unwind, finished, is_dummy, perf_args};
+
+/// Why a check could not tell what this host can do.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("cannot run perf")]
+    Perf(#[source] io::Error),
+    #[error("perf --version failed ({status}): {output}")]
+    Version { status: ExitStatus, output: String },
+    #[error("creating perf probe directory")]
+    ProbeDirectory(#[source] io::Error),
+    #[error("starting `true`")]
+    Start(#[source] launch::Error),
+    #[error("running `true`")]
+    Run(#[source] launch::Error),
+    #[error("cannot run perf recording probe")]
+    Probe(#[source] io::Error),
+    #[error("perf recording probe failed ({status}): {stderr}")]
+    ProbeFailed { status: ExitStatus, stderr: String },
+    #[error("waiting for the perf recording probe")]
+    ProbeWait(#[source] io::Error),
+    #[error("opening perf probe")]
+    ProbeData(#[source] io::Error),
+    #[error("reading perf probe")]
+    ProbeRead(#[source] linux_perf_data::Error),
+    #[error("perf probe did not record the requested events")]
+    ProbeEvents,
+}
 
 /// What recording needs on this host.
 pub fn check() -> Report {
@@ -109,19 +136,19 @@ pub fn check_dwarf_unwinding() -> Check {
                 .into(),
             fix: Some("Use a perf built with zstd, or record with frame pointers.".into()),
         },
-        Err(detail) => Check {
+        Err(error) => Check {
             status: Status::Limited,
-            detail,
+            detail: with_causes(&error),
             fix: None,
         },
     }
 }
 
-fn perf_has_zstd() -> Result<bool, String> {
+fn perf_has_zstd() -> Result<bool, Error> {
     let output = Command::new("perf")
         .args(["version", "--build-options"])
         .output()
-        .map_err(|e| format!("cannot run perf: {e}"))?;
+        .map_err(Error::Perf)?;
     let options = String::from_utf8_lossy(&output.stdout);
     Ok(options.lines().any(|line| {
         let line = line.trim_start();
@@ -131,11 +158,11 @@ fn perf_has_zstd() -> Result<bool, String> {
 
 /// Runs `perf --version`, which also catches the Debian and Ubuntu wrapper
 /// that exists but has no perf build for the running kernel.
-pub fn perf_version() -> Result<String, String> {
+pub fn perf_version() -> Result<String, Error> {
     let output = Command::new("perf")
         .arg("--version")
         .output()
-        .map_err(|e| format!("cannot run perf: {e}"))?;
+        .map_err(Error::Perf)?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -143,11 +170,10 @@ pub fn perf_version() -> Result<String, String> {
             .lines()
             .chain(stdout.lines())
             .find(|l| !l.trim().is_empty());
-        return Err(format!(
-            "perf --version failed ({}): {}",
-            output.status,
-            first.unwrap_or("no output")
-        ));
+        return Err(Error::Version {
+            status: output.status,
+            output: first.unwrap_or("no output").to_owned(),
+        });
     }
     let version = stdout.trim().trim_start_matches("perf version ").to_owned();
     Ok(version)
@@ -164,9 +190,9 @@ fn check_perf_binary() -> Check {
             detail: format!("perf {version}"),
             fix: None,
         },
-        Err(detail) => Check {
+        Err(error) => Check {
             status: Status::Blocked,
-            detail,
+            detail: with_causes(&error),
             fix: Some(INSTALL_PERF.into()),
         },
     }
@@ -176,19 +202,19 @@ fn check_perf_binary() -> Check {
 /// give perf different permissions from this process.
 fn check_recording() -> Check {
     match probe_recording(Path::new("perf")) {
-        Ok(false) => Check {
+        Ok(Probed::KernelToo) => Check {
             status: Status::Ok,
             detail: "perf can record user and kernel CPU samples and stacks, and off-CPU time and stacks".into(),
             fix: None,
         },
-        Ok(true) => Check {
+        Ok(Probed::UserOnly) => Check {
             status: Status::Limited,
             detail: "perf can record user CPU samples and stacks, and off-CPU time; kernel CPU samples and stacks, and off-CPU stacks, are excluded".into(),
             fix: Some("Allow kernel sampling through the perf executable's capabilities or the host's perf_event_paranoid setting.".into()),
         },
-        Err(detail) => Check {
+        Err(error) => Check {
             status: Status::Blocked,
-            detail,
+            detail: with_causes(&error),
             fix: Some("Check perf's diagnostic above. For permission errors, configure access for the perf executable; container restrictions and perf_event_paranoid can also block it.".into()),
         },
     }
@@ -248,10 +274,20 @@ fn hidden_fix(kptr_restrict: Option<i32>, perf_event_paranoid: Option<i32>) -> S
     }
 }
 
+/// What perf sampled when asked as `uhr record` asks it.
+#[derive(Debug, PartialEq, Eq)]
+enum Probed {
+    /// The kernel's code too.
+    KernelToo,
+    /// User code only: perf leaves the kernel out where the host does not
+    /// let it sample there.
+    UserOnly,
+}
+
 /// Records `true` the way `uhr record` records a target: held, with perf
 /// attached and sampling before it runs.
-fn probe_recording(perf: &Path) -> Result<bool, String> {
-    let dir = tempfile::tempdir().map_err(|e| format!("creating perf probe directory: {e}"))?;
+fn probe_recording(perf: &Path) -> Result<Probed, Error> {
+    let dir = tempfile::tempdir().map_err(Error::ProbeDirectory)?;
     let data = dir.path().join("perf.data");
     let options = RecordOptions {
         target: Target::Launch(vec!["true".into()]),
@@ -266,7 +302,7 @@ fn probe_recording(perf: &Path) -> Result<bool, String> {
         page_faults: false,
         sampler: Some(Sampler::Perf),
     };
-    let held = Held::spawn(&["true".into()], &[]).map_err(|e| format!("starting `true`: {e}"))?;
+    let held = Held::spawn(&["true".into()], &[]).map_err(Error::Start)?;
     let mut args = perf_args(&data, &options, true, None);
     // Permission errors from perf are suppressed by --quiet.
     args.retain(|arg| arg != "--quiet");
@@ -275,33 +311,32 @@ fn probe_recording(perf: &Path) -> Result<bool, String> {
         held.pid().to_string().into(),
         "--delay=-1".into(),
     ]);
-    let mut probe = Perf::attach(perf, args, Stdio::piped())
-        .map_err(|e| format!("cannot run perf recording probe: {e}"))?;
+    let mut probe = Perf::attach(perf, args, Stdio::piped()).map_err(Error::Probe)?;
     let mut stderr = probe.child.stderr.take();
     let failed = |status: ExitStatus, stderr: &mut Option<ChildStderr>| {
         let mut text = String::new();
         if let Some(stderr) = stderr {
             let _ = stderr.read_to_string(&mut text);
         }
-        format!("perf recording probe failed ({status}): {}", text.trim())
+        Error::ProbeFailed {
+            status,
+            stderr: text.trim().to_owned(),
+        }
     };
     match probe.enable() {
         Ok(None) => {}
         Ok(Some(status)) => return Err(failed(status, &mut stderr)),
-        Err(e) => return Err(format!("waiting for the perf recording probe: {e}")),
+        Err(error) => return Err(Error::ProbeWait(error)),
     }
-    let mut target = held.release().map_err(|e| format!("running `true`: {e}"))?;
+    let mut target = held.release().map_err(Error::Run)?;
     let _ = target.child.wait();
     probe.stop();
-    let status = probe
-        .wait()
-        .map_err(|e| format!("waiting for the perf recording probe: {e}"))?;
+    let status = probe.wait().map_err(Error::ProbeWait)?;
     if !finished(status) {
         return Err(failed(status, &mut stderr));
     }
-    let file = File::open(&data).map_err(|e| format!("opening perf probe: {e}"))?;
-    let reader = PerfFileReader::parse_file(BufReader::new(file))
-        .map_err(|e| format!("reading perf probe: {e}"))?;
+    let file = File::open(&data).map_err(Error::ProbeData)?;
+    let reader = PerfFileReader::parse_file(BufReader::new(file)).map_err(Error::ProbeRead)?;
     // The CPU clock and the context switches. The dummy event that tracks
     // the target while sampling is off never samples the kernel.
     let events: Vec<_> = reader
@@ -311,11 +346,15 @@ fn probe_recording(perf: &Path) -> Result<bool, String> {
         .filter(|e| !is_dummy(e.attributes()))
         .collect();
     if events.len() != 2 {
-        return Err("perf probe did not record the requested events".into());
+        return Err(Error::ProbeEvents);
     }
-    Ok(events
+    let kernel_excluded = events
         .iter()
-        .any(|e| e.attributes().flags.contains(AttrFlags::EXCLUDE_KERNEL)))
+        .any(|e| e.attributes().flags.contains(AttrFlags::EXCLUDE_KERNEL));
+    Ok(match kernel_excluded {
+        true => Probed::UserOnly,
+        false => Probed::KernelToo,
+    })
 }
 
 #[cfg(test)]
@@ -355,7 +394,7 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&perf, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let error = probe_recording(&perf).unwrap_err();
+        let error = probe_recording(&perf).unwrap_err().to_string();
         assert!(
             error.contains("perf_event_open blocked by container"),
             "{error}"

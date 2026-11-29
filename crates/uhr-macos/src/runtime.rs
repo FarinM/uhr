@@ -255,7 +255,7 @@ impl Runtime {
         let (&State::Looking { samples, .. }, Some(first)) = (&self.state, mappings.first()) else {
             return;
         };
-        let (pid, _) = self.program;
+        let pid = self.program.pid;
         let process = Live {
             pid,
             task,
@@ -341,7 +341,7 @@ impl Runtime {
             walked.record_bytes,
             walked.awaited,
         );
-        let pid = self.program.0;
+        let pid = self.program.pid;
         for address in addresses {
             let before = self.code.get(&address);
             if let Some(read) = ReadCode::again(&**interpreter, memory, pid, address, before) {

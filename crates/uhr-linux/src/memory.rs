@@ -11,11 +11,11 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rustix::io::Errno;
-use rustix::time::{ClockId, clock_gettime};
+use rustix::time::ClockId;
 
 use uhr_core::recording::{MemoryReading, RegionKind, RegionMemory};
 
-use crate::launch::monotonic_ns;
+use crate::clock::{self, monotonic_ns};
 use crate::procfs;
 
 /// Often enough to show how memory grows, and cheap: the kernel keeps the
@@ -93,14 +93,22 @@ pub(crate) struct Read {
 pub(crate) struct Naming {
     pub(crate) time_ns: u64,
     pub(crate) pid: u32,
-    /// The start, end and name of each named since.
-    pub(crate) named: Vec<(u64, u64, String)>,
+    /// Each named since.
+    pub(crate) named: Vec<NamedRegion>,
     /// The starts of those no longer named so.
     pub(crate) gone: Vec<u64>,
     /// The start and end of each region with no name where one was named
     /// at the reading before. At the first, of each, as a forked process
     /// can take away names it had from its parent.
     pub(crate) unnamed: Vec<(u64, u64)>,
+}
+
+/// A region of its memory that a process gave a name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NamedRegion {
+    pub(crate) start: u64,
+    pub(crate) end: u64,
+    pub(crate) name: String,
 }
 
 /// Reads the memory of a process and the processes it starts, from `begin`
@@ -172,12 +180,11 @@ impl Reader {
             }
             // So the last reading is from when the capture ended.
             processes.read(&mut readings);
-            let cpu = clock_gettime(ClockId::ThreadCPUTime);
             Read {
                 readings,
                 region_memory: processes.region_memory,
                 naming: processes.naming,
-                cpu_ns: cpu.tv_sec as u64 * 1_000_000_000 + cpu.tv_nsec as u64,
+                cpu_ns: clock::read_ns(ClockId::ThreadCPUTime),
                 unreadable: processes.unreadable,
                 no_regions: processes.no_regions,
                 unchecked: processes.unchecked,
@@ -325,7 +332,11 @@ impl Processes {
                 named: named
                     .iter()
                     .filter(|&(start, is)| before.get(start) != Some(is))
-                    .map(|(&start, (end, name))| (start, *end, name.clone()))
+                    .map(|(&start, (end, name))| NamedRegion {
+                        start,
+                        end: *end,
+                        name: name.clone(),
+                    })
                     .collect(),
                 gone,
                 unnamed,
@@ -500,8 +511,7 @@ fn last_pid() -> io::Result<u32> {
 /// Now, in the clock ticks since boot that `/proc/<pid>/stat` gives start
 /// times in.
 fn boot_ticks() -> u64 {
-    let now = clock_gettime(ClockId::Boottime);
-    let ns = now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64;
+    let ns = clock::read_ns(ClockId::Boottime);
     ns / (1_000_000_000 / rustix::param::clock_ticks_per_second())
 }
 
@@ -877,7 +887,11 @@ mod tests {
                 pid: 7,
                 named: named
                     .iter()
-                    .map(|&(start, end, name)| (start, end, name.to_owned()))
+                    .map(|&(start, end, name)| NamedRegion {
+                        start,
+                        end,
+                        name: name.to_owned(),
+                    })
                     .collect(),
                 gone: gone.to_vec(),
                 unnamed: unnamed.to_vec(),

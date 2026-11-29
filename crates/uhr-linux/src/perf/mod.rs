@@ -23,13 +23,15 @@ use rustix::process::{Pid, Signal, geteuid, kill_process, set_parent_process_dea
 pub use syscalls::Sysno;
 use tracing::{debug, info, warn};
 
+use crate::clock::{clock_reading, monotonic_ns};
 use crate::doctor;
 use crate::ebpf::{self, Programs};
 use crate::interpreters::Interpreters;
 use crate::kallsyms::Kallsyms;
-use crate::launch::{self, Held, Process, clock_reading, monotonic_ns};
+use crate::launch::{self, Held, Process};
 use crate::memory;
 use crate::perf_map;
+use crate::procfs;
 use crate::runtimes;
 use uhr_core::doctor::Status;
 use uhr_core::error::with_causes;
@@ -181,8 +183,8 @@ pub fn record(options: &RecordOptions, interrupts: &Interrupts, out: &Path) -> R
     // A perf map older than this, or than an attached process, belongs to
     // an earlier process with its pid.
     let since = SystemTime::now();
-    let perf_version = doctor::perf_version().map_err(|detail| Error::Blocked {
-        detail,
+    let perf_version = doctor::perf_version().map_err(|error| Error::Blocked {
+        detail: with_causes(&error),
         fix: Some(doctor::INSTALL_PERF.into()),
     })?;
     if options.sampler == Some(Sampler::Ebpf) && !ebpf::CAN_SAMPLE {
@@ -211,8 +213,8 @@ pub fn record(options: &RecordOptions, interrupts: &Interrupts, out: &Path) -> R
         &Target::Attach { pid, duration } => {
             let process = Process::open(pid).map_err(|e| no_process(pid, e))?;
             let command = command_line(pid, &process)?;
-            let started = Process::started(pid).map_err(|e| no_process(pid, e))?;
-            let owner = Process::file_owner(pid).map_err(|e| no_process(pid, e))?;
+            let started = procfs::started(pid).map_err(|e| no_process(pid, e))?;
+            let owner = procfs::file_owner(pid).map_err(|e| no_process(pid, e))?;
             let ready = Ready::Attach {
                 pid,
                 duration,
@@ -561,9 +563,9 @@ fn add_ebpf(
             .map(String::from),
         );
         lost_events += samples.dropped;
-        let mut unsupported: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut unsupported: BTreeMap<String, usize> = BTreeMap::new();
         for reason in samples.interpreters.unsupported.values() {
-            *unsupported.entry(reason).or_default() += 1;
+            *unsupported.entry(with_causes(reason)).or_default() += 1;
         }
         known_biases.extend(unsupported.into_iter().map(|(reason, processes)| {
             format!(
@@ -659,34 +661,37 @@ fn add_ebpf(
         }
         lost_events += counted.lost;
     }
-    if found.samples.is_some() && !found.tells_guests {
-        known_biases.push(
-            "Time a thread runs a virtual machine's guest counts as kernel time in the code that \
-             entered it: without the kernel's BTF, uhr's eBPF programs can't tell it apart."
-                .to_owned(),
-        );
-    }
-    if found.late_cpus > 0 {
-        known_biases.push(format!(
-            "{} CPUs came online during the capture, and each went unsampled for up to {} ms.",
-            found.late_cpus,
-            POLL.as_millis()
-        ));
-    }
-    if found.restarted_cpus > 0 {
-        known_biases.push(format!(
-            "{} CPUs went offline and back during the capture, as across a suspend, and went \
-             unsampled for up to {} ms in all, until uhr started their sampling again.",
-            found.restarted_cpus,
-            found.unsampled_ns / 1_000_000
-        ));
-    }
-    if found.unsampled_cpus > 0 {
-        known_biases.push(format!(
-            "{} CPUs came online during the capture, and uhr's eBPF programs could not sample \
-             them.",
-            found.unsampled_cpus
-        ));
+    if let Some(samples) = &found.samples {
+        if !samples.tells_guests {
+            known_biases.push(
+                "Time a thread runs a virtual machine's guest counts as kernel time in the code \
+                 that entered it: without the kernel's BTF, uhr's eBPF programs can't tell it \
+                 apart."
+                    .to_owned(),
+            );
+        }
+        if samples.late_cpus > 0 {
+            known_biases.push(format!(
+                "{} CPUs came online during the capture, and each went unsampled for up to {} ms.",
+                samples.late_cpus,
+                POLL.as_millis()
+            ));
+        }
+        if samples.restarted_cpus > 0 {
+            known_biases.push(format!(
+                "{} CPUs went offline and back during the capture, as across a suspend, and went \
+                 unsampled for up to {} ms in all, until uhr started their sampling again.",
+                samples.restarted_cpus,
+                samples.unsampled_ns / 1_000_000
+            ));
+        }
+        if samples.unsampled_cpus > 0 {
+            known_biases.push(format!(
+                "{} CPUs came online during the capture, and uhr's eBPF programs could not \
+                 sample them.",
+                samples.unsampled_cpus
+            ));
+        }
     }
     if found.let_go_late {
         known_biases.push(
@@ -714,7 +719,7 @@ fn add_ebpf(
         .iter()
         .any(|stream| stream.signals.contains(&recording::Signal::KernelStacks));
     let overhead_ns = recording
-        .in_programs(&found.programs)
+        .in_programs(&found.tags)
         .filter(|_| kernel_sampled || found.samples.is_some())
         .map(|own| {
             recording
@@ -736,7 +741,7 @@ fn add_ebpf(
     recording.manifest.streams.push(recording::Stream {
         id: "ebpf".into(),
         collector: Collector::Ebpf {
-            programs: found.programs,
+            programs: found.tags,
             sampling,
             page_faults,
             call_interval_ns: found

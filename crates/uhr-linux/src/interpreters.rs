@@ -10,20 +10,40 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 
-use aya::maps::{HashMap as BpfHashMap, MapData};
+use aya::maps::{HashMap as BpfHashMap, MapData, MapError};
 use rustix::io::Errno;
 use tracing::{debug, warn};
 use uhr_core::error::with_causes;
 use uhr_core::recording::Mapping;
-use uhr_core::runtimes::stacks::{ReadCode, code_addresses};
+use uhr_core::runtimes::stacks::{Program, ReadCode, code_addresses};
 use uhr_core::runtimes::{
     self, Child, Code, Frames, Interpreter, Memory, Probe, ProbeCommand, Prober, Process, States,
     Step, Thread,
 };
 use uhr_ebpf::{MAX_FRAME_CHECKS, MAX_NEXT, MAX_PATH, MAX_READS, MAX_WALKED_BYTES, ONE_LIST, walk};
 
-use crate::launch::monotonic_ns;
+use crate::clock::monotonic_ns;
 use crate::procfs;
+
+/// Why uhr reads the frames of no runtime a program runs. Each is written
+/// with its causes, as what the recording says of those programs.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum Unsupported {
+    #[error(transparent)]
+    Runtime(#[from] runtimes::Error),
+    #[error(
+        "uhr reads the frames {runtime} keeps on the native stack from the frame pointers its \
+         eBPF programs walk, which they do only on x86-64 and not with --unwind dwarf"
+    )]
+    NativeFrames { runtime: &'static str },
+    #[error("the frames of {runtime} {version} take more steps to walk than uhr's programs take")]
+    Steps {
+        runtime: &'static str,
+        version: String,
+    },
+    #[error("uhr's eBPF programs could not take its walk: {0}")]
+    Walk(MapError),
+}
 
 /// What a sample says of its process and interpreter frames.
 pub(crate) struct Walked {
@@ -42,24 +62,22 @@ pub(crate) struct Walked {
     pub(crate) awaited: u32,
 }
 
-/// A program a process ran: its pid, and how many times it had exec'd.
-pub(crate) type Program = (u32, u32);
-
 /// The interpreters found, and the code their frames ran.
 #[derive(Default)]
 pub(crate) struct Interpreters {
-    /// By program, each with when uhr told the programs to walk its frames.
-    /// Where uhr can't tell how many times a process exec'd, its programs
-    /// share an entry, and the latest interpreter found holds.
-    pub(crate) programs: Programs,
+    /// By program, each with when uhr told its eBPF programs to walk its
+    /// frames. Where uhr can't tell how many times a process exec'd, the
+    /// programs it ran share an entry, and the latest interpreter found
+    /// holds.
+    by_program: ByProgram,
     /// By program and address: a runtime frees code and puts other code
     /// at its address.
     code: HashMap<(Program, u64), ReadAt>,
     /// Programs that run a runtime uhr cannot read the frames of, and why.
-    pub(crate) unsupported: HashMap<Program, String>,
+    pub(crate) unsupported: HashMap<Program, Unsupported>,
 }
 
-type Programs = HashMap<Program, Vec<(u64, Box<dyn Interpreter>)>>;
+type ByProgram = HashMap<Program, Vec<(u64, Box<dyn Interpreter>)>>;
 
 /// What uhr read of the code at one address of a program.
 #[derive(Default)]
@@ -98,7 +116,7 @@ impl Interpreters {
         program: Program,
         time_ns: u64,
     ) -> (Option<&dyn Interpreter>, Option<&dyn Interpreter>) {
-        interpreter_of(&self.programs, program, time_ns)
+        interpreter_of(&self.by_program, program, time_ns)
     }
 
     /// The code at `address` in `program` that a sample at `time_ns` ran,
@@ -111,11 +129,11 @@ impl Interpreters {
 }
 
 fn interpreter_of(
-    programs: &Programs,
+    by_program: &ByProgram,
     program: Program,
     time_ns: u64,
 ) -> (Option<&dyn Interpreter>, Option<&dyn Interpreter>) {
-    let Some(found) = programs.get(&program) else {
+    let Some(found) = by_program.get(&program) else {
         return (None, None);
     };
     let index = found.partition_point(|(since, _)| *since <= time_ns);
@@ -160,35 +178,43 @@ impl Finder {
     }
 }
 
+/// How far uhr is with the program a process runs.
 enum State {
-    /// Not found yet: looked for again once the process maps more code than
-    /// it had at the last look, `mapped`, as a runtime's library can be
-    /// mapped after the exec. And from `next_ns`, a while after each look,
-    /// for code mapped where the programs don't see it.
-    Looking {
-        mapped: Option<u32>,
-        next_ns: u64,
-        wait_ns: u64,
-    },
-    Walking {
-        since_ns: u64,
-        memory: FileMemory,
-        /// When uhr last told the programs where threads' states are.
-        threads_ns: Option<u64>,
-    },
+    Looking(Looking),
+    Walking(Walking),
     /// Walked from `since_ns` until its program ended. Its memory is not
     /// kept open: a target can start more processes than uhr may hold
     /// files.
-    Ended { since_ns: u64 },
+    Ended {
+        since_ns: u64,
+    },
     /// A runtime uhr cannot read.
     Done,
 }
 
-const LOOKING: State = State::Looking {
+/// A program whose runtime is not found yet: looked for again once the
+/// process maps more code than it had at the last look, `mapped`, as a
+/// runtime's library can be mapped after the exec. And from `next_ns`, a
+/// while after each look, for code mapped where the programs don't see it.
+struct Looking {
+    mapped: Option<u32>,
+    next_ns: u64,
+    wait_ns: u64,
+}
+
+/// A program whose frames uhr's eBPF programs walk, since `since_ns`.
+struct Walking {
+    since_ns: u64,
+    memory: FileMemory,
+    /// When uhr last told the programs where threads' states are.
+    threads_ns: Option<u64>,
+}
+
+const LOOKING: State = State::Looking(Looking {
     mapped: None,
     next_ns: 0,
     wait_ns: 100_000_000,
-};
+});
 
 /// The longest to wait before looking for a process's runtime again.
 const MAX_WAIT_NS: u64 = 5_000_000_000;
@@ -218,7 +244,9 @@ fn find(receiver: Receiver<Walked>, mut maps: Maps, frame_pointers: bool) -> Int
         let execed = match state {
             // Where uhr can't tell how many times it exec'd, the programs
             // forget a process's walk when it execs.
-            State::Walking { since_ns, .. } | State::Ended { since_ns } if walked.exec == 0 => {
+            State::Walking(Walking { since_ns, .. }) | State::Ended { since_ns }
+                if walked.exec == 0 =>
+            {
                 walked.status == walk::NONE && walked.time_ns > *since_ns
             }
             _ => walked.exec > *exec,
@@ -227,89 +255,122 @@ fn find(receiver: Receiver<Walked>, mut maps: Maps, frame_pointers: bool) -> Int
             *exec = walked.exec;
             *state = LOOKING;
         }
-        let program = (pid, *exec);
-        let mut opened = false;
-        match state {
-            State::Looking {
-                mapped,
-                next_ns,
-                wait_ns,
-            } if mapped.is_none_or(|had| walked.mapped > had) || monotonic_ns() >= *next_ns => {
-                match look(program, &mut maps, &mut found, frame_pointers) {
-                    Ok(Looked::Found(next)) => {
-                        *state = next;
-                        opened = true;
-                    }
-                    Ok(Looked::Later) => {
-                        *mapped = (*mapped).max(Some(walked.mapped));
-                        *next_ns = monotonic_ns() + *wait_ns;
-                        *wait_ns = (*wait_ns * 2).min(MAX_WAIT_NS);
-                    }
-                    Ok(Looked::Soon) => {
-                        *mapped = (*mapped).max(Some(walked.mapped));
-                        *next_ns = monotonic_ns() + LEARNING_NS;
-                    }
-                    Err(reason) => {
-                        debug!(pid, %reason, "not reading the frames of its runtime");
-                        found.unsupported.insert(program, reason);
-                        *state = State::Done;
-                    }
-                }
+        let program = Program { pid, exec: *exec };
+        let next = match state {
+            State::Looking(looking) => {
+                looking.again(program, &walked, &mut maps, &mut found, frame_pointers)
             }
-            State::Walking {
-                memory, threads_ns, ..
-            } => {
-                let (Some(interpreter), _) =
-                    interpreter_of(&found.programs, program, walked.time_ns)
-                else {
-                    continue;
-                };
-                if walked.status == walk::UNSEARCHED
-                    && threads_ns.is_none_or(|ns| monotonic_ns() >= ns + THREADS_EVERY_NS)
-                    && let Frames::Memory {
-                        thread: Thread::States(states),
-                        ..
-                    } = &interpreter.walk().frames
-                {
-                    *threads_ns = Some(monotonic_ns());
-                    if let Err(error) = tell_threads(pid, states, memory, &mut maps.threads) {
-                        debug!(pid, %error, "telling uhr's eBPF programs where its threads' states are");
-                    }
-                }
-                let codes = code_addresses(
-                    interpreter,
-                    &walked.records,
-                    walked.record_bytes,
-                    walked.awaited as usize,
-                );
-                for address in codes {
-                    let at = found.code.entry((program, address)).or_default();
-                    let before = at.codes.last().map(|(_, code)| code);
-                    let again = ReadCode::again(interpreter, memory, pid, address, before);
-                    let now_ns = monotonic_ns();
-                    if let Some(code) = again {
-                        at.add(code, now_ns);
-                    }
-                    at.read_ns = now_ns;
-                }
+            State::Walking(walking) => {
+                walking.read(program, &walked, &mut maps, &mut found);
+                None
             }
-            _ => {}
-        }
+            State::Ended { .. } | State::Done => None,
+        };
+        let Some(next) = next else {
+            continue;
+        };
+        let opened = matches!(next, State::Walking(_));
+        *state = next;
         if opened {
             for (_, state) in states.values_mut() {
-                if let State::Walking {
-                    since_ns, memory, ..
-                } = state
-                    && memory.ended()
+                if let State::Walking(walking) = state
+                    && walking.memory.ended()
                 {
                     *state = State::Ended {
-                        since_ns: *since_ns,
+                        since_ns: walking.since_ns,
                     };
                 }
             }
         }
     }
     found
+}
+
+impl Looking {
+    /// Looks for the runtime of `program` again if it is time to, and
+    /// returns the state it is in then, if another.
+    fn again(
+        &mut self,
+        program: Program,
+        walked: &Walked,
+        maps: &mut Maps,
+        found: &mut Interpreters,
+        frame_pointers: bool,
+    ) -> Option<State> {
+        let mapped_more = self.mapped.is_none_or(|had| walked.mapped > had);
+        if !mapped_more && monotonic_ns() < self.next_ns {
+            return None;
+        }
+        match look(program, maps, found, frame_pointers) {
+            Ok(Looked::Found(walking)) => return Some(State::Walking(walking)),
+            Ok(Looked::Later) => {
+                self.mapped = self.mapped.max(Some(walked.mapped));
+                self.next_ns = monotonic_ns() + self.wait_ns;
+                self.wait_ns = (self.wait_ns * 2).min(MAX_WAIT_NS);
+            }
+            Ok(Looked::Soon) => {
+                self.mapped = self.mapped.max(Some(walked.mapped));
+                self.next_ns = monotonic_ns() + LEARNING_NS;
+            }
+            Err(reason) => {
+                debug!(
+                    pid = program.pid,
+                    reason = with_causes(&reason),
+                    "not reading the frames of its runtime"
+                );
+                found.unsupported.insert(program, reason);
+                return Some(State::Done);
+            }
+        }
+        None
+    }
+}
+
+impl Walking {
+    /// Reads the code the frames of a sample ran, while the process still
+    /// has it, and tells the programs where its threads' states are when
+    /// they did not find the sample's.
+    fn read(
+        &mut self,
+        program: Program,
+        walked: &Walked,
+        maps: &mut Maps,
+        found: &mut Interpreters,
+    ) {
+        let pid = program.pid;
+        let (Some(interpreter), _) = interpreter_of(&found.by_program, program, walked.time_ns)
+        else {
+            return;
+        };
+        if walked.status == walk::UNSEARCHED
+            && (self.threads_ns).is_none_or(|ns| monotonic_ns() >= ns + THREADS_EVERY_NS)
+            && let Frames::Memory {
+                thread: Thread::States(states),
+                ..
+            } = &interpreter.walk().frames
+        {
+            self.threads_ns = Some(monotonic_ns());
+            if let Err(error) = tell_threads(pid, states, &self.memory, &mut maps.threads) {
+                debug!(pid, %error, "telling uhr's eBPF programs where its threads' states are");
+            }
+        }
+        let codes = code_addresses(
+            interpreter,
+            &walked.records,
+            walked.record_bytes,
+            walked.awaited as usize,
+        );
+        for address in codes {
+            let at = found.code.entry((program, address)).or_default();
+            let before = at.codes.last().map(|(_, code)| code);
+            let again = ReadCode::again(interpreter, &self.memory, pid, address, before);
+            let now_ns = monotonic_ns();
+            if let Some(code) = again {
+                at.add(code, now_ns);
+            }
+            at.read_ns = now_ns;
+        }
+    }
 }
 
 /// Tells uhr's programs the state each thread of `pid` runs in, which their
@@ -382,7 +443,7 @@ fn pid_namespace_of(process: &str) -> Option<(u64, u64)> {
 
 /// What a look for a process's runtime found.
 enum Looked {
-    Found(State),
+    Found(Walking),
     /// None that uhr knows yet.
     Later,
     /// One whose frames uhr learns where it keeps.
@@ -396,8 +457,8 @@ fn look(
     maps: &mut Maps,
     found: &mut Interpreters,
     frame_pointers: bool,
-) -> Result<Looked, String> {
-    let pid = program.0;
+) -> Result<Looked, Unsupported> {
+    let pid = program.pid;
     let process = match LiveProcess::open(pid) {
         Ok(process) => process,
         // Gone, or not started yet.
@@ -422,48 +483,35 @@ fn look(
             debug!(pid, %error, "looking for its runtime again later");
             return Ok(Looked::Later);
         }
-        Err(error) => return Err(with_causes(&error)),
+        Err(error) => return Err(error.into()),
     };
     // The programs walk the frame pointers themselves only on x86-64.
     if interpreter.walk().frames == Frames::Native
         && !(frame_pointers && cfg!(target_arch = "x86_64"))
     {
-        return Err(format!(
-            "uhr reads the frames {} keeps on the native stack from the frame pointers its \
-             eBPF programs walk, which they do only on x86-64 and not with --unwind dwarf",
-            interpreter.runtime()
-        ));
+        return Err(Unsupported::NativeFrames {
+            runtime: interpreter.runtime(),
+        });
     }
     // Thread ids in states are in the process's PID namespace, which only
     // need translating where it is not uhr's.
     let namespace = pid_namespace(pid)
         .filter(|namespace| Some(*namespace) != pid_namespace_of("self"))
         .map_or([0, 0], |(dev, ino)| [dev, ino]);
-    let walk = programs_walk(interpreter.walk(), namespace).ok_or_else(|| {
-        format!(
-            "the frames of {} {} take more steps to walk than uhr's programs take",
-            interpreter.runtime(),
-            interpreter.version()
-        )
+    let walk = ebpf_walk(interpreter.walk(), namespace).ok_or_else(|| Unsupported::Steps {
+        runtime: interpreter.runtime(),
+        version: interpreter.version().to_owned(),
     })?;
-    let mut walk = walk;
-    // Before the walk, which says to look for it.
-    let awaits = interpreter.walk().awaits.as_ref();
-    let awaits = awaits.and_then(|awaits| programs_awaits(interpreter.walk(), awaits));
-    if let Some(awaits) = awaits
-        && let Err(error) = maps.awaits.insert(pid, awaits, 0)
-    {
-        debug!(pid, %error, "telling uhr's eBPF programs how to find the functions that wait");
-        walk.awaits = 0;
-    } else if awaits.is_none() {
-        walk.awaits = 0;
-    }
+    // Before the walk, which says to look for them.
+    let awaits = tell_awaits(pid, interpreter.walk(), &mut maps.awaits);
+    let walk = uhr_ebpf::Walk {
+        awaits: u32::from(awaits),
+        ..walk
+    };
     let since_ns = monotonic_ns();
     if let Err(error) = maps.walks.insert(pid, walk, 0) {
         warn!(pid, %error, "telling uhr's eBPF programs how to walk its frames");
-        return Err(format!(
-            "uhr's eBPF programs could not take its walk: {error}"
-        ));
+        return Err(Unsupported::Walk(error));
     }
     debug!(
         pid,
@@ -472,20 +520,46 @@ fn look(
         "walking the frames of its runtime"
     );
     found
-        .programs
+        .by_program
         .entry(program)
         .or_default()
         .push((since_ns, interpreter));
-    Ok(Looked::Found(State::Walking {
+    Ok(Looked::Found(Walking {
         since_ns,
         memory: process.memory,
         threads_ns: None,
     }))
 }
 
+/// Tells uhr's programs how to find the functions of the process `pid` that
+/// wait, if its runtime says how, and returns whether they know now.
+fn tell_awaits(
+    pid: u32,
+    walk: &runtimes::Walk,
+    map: &mut BpfHashMap<MapData, u32, uhr_ebpf::Awaits>,
+) -> bool {
+    let Some(awaits) = &walk.awaits else {
+        return false;
+    };
+    let Some(awaits) = ebpf_awaits(walk, awaits) else {
+        debug!(
+            pid,
+            "the functions that wait take more steps to find than uhr's eBPF programs take"
+        );
+        return false;
+    };
+    match map.insert(pid, awaits, 0) {
+        Ok(()) => true,
+        Err(error) => {
+            debug!(pid, %error, "telling uhr's eBPF programs how to find the functions that wait");
+            false
+        }
+    }
+}
+
 /// The walk as uhr's programs take it, with the PID namespace of the
 /// process, `None` if it has more steps than they follow.
-fn programs_walk(walk: &runtimes::Walk, pid_namespace: [u64; 2]) -> Option<uhr_ebpf::Walk> {
+fn ebpf_walk(walk: &runtimes::Walk, pid_namespace: [u64; 2]) -> Option<uhr_ebpf::Walk> {
     fn path(offsets: &[i32]) -> Option<([i32; MAX_PATH], u32)> {
         let mut path = [0; MAX_PATH];
         path.get_mut(..offsets.len())?.copy_from_slice(offsets);
@@ -509,7 +583,7 @@ fn programs_walk(walk: &runtimes::Walk, pid_namespace: [u64; 2]) -> Option<uhr_e
     if each > MAX_WALKED_BYTES || copy.reads.len() > MAX_READS {
         return None;
     }
-    let mut programs = uhr_ebpf::Walk {
+    let mut taken = uhr_ebpf::Walk {
         frame_pointers: u32::from(walk.frame_pointers),
         pid_namespace,
         copy_from: copy.from,
@@ -522,15 +596,15 @@ fn programs_walk(walk: &runtimes::Walk, pid_namespace: [u64; 2]) -> Option<uhr_e
         Frames::Memory { thread, step } => {
             match *step {
                 Step::Pointer(next) if next + 8 <= copy.bytes => {
-                    programs.step = uhr_ebpf::step::POINTER;
-                    programs.next_frame = next;
+                    taken.step = uhr_ebpf::step::POINTER;
+                    taken.next_frame = next;
                 }
                 Step::Stride { bytes, end } => {
-                    programs.step = uhr_ebpf::step::STRIDE;
-                    programs.next_frame = bytes as u32;
-                    programs.end_start = end.start;
-                    programs.end_count = end.count;
-                    programs.end_scale = end.scale;
+                    taken.step = uhr_ebpf::step::STRIDE;
+                    taken.next_frame = bytes as u32;
+                    taken.end_start = end.start;
+                    taken.end_count = end.count;
+                    taken.end_scale = end.scale;
                 }
                 Step::Pointer(_) => return None,
             }
@@ -542,7 +616,7 @@ fn programs_walk(walk: &runtimes::Walk, pid_namespace: [u64; 2]) -> Option<uhr_e
                     let (lists, lists_len) = path(&signed(&states.lists))?;
                     let (frame, frame_len) = path(&signed(&states.frame))?;
                     let (active, active_mask) = states.active.unwrap_or((0, 0));
-                    programs = uhr_ebpf::Walk {
+                    taken = uhr_ebpf::Walk {
                         frames: uhr_ebpf::frames::STATES,
                         base: states.base,
                         lists,
@@ -555,33 +629,32 @@ fn programs_walk(walk: &runtimes::Walk, pid_namespace: [u64; 2]) -> Option<uhr_e
                         active_mask,
                         frame,
                         frame_len,
-                        ..programs
+                        ..taken
                     };
                 }
                 Thread::Global { state, frame } => {
-                    (programs.frame, programs.frame_len) = path(&signed(frame))?;
-                    programs.base = *state;
-                    programs.frames = uhr_ebpf::frames::GLOBAL;
+                    (taken.frame, taken.frame_len) = path(&signed(frame))?;
+                    taken.base = *state;
+                    taken.frames = uhr_ebpf::frames::GLOBAL;
                 }
                 Thread::ThreadPointer { state, frame } => {
-                    (programs.state, programs.state_len) = path(state)?;
-                    (programs.frame, programs.frame_len) = path(&signed(frame))?;
-                    programs.frames = uhr_ebpf::frames::THREAD_POINTER;
+                    (taken.state, taken.state_len) = path(state)?;
+                    (taken.frame, taken.frame_len) = path(&signed(frame))?;
+                    taken.frames = uhr_ebpf::frames::THREAD_POINTER;
                 }
             }
         }
         Frames::Native => {
-            programs.frames = uhr_ebpf::frames::NATIVE;
-            programs.frame_pointers = 1;
-            programs.awaits = u32::from(walk.awaits.is_some());
+            taken.frames = uhr_ebpf::frames::NATIVE;
+            taken.frame_pointers = 1;
         }
     }
-    Some(programs)
+    Some(taken)
 }
 
 /// `awaits` as uhr's programs take it, `None` if it has more steps, paths
 /// or checks than they follow, or says of a frame what they don't copy.
-fn programs_awaits(walk: &runtimes::Walk, awaits: &runtimes::Awaits) -> Option<uhr_ebpf::Awaits> {
+fn ebpf_awaits(walk: &runtimes::Walk, awaits: &runtimes::Awaits) -> Option<uhr_ebpf::Awaits> {
     let path = |steps: &[runtimes::PathStep]| {
         let mut path = uhr_ebpf::Path {
             len: steps.len() as u32,

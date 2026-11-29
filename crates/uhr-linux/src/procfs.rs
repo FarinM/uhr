@@ -4,9 +4,10 @@
 //! process can set any name. So the files are read as bytes, and only the
 //! fields wanted are decoded.
 
-use std::fs::File;
-use std::io::{self, Read};
+use std::fs::{self, File};
+use std::io::{self, ErrorKind, Read};
 use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use uhr_core::recording::RegionKind;
 
@@ -48,6 +49,36 @@ pub(crate) fn stat(stat: &[u8]) -> Option<Stat> {
         parent,
         start_ticks,
     })
+}
+
+/// When the process with the pid `pid` started.
+pub(crate) fn started(pid: u32) -> io::Result<SystemTime> {
+    let missing = |what: String| io::Error::new(ErrorKind::InvalidData, what);
+    let mut bytes = Vec::new();
+    read(format!("/proc/{pid}/stat"), &mut bytes)?;
+    let ticks = stat(&bytes)
+        .ok_or_else(|| missing(format!("/proc/{pid}/stat does not say when it started")))?
+        .start_ticks;
+    let boot: u64 = fs::read_to_string("/proc/stat")?
+        .lines()
+        .find_map(|line| line.strip_prefix("btime ")?.trim().parse().ok())
+        .ok_or_else(|| missing("/proc/stat does not say when the system booted".into()))?;
+    let per_second = rustix::param::clock_ticks_per_second();
+    let since_boot = Duration::from_secs_f64(ticks as f64 / per_second as f64);
+    Ok(UNIX_EPOCH + Duration::from_secs(boot) + since_boot)
+}
+
+/// The user that files the process with the pid `pid` creates belong to.
+pub(crate) fn file_owner(pid: u32) -> io::Result<u32> {
+    let mut status = Vec::new();
+    read(format!("/proc/{pid}/status"), &mut status)?;
+    // Its real, effective, saved and filesystem user ids.
+    status_field(&status, "Uid")
+        .and_then(|ids| ids.split_whitespace().nth(3)?.parse().ok())
+        .ok_or_else(|| {
+            let what = format!("/proc/{pid}/status does not say whose its files are");
+            io::Error::new(ErrorKind::InvalidData, what)
+        })
 }
 
 /// A line of a process's `maps`: a region of its memory.

@@ -4,7 +4,7 @@ use std::ptr;
 
 use uhr_core::interrupts::Interrupts;
 #[cfg(target_os = "linux")]
-use uhr_linux::launch::monotonic_ns;
+use uhr_linux::clock::monotonic_ns;
 #[cfg(target_os = "macos")]
 use uhr_macos::monotonic_ns;
 

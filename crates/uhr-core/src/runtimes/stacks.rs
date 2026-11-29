@@ -14,8 +14,13 @@ use crate::recording::{
     Frame, Interner, Interpreted, InterpretedCode, InterpreterCoverage, Origin,
 };
 
-/// A program a process ran: its pid, and how many times it had exec'd.
-pub type Program = (u32, u32);
+/// A program a process ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Program {
+    pub pid: u32,
+    /// How many times the process had exec'd by then.
+    pub exec: u32,
+}
 
 /// A walk of an interpreter's frames at one sample.
 pub struct Walk<'a> {
@@ -242,7 +247,7 @@ impl Interpreters {
             .walks
             .entry((walk.of.runtime(), walk.of.version().to_owned()))
             .or_default();
-        walks.processes.insert(program.0);
+        walks.processes.insert(program.pid);
         walks.samples += counts.samples;
         walks.before_found += counts.before_found;
         walks.no_thread += counts.no_thread;
@@ -278,7 +283,7 @@ impl Interpreters {
             return *row;
         }
         table.push(InterpretedCode {
-            pid: program.0,
+            pid: program.pid,
             runtime: interpreter.runtime().to_owned(),
             address,
             name: read.map(|code| code.name.clone()),
@@ -301,7 +306,7 @@ impl Interpreters {
             .walks
             .entry((of.runtime(), of.version().to_owned()))
             .or_default();
-        walks.processes.insert(program.0);
+        walks.processes.insert(program.pid);
         walks.samples += samples;
         walks.before_found += samples;
     }

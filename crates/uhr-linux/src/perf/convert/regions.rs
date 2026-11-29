@@ -179,8 +179,8 @@ impl Regions {
         for start in &reading.gone {
             named.remove(start);
         }
-        for (start, end, name) in &reading.named {
-            named.insert(*start, (*end, name.clone()));
+        for region in &reading.named {
+            named.insert(region.start, (region.end, region.name.clone()));
         }
         // All of them, as a region mapped where one named alike was before
         // reads the same in `smaps`.
@@ -306,6 +306,7 @@ fn overlapping(
 mod tests {
     use super::super::{State, ids};
     use super::*;
+    use crate::memory::NamedRegion;
 
     /// A mapping by process `pid` of `start..end`, with these permissions,
     /// at `time`.
@@ -428,7 +429,11 @@ mod tests {
             pid: 1,
             named: named
                 .iter()
-                .map(|&(start, end, name)| (start, end, name.to_owned()))
+                .map(|&(start, end, name)| NamedRegion {
+                    start,
+                    end,
+                    name: name.to_owned(),
+                })
                 .collect(),
             gone: gone.to_vec(),
             unnamed: Vec::new(),
@@ -481,7 +486,11 @@ mod tests {
         let reading = |time_ns, start, name: &str| Naming {
             time_ns,
             pid: 1,
-            named: vec![(start, start + 0x10000, name.to_owned())],
+            named: vec![NamedRegion {
+                start,
+                end: start + 0x10000,
+                name: name.to_owned(),
+            }],
             gone: Vec::new(),
             unnamed: Vec::new(),
         };
@@ -511,7 +520,11 @@ mod tests {
                     pid,
                     named: named
                         .iter()
-                        .map(|&(start, end, name)| (start, end, name.to_owned()))
+                        .map(|&(start, end, name)| NamedRegion {
+                            start,
+                            end,
+                            name: name.to_owned(),
+                        })
                         .collect(),
                     gone: gone.to_vec(),
                     unnamed: unnamed.to_vec(),
@@ -571,7 +584,11 @@ mod tests {
             pid: 1,
             named: named
                 .iter()
-                .map(|&(start, end, name)| (start, end, name.to_owned()))
+                .map(|&(start, end, name)| NamedRegion {
+                    start,
+                    end,
+                    name: name.to_owned(),
+                })
                 .collect(),
             gone: gone.to_vec(),
             unnamed: Vec::new(),

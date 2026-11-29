@@ -1,20 +1,16 @@
 use std::ffi::OsString;
-use std::fs::{self, File};
-use std::io::{self, ErrorKind, Read};
+use std::fs::File;
+use std::io::{self, Read};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
 use rustix::pipe::{PipeFlags, pipe_with};
 use rustix::process::{Pid, PidfdFlags, pidfd_open};
-
-use crate::procfs;
-use uhr_core::recording::ClockReading;
 
 /// Why a target could not be started.
 #[derive(Debug, thiserror::Error)]
@@ -49,8 +45,11 @@ struct Starter {
 impl Drop for Starter {
     fn drop(&mut self) {
         self.done.take();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        if let Some(Err(panic)) = self.thread.take().map(JoinHandle::join)
+            // A second panic while one unwinds would abort.
+            && !thread::panicking()
+        {
+            std::panic::resume_unwind(panic);
         }
     }
 }
@@ -173,49 +172,10 @@ impl Process {
         Ok(Self(pidfd_open(pid, PidfdFlags::empty())?))
     }
 
-    /// When the process with the pid `pid` started.
-    pub(crate) fn started(pid: u32) -> io::Result<SystemTime> {
-        let mut stat = Vec::new();
-        procfs::read(format!("/proc/{pid}/stat"), &mut stat)?;
-        let unreadable = || io::Error::new(ErrorKind::InvalidData, "unreadable /proc/<pid>/stat");
-        let ticks = procfs::stat(&stat).ok_or_else(unreadable)?.start_ticks;
-        let boot: u64 = fs::read_to_string("/proc/stat")?
-            .lines()
-            .find_map(|line| line.strip_prefix("btime ")?.trim().parse().ok())
-            .ok_or_else(unreadable)?;
-        let per_second = rustix::param::clock_ticks_per_second();
-        let since_boot = Duration::from_secs_f64(ticks as f64 / per_second as f64);
-        Ok(UNIX_EPOCH + Duration::from_secs(boot) + since_boot)
-    }
-
-    /// The user that files the process with the pid `pid` creates belong to.
-    pub(crate) fn file_owner(pid: u32) -> io::Result<u32> {
-        let mut status = Vec::new();
-        procfs::read(format!("/proc/{pid}/status"), &mut status)?;
-        // Its real, effective, saved and filesystem user ids.
-        procfs::status_field(&status, "Uid")
-            .and_then(|ids| ids.split_whitespace().nth(3)?.parse().ok())
-            .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "unreadable /proc/<pid>/status"))
-    }
-
     pub(crate) fn exited(&self) -> io::Result<bool> {
         // A pidfd is readable once its process has exited.
         let mut fds = [PollFd::new(&self.0, PollFlags::IN)];
         poll(&mut fds, Some(&Timespec::default()))?;
         Ok(fds[0].revents().contains(PollFlags::IN))
     }
-}
-
-/// The clock perf stamps events with, given `--clockid=CLOCK_MONOTONIC`.
-pub fn monotonic_ns() -> u64 {
-    let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
-    now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
-}
-
-/// CLOCK_REALTIME against CLOCK_MONOTONIC.
-pub(crate) fn clock_reading() -> ClockReading {
-    ClockReading::read(monotonic_ns, || {
-        let now = rustix::time::clock_gettime(rustix::time::ClockId::Realtime);
-        now.tv_sec * 1_000_000_000 + now.tv_nsec
-    })
 }
