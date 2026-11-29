@@ -1501,7 +1501,21 @@ fn counts_the_calls_of_the_intervals_a_time_range_touches() {
     // Up to 900 on the clock touches the first interval only.
     let first = range(None, Some(400));
     assert_eq!(read_calls(&recording, &symbols, first.clone()), Some(1));
-    assert_eq!(calls_window(&recording, &symbols, first), Some((0, 500)));
+    assert_eq!(
+        calls_window(&recording, &symbols, first.clone()),
+        Some((0, 500))
+    );
+
+    // The text says how long this recording's intervals last.
+    let query = Query {
+        group_by: GroupBy::Syscall,
+        filter: first,
+        ..query(20)
+    };
+    let mut text = Vec::new();
+    text::write_query(&mut text, &run(&recording, Some(&symbols), &query).unwrap()).unwrap();
+    let text = String::from_utf8(text).unwrap();
+    assert!(text.contains("in whole intervals of about 1.0us"), "{text}");
 
     // 1100 to 2100 touches the second and third.
     let middle = range(Some(600), Some(1_600));

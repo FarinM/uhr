@@ -517,9 +517,10 @@ pub fn write_query(out: &mut impl Write, result: &QueryResult) -> io::Result<()>
     if let Some(window) = &result.calls_window {
         writeln!(
             out,
-            "(calls: counted from {} to {}, in whole intervals of about 1.07s)",
+            "(calls: counted from {} to {}, in whole intervals of about {})",
             seconds(window.start_ns),
-            seconds(window.end_ns)
+            seconds(window.end_ns),
+            duration(window.interval_ns)
         )?;
     }
     if result.rows_omitted > 0 {

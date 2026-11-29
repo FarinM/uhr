@@ -246,6 +246,8 @@ pub(crate) struct CountedCalls {
 pub struct CallsWindow {
     pub start_ns: u64,
     pub end_ns: u64,
+    /// How long each of those intervals lasts.
+    pub interval_ns: u64,
 }
 
 /// What uhr's eBPF programs counted of each syscall, for the processes,
@@ -292,7 +294,7 @@ pub(crate) fn counted(recording: &Recording, filter: &Filter) -> Option<CountedC
             } else {
                 (from, from)
             };
-            Some((from, to, start, end))
+            Some((from, to, start, end, interval_ns))
         }
     };
     let mut counted: BTreeMap<String, Counted> = BTreeMap::new();
@@ -317,11 +319,12 @@ pub(crate) fn counted(recording: &Recording, filter: &Filter) -> Option<CountedC
         counted.median = counted.percentile(50);
         counted.p99 = counted.percentile(99);
     }
-    let window = range.map(|(from, to, start, end)| {
+    let window = range.map(|(from, to, start, end, interval_ns)| {
         let start_ns = from.clamp(start, end) - start;
         CallsWindow {
             start_ns,
             end_ns: (to.clamp(start, end) - start).max(start_ns),
+            interval_ns,
         }
     });
     Some(CountedCalls {
