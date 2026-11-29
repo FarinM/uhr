@@ -25,6 +25,7 @@ use aya::util::{nr_cpus, online_cpus};
 use aya::{Btf, Ebpf, EbpfLoader};
 use syscalls::Sysno;
 use tracing::{debug, warn};
+use uhr_core::error::with_causes;
 use uhr_core::recording::SyscallCalls;
 use uhr_ebpf::{
     ACTIVE, BUCKETS, CALL_INTERVAL_SHIFT, CallKey, Calls, HELD, SampleHeader, Start, UserRegisters,
@@ -69,7 +70,7 @@ pub enum Error {
     PidNamespace,
     #[error("reading uhr's PID namespace")]
     Namespace(#[source] io::Error),
-    #[error("listing the online CPUs: {0}")]
+    #[error("reading which CPUs the host has")]
     Cpus(#[source] io::Error),
     #[error("writing the samples to {}", .path.display())]
     Samples {
@@ -80,18 +81,6 @@ pub enum Error {
 }
 
 impl Error {
-    /// The error and what caused it, in one line.
-    pub fn reason(&self) -> String {
-        let mut reason = self.to_string();
-        let mut source = self.source();
-        while let Some(error) = source {
-            reason.push_str(": ");
-            reason.push_str(&error.to_string());
-            source = error.source();
-        }
-        reason
-    }
-
     /// The kernel refuses with EPERM wherever it is first asked, which is
     /// deep in aya's errors.
     fn or_not_permitted(self) -> Self {
@@ -433,7 +422,7 @@ impl Programs {
         match self.count_mappings() {
             Ok(link) => self.mapping = Some(link),
             Err(error) => warn!(
-                error = error.reason(),
+                error = with_causes(&error),
                 "a runtime loaded after the exec gets its frames read only a while later"
             ),
         }

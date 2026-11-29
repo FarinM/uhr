@@ -32,6 +32,7 @@ use crate::memory;
 use crate::perf_map;
 use crate::runtimes;
 use uhr_core::doctor::Status;
+use uhr_core::error::with_causes;
 use uhr_core::interrupts::Interrupts;
 use uhr_core::perf_map::name_jit_frames;
 use uhr_core::recording::{self, Collector, Exit, MissingSignal, Recording, StreamCoverage};
@@ -442,7 +443,7 @@ fn add_memory(
         Some(Err(error)) => {
             recording.manifest.missing_signals.push(MissingSignal {
                 signal: recording::Signal::ResidentMemory,
-                reason: error.to_string(),
+                reason: with_causes(&error),
             });
             return;
         }
@@ -549,7 +550,7 @@ fn add_ebpf(
             for (signal, _) in missing.into_iter().filter(|&(_, asked)| asked) {
                 recording.manifest.missing_signals.push(MissingSignal {
                     signal,
-                    reason: error.reason(),
+                    reason: with_causes(&error),
                 });
             }
             return;
@@ -632,7 +633,7 @@ fn add_ebpf(
         }
         Some(Err(error)) => missing_signals.push(MissingSignal {
             signal: recording::Signal::Wakeups,
-            reason: error.reason(),
+            reason: with_causes(&error),
         }),
         None if wakeups => missing_signals.push(MissingSignal {
             signal: recording::Signal::Wakeups,
@@ -1155,17 +1156,17 @@ fn start_ebpf(
     if let Err(error) = &programs {
         if options.sampler == Some(Sampler::Ebpf) {
             return Err(Error::Blocked {
-                detail: error.reason(),
+                detail: with_causes(&error),
                 fix: Some("Run `uhr doctor`, or record with --sampler perf.".into()),
             });
         }
         match error {
             // This host or this build can't run them.
             ebpf::Error::NotBuilt | ebpf::Error::NotPermitted | ebpf::Error::PidNamespace => {
-                debug!(reason = %error.reason(), "perf samples, as uhr's eBPF programs can't")
+                debug!(reason = %with_causes(&error), "perf samples, as uhr's eBPF programs can't")
             }
             _ if tick.is_some() => {
-                warn!(reason = %error.reason(), "perf samples, as uhr's eBPF programs failed")
+                warn!(reason = %with_causes(&error), "perf samples, as uhr's eBPF programs failed")
             }
             _ => {}
         }

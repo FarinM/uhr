@@ -5,6 +5,7 @@ use std::process::{ChildStderr, Command, ExitStatus, Stdio};
 
 use linux_perf_data::{PerfFileReader, linux_perf_event_reader::AttrFlags};
 use uhr_core::doctor::{Check, Report, Status};
+use uhr_core::error::with_causes;
 
 use crate::ebpf;
 use crate::kallsyms;
@@ -35,7 +36,7 @@ pub fn check_ebpf() -> Check {
                 "uhr can load its eBPF programs, but not the one that sees processes map \
                  code: {}, so a runtime loaded after the exec gets its frames read only a \
                  while later",
-                error.reason()
+                with_causes(&error)
             ),
             fix: None,
         },
@@ -58,7 +59,7 @@ pub fn check_ebpf() -> Check {
             },
             detail: format!(
                 "{}, so perf samples, and recordings have no syscall counts",
-                error.reason()
+                with_causes(&error)
             ),
         },
     }

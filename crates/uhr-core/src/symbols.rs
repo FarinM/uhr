@@ -19,6 +19,7 @@ use wholesym::samply_symbols::object::{self, Object, ObjectSection, ObjectSegmen
 use wholesym::samply_symbols::relative_address_base;
 use wholesym::samply_symbols::{BinaryImage, LookupAddress, MultiArchDisambiguator, SymbolManager};
 
+use crate::error::with_causes;
 use crate::macho;
 use crate::recording::table::{self, Column, Table};
 use crate::recording::{self, JIT, KERNEL, KernelSymbols, Origin, Recording, SystemSymbol};
@@ -499,7 +500,7 @@ async fn resolve_file(
     let segments = Segments::of(&object);
     let map = match manager.load_symbol_map(&info).await {
         Ok(map) => map,
-        Err(error) => return done(SourceStatus::Failed, Some(chain(&error))),
+        Err(error) => return done(SourceStatus::Failed, Some(with_causes(&error))),
     };
     let mut found = Vec::new();
     let mut unfound = Vec::new();
@@ -666,7 +667,7 @@ async fn load_binary(
             disambiguator,
         )
         .await
-        .map_err(|error| chain(&error))
+        .map_err(|error| with_causes(&error))
 }
 
 /// Names the frames of an image of the dyld shared cache. The cache has the
@@ -1139,18 +1140,6 @@ impl Symbols {
         fs::rename(&names_partial, &names).map_err(recording::Error::io("replacing", &names))?;
         Ok(())
     }
-}
-
-/// An error followed by each error that caused it.
-fn chain(error: &dyn std::error::Error) -> String {
-    let mut text = error.to_string();
-    let mut cause = error.source();
-    while let Some(next) = cause {
-        text.push_str(": ");
-        text.push_str(&next.to_string());
-        cause = next.source();
-    }
-    text
 }
 
 #[cfg(test)]

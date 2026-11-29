@@ -7,6 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use uhr_core::doctor::{Check, Report, Status};
+use uhr_core::error::with_causes;
 
 use crate::launch::{self, Service};
 use crate::macho;
@@ -69,8 +70,8 @@ fn check_launch() -> Check {
 
 fn launch_self() -> Result<(), String> {
     let program = env::current_exe().map_err(|e| format!("finding uhr's executable: {e}"))?;
-    let service = Service::register().map_err(|e| error_chain(&e))?;
-    let environment = launch::environment(&service).map_err(|e| error_chain(&e))?;
+    let service = Service::register().map_err(|e| with_causes(&e))?;
+    let environment = launch::environment(&service).map_err(|e| with_causes(&e))?;
     let mut child = Command::new(&program)
         .arg("--version")
         .envs(environment)
@@ -143,14 +144,4 @@ fn check_attach() -> Check {
             .into(),
         fix: Some("Run `sudo uhr record --pid <pid>`, or launch the program with uhr.".into()),
     }
-}
-
-fn error_chain(error: &dyn std::error::Error) -> String {
-    let mut text = error.to_string();
-    let mut source = error.source();
-    while let Some(cause) = source {
-        text.push_str(&format!(": {cause}"));
-        source = cause.source();
-    }
-    text
 }

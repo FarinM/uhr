@@ -13,6 +13,7 @@ use std::thread::{self, JoinHandle};
 use aya::maps::{HashMap as BpfHashMap, MapData};
 use rustix::io::Errno;
 use tracing::{debug, warn};
+use uhr_core::error::with_causes;
 use uhr_core::recording::Mapping;
 use uhr_core::runtimes::stacks::{ReadCode, code_addresses};
 use uhr_core::runtimes::{
@@ -418,7 +419,7 @@ fn look(
             debug!(pid, %error, "looking for its runtime again later");
             return Ok(Looked::Later);
         }
-        Err(error) => return Err(error.to_string()),
+        Err(error) => return Err(with_causes(&error)),
     };
     // The programs walk the frame pointers themselves only on x86-64.
     if interpreter.walk().frames == Frames::Native

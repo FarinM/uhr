@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use tokio::task::JoinError;
 use uhr_core::call_paths;
 use uhr_core::coverage::Coverage;
+use uhr_core::error::with_causes;
 use uhr_core::filter::Filter;
 use uhr_core::metric::Metric;
 use uhr_core::overview;
@@ -455,18 +456,6 @@ async fn respond(
         Err(error) => format!("the tool did not finish: {error}"),
     };
     CallToolResult::error(vec![ContentBlock::text(error)])
-}
-
-/// An error and what caused it, on one line.
-fn with_causes(error: &dyn std::error::Error) -> String {
-    let mut text = error.to_string();
-    let mut cause = error.source();
-    while let Some(error) = cause {
-        text.push_str(": ");
-        text.push_str(&error.to_string());
-        cause = error.source();
-    }
-    text
 }
 
 #[derive(Default)]

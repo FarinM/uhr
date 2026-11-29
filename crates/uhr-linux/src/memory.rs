@@ -61,7 +61,7 @@ pub(crate) fn glibc_names(
 
 /// Why the target's memory could not be read.
 #[derive(Debug, thiserror::Error)]
-#[error("reading {path}: {source}")]
+#[error("reading {path}")]
 pub(crate) struct Error {
     path: String,
     source: io::Error,
