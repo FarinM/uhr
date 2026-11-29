@@ -865,7 +865,7 @@ Most bad profiles come from here, not from the sampler.
   update of the system, so the recording keeps the names of the system's
   functions frames fall in. See [format](format.md#symbols).
 - Building blocks: samply's crates (`framehop` for unwinding,
-  `wholesym` for symbols) and `linux-perf-data` for perf.data.
+  `samply-symbols` for symbols) and `linux-perf-data` for perf.data.
 
 ## Targets
 

@@ -403,7 +403,7 @@ of the dyld shared cache, which has no file of its own, is read from the
 cache on this machine, which has names only for the functions an image
 exports: the others get placeholders. Functions in a section of code other
 than `__text`, as JavaScriptCore keeps its interpreter in `__jsc_int`, are
-named from the symbol table of the dSYM or the binary, which wholesym does not
+named from the symbol table of the dSYM or the binary, which samply-symbols does not
 read there. Mach-O names start with an underscore that C does not write,
 which names leave out.
 
@@ -484,7 +484,7 @@ Resolving symbols names their frames from these, on any machine.
 | `frame_id` | uint32 | One row per frame |
 | `function_address` | uint32, nullable | Function start relative to the binary's image base, including functions with placeholder labels. For kernel code, relative to the start of the kernel's or the module's mapping. Null when no function boundary was resolved |
 | `function` | string, nullable | Null if no name was found. The frame's source says why |
-| `placeholder` | string, nullable | A label wholesym made up from the address when the code has no symbol, such as `fun_1200` in a stripped binary. It tells functions apart, but is not a name. Null when `function` is set |
+| `placeholder` | string, nullable | A label samply-symbols made up from the address when the code has no symbol, such as `fun_1200` in a stripped binary. It tells functions apart, but is not a name. Null when `function` is set |
 
 Real names are identified from DWARF or the symbol tables of the binary and
 verified debug artifacts, including MiniDebugInfo. A genuine name that resembles
@@ -518,7 +518,7 @@ one for the function the machine code belongs to; a frame without debug info
 has none. uhr reads it from the DWARF with addr2line, and demangles names by
 their source language, so ELF names keep their leading underscores. A
 Mach-O binary without a dSYM has its DWARF in the object files it was linked
-from, which wholesym reads instead: its rows have no `decl_file` or
+from, which samply-symbols reads instead: its rows have no `decl_file` or
 `decl_line`. Symbols resolved before this table existed have to be resolved
 again.
 

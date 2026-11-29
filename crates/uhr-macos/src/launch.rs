@@ -28,7 +28,7 @@ use mach2::message::{
 };
 use mach2::port::{MACH_PORT_NULL, MACH_PORT_RIGHT_RECEIVE, mach_port_t};
 use mach2::traps::mach_task_self;
-use wholesym::samply_symbols::object::FileKind;
+use samply_symbols::object::FileKind;
 
 use crate::mach::{Failed, Port, Task, check};
 use crate::macho;

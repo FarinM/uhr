@@ -17,4 +17,4 @@ syscalls.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-wholesym.workspace = true
+samply-symbols.workspace = true

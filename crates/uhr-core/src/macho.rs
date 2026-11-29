@@ -3,9 +3,9 @@
 
 use std::ops::Range;
 
-use wholesym::samply_symbols::demangle_any;
-use wholesym::samply_symbols::object::read::macho::{FatArch, LoadCommandVariant};
-use wholesym::samply_symbols::object::{
+use samply_symbols::demangle_any;
+use samply_symbols::object::read::macho::{FatArch, LoadCommandVariant};
+use samply_symbols::object::{
     self, Object, ObjectSection, ObjectSegment, ObjectSymbol, SectionFlags, macho,
 };
 

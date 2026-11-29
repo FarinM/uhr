@@ -7,8 +7,8 @@ use gimli::{
     AttributeValue, DebugInfoOffset, EndianReader, Reader as _, RunTimeEndian, SectionId,
     UnitHeader, UnitOffset, UnitRef,
 };
-use wholesym::samply_symbols::FileLocation;
-use wholesym::samply_symbols::object::{self, CompressionFormat, Object, ObjectSection};
+use samply_symbols::FileLocation;
+use samply_symbols::object::{self, CompressionFormat, Object, ObjectSection};
 
 use super::InlineFrame;
 use super::files::{Files, Location, Snapshot};
@@ -44,8 +44,8 @@ impl std::fmt::Debug for Bytes {
 unsafe impl stable_deref_trait::StableDeref for Bytes {}
 unsafe impl stable_deref_trait::CloneStableDeref for Bytes {}
 
-/// The DWARF of one binary, read with addr2line rather than through wholesym:
-/// wholesym strips a leading underscore from names it cannot demangle, which
+/// The DWARF of one binary, read with addr2line rather than through samply-symbols:
+/// samply-symbols strips a leading underscore from names it cannot demangle, which
 /// is right for Mach-O but merges distinct ELF functions, and it gives no
 /// declaration to tell inlined functions apart by.
 pub(super) struct DebugInfo<'a> {

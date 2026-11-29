@@ -1,9 +1,9 @@
 //! What uhr reads of a Mach-O image: its segments and sections, from the
 //! load commands at its start, and how it was signed.
 
-use wholesym::samply_symbols::object::macho::{self, LC_CODE_SIGNATURE, MachHeader64};
-use wholesym::samply_symbols::object::read::macho::{FatArch, MachHeader, MachOFatFile32, Segment};
-use wholesym::samply_symbols::object::{Endianness, FileKind};
+use samply_symbols::object::macho::{self, LC_CODE_SIGNATURE, MachHeader64};
+use samply_symbols::object::read::macho::{FatArch, MachHeader, MachOFatFile32, Segment};
+use samply_symbols::object::{Endianness, FileKind};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Header {
@@ -47,7 +47,7 @@ impl Header {
     /// Reads the load commands of a 64-bit image, from `data`, which holds
     /// at least its header and load commands.
     pub(crate) fn parse(data: &[u8]) -> Result<Self, String> {
-        let error = |e: wholesym::samply_symbols::object::Error| e.to_string();
+        let error = |e: samply_symbols::object::Error| e.to_string();
         let header = MachHeader64::<Endianness>::parse(data, 0).map_err(error)?;
         let endian = header.endian().map_err(error)?;
         let mut commands = header.load_commands(endian, data, 0).map_err(error)?;

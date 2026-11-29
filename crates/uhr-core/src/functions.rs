@@ -26,7 +26,7 @@ pub struct Function {
     /// `None` for frames without a name.
     #[serde(rename = "function")]
     pub name: Option<String>,
-    /// The label wholesym made up from the address when there is no name,
+    /// The label samply-symbols made up from the address when there is no name,
     /// such as `fun_1200`. Counted as unnamed.
     pub placeholder: Option<String>,
     /// Code inlined into other functions, from debug info. It has no
@@ -72,7 +72,7 @@ pub struct SourceLine {
     pub line: u32,
 }
 
-/// The placeholder wholesym gives the range from a stripped binary's entry
+/// The placeholder samply-symbols gives the range from a stripped binary's entry
 /// point to the next function start it knows. That range is not one
 /// function, and debug symbols split it up.
 const ENTRY_POINT: &str = "EntryPoint";

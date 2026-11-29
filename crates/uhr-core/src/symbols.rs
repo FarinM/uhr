@@ -10,14 +10,14 @@ use std::sync::OnceLock;
 
 use debug_info::DebugInfo;
 use files::{Files, Location};
+use samply_symbols::debugid::DebugId;
+use samply_symbols::object::read::ReadRef;
+use samply_symbols::object::{self, Object, ObjectSection, ObjectSegment, ObjectSymbol};
+use samply_symbols::relative_address_base;
+use samply_symbols::{BinaryImage, LookupAddress, MultiArchDisambiguator, SymbolManager};
 use serde::Serialize;
 use shared_cache::{Caches, Lookup};
 use tracing::{debug, info, warn};
-use wholesym::samply_symbols::debugid::DebugId;
-use wholesym::samply_symbols::object::read::ReadRef;
-use wholesym::samply_symbols::object::{self, Object, ObjectSection, ObjectSegment, ObjectSymbol};
-use wholesym::samply_symbols::relative_address_base;
-use wholesym::samply_symbols::{BinaryImage, LookupAddress, MultiArchDisambiguator, SymbolManager};
 
 use crate::error::with_causes;
 use crate::macho;
@@ -75,7 +75,7 @@ pub struct InlineFrame {
 pub enum FrameName {
     /// From a symbol table or debug info.
     Symbol(String),
-    /// Made up by wholesym from the address of code that has no symbol, such
+    /// Made up by samply-symbols from the address of code that has no symbol, such
     /// as `fun_1200` in a stripped binary. It tells functions apart but is
     /// not a name.
     Placeholder(String),
@@ -397,7 +397,7 @@ pub fn system_symbols(
         }
         let starts: Vec<u64> = functions.keys().copied().collect();
         for (i, (start, (end, name))) in functions.into_iter().enumerate() {
-            // A size wholesym approximated can reach into the next function,
+            // A size samply-symbols approximated can reach into the next function,
             // which starts past every frame of this one.
             let end = starts.get(i + 1).map_or(end, |&next| end.min(next));
             symbols.push(SystemSymbol {
@@ -530,7 +530,7 @@ async fn resolve_file(
         .collect();
     let debug_path = map.debug_file_location().0.clone();
     let proper = proper_symbols(&files, Path::new(path), &object, uuid, &starts, &debug_path);
-    // wholesym takes a Mach-O file's functions from `__text` alone, but
+    // samply-symbols takes a Mach-O file's functions from `__text` alone, but
     // JavaScriptCore keeps its interpreter in `__jsc_int`.
     let other = match macho && !unfound.is_empty() {
         true => other_code(&files, &debug_path, uuid),
@@ -550,7 +550,7 @@ async fn resolve_file(
             Some(debug_info) => debug_info.chain(u64::from(address) + segments.base),
             // Without DWARF of its own, as a Mach-O binary built without a
             // dSYM, whose DWARF stays in the object files it was linked
-            // from, wholesym reads them. It does not say where functions
+            // from, samply-symbols reads them. It does not say where functions
             // are declared.
             None => info
                 .frames
@@ -570,7 +570,7 @@ async fn resolve_file(
         };
         let start = info.symbol.address;
         let demangled = info.symbol.name;
-        // wholesym's debug name loses a leading underscore of ELF names.
+        // samply-symbols's debug name loses a leading underscore of ELF names.
         let debug_name = inline
             .last()
             .and_then(|outer| outer.function.clone())
@@ -581,7 +581,7 @@ async fn resolve_file(
                     .and_then(|frame| frame.function.clone())
             });
         let name = match raw.get(&start) {
-            // wholesym strips a leading underscore from names it cannot
+            // samply-symbols strips a leading underscore from names it cannot
             // demangle, as Mach-O expects. On ELF that turns `_start` into
             // `start`, so keep the raw name.
             Some(raw) if !macho && raw.strip_prefix('_') == Some(demangled.as_str()) => raw.clone(),
@@ -1185,10 +1185,7 @@ mod tests {
         (symbol.address() - relative_address_base(&object)) as u32
     }
 
-    async fn load(
-        manager: &SymbolManager<Files>,
-        path: &Path,
-    ) -> wholesym::samply_symbols::SymbolMap<Files> {
+    async fn load(manager: &SymbolManager<Files>, path: &Path) -> samply_symbols::SymbolMap<Files> {
         let image = manager
             .load_binary_at_location(
                 Location(path.into()),

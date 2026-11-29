@@ -1,6 +1,6 @@
 //! The images of macOS's dyld shared cache, which holds the system's
 //! libraries in place of files of their own. Read with `object` rather than
-//! through wholesym, whose reader of the cache takes an image's base from
+//! through samply-symbols, whose reader of the cache takes an image's base from
 //! the addresses of its exports, some of which, in the caches of macOS 26
 //! and later, lie below it.
 
@@ -9,14 +9,14 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use memmap2::Mmap;
-use wholesym::samply_symbols::object::macho::{self, DyldCacheHeader, MachHeader64};
-use wholesym::samply_symbols::object::read::macho::{
+use samply_symbols::object::macho::{self, DyldCacheHeader, MachHeader64};
+use samply_symbols::object::read::macho::{
     DyldCache, DyldSubCacheSlice, LoadCommandVariant, MachHeader, Segment,
 };
-use wholesym::samply_symbols::object::{
+use samply_symbols::object::{
     self, Endianness, Object, ObjectSection, ObjectSymbol, SectionKind, SymbolKind,
 };
-use wholesym::samply_symbols::relative_address_base;
+use samply_symbols::relative_address_base;
 
 /// Where macOS keeps the cache: on the sealed system volume, which only an
 /// update of the system changes.

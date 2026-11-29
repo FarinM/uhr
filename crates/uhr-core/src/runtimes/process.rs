@@ -6,7 +6,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::ops::Range;
 
-use wholesym::samply_symbols::object::{self, Object, ObjectSection, ObjectSegment, ObjectSymbol};
+use samply_symbols::object::{self, Object, ObjectSection, ObjectSegment, ObjectSymbol};
 
 use super::Error;
 use super::probe::Prober;

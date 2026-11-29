@@ -10,8 +10,8 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use wholesym::samply_symbols::object::{self, Object};
-use wholesym::samply_symbols::{
+use samply_symbols::object::{self, Object};
+use samply_symbols::{
     CandidatePathInfo, CodeId, ElfBuildId, FileAndPathHelper, FileAndPathHelperResult,
     FileLocation, LibraryInfo, OptionallySendFuture,
 };

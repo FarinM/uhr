@@ -8,11 +8,9 @@ use framehop::{Error as UnwindError, ExplicitModuleSectionInfo, FrameAddress, Mo
 use gimli::{
     BaseAddresses, CieOrFde, DebugFrame, EhFrame, EndianSlice, LittleEndian, UnwindSection,
 };
+use samply_symbols::object::{self, Object, ObjectSection, ObjectSegment, SegmentFlags, elf};
+use samply_symbols::relative_address_base;
 use tracing::debug;
-use wholesym::samply_symbols::object::{
-    self, Object, ObjectSection, ObjectSegment, SegmentFlags, elf,
-};
-use wholesym::samply_symbols::relative_address_base;
 
 use uhr_core::recording::Mapping;
 
