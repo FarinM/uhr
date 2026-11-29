@@ -263,6 +263,14 @@ fn dwarf(
         .map_err(|e| e.to_string())
 }
 
+#[derive(Debug, thiserror::Error)]
+enum SectionError {
+    #[error("{0} lies outside the file")]
+    Outside(String),
+    #[error(transparent)]
+    Dwarf(#[from] gimli::Error),
+}
+
 /// Missing sections are empty, as gimli expects.
 fn section(
     snapshot: &Snapshot,
@@ -270,7 +278,7 @@ fn section(
     object: &object::File,
     name: &str,
     endian: RunTimeEndian,
-) -> Result<Reader, gimli::Error> {
+) -> Result<Reader, SectionError> {
     let Some(section) = object.section_by_name(name) else {
         return Ok(EndianReader::new(
             Bytes::Decompressed(Arc::from(&[][..])),
@@ -279,11 +287,17 @@ fn section(
     };
     let bytes = match section.compressed_file_range() {
         Ok(range) if range.format == CompressionFormat::None => {
-            let start = offset + range.offset as usize;
-            Bytes::Mapped(
-                snapshot.clone(),
-                start..start + range.uncompressed_size as usize,
-            )
+            // A truncated file's headers still name where its sections were.
+            let within = usize::try_from(range.offset)
+                .ok()
+                .and_then(|at| offset.checked_add(at))
+                .zip(usize::try_from(range.uncompressed_size).ok())
+                .and_then(|(start, size)| Some(start..start.checked_add(size)?))
+                .filter(|within| within.end <= snapshot.len());
+            match within {
+                Some(within) => Bytes::Mapped(snapshot.clone(), within),
+                None => return Err(SectionError::Outside(name.to_owned())),
+            }
         }
         _ => Bytes::Decompressed(section.uncompressed_data().unwrap_or_default().into()),
     };
@@ -295,5 +309,49 @@ fn endian(object: &object::File) -> RunTimeEndian {
         RunTimeEndian::Little
     } else {
         RunTimeEndian::Big
+    }
+}
+
+// Builds an ELF file and writes to its section headers.
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::process::Command;
+
+    #[test]
+    fn a_section_that_ends_past_the_file_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("cut.c");
+        fs::write(&source, "int main(void) { return 0; }").unwrap();
+        let binary = dir.path().join("cut");
+        let built = Command::new("cc")
+            .arg("-g")
+            .arg("-o")
+            .args([&binary, &source])
+            .status()
+            .unwrap();
+        assert!(built.success());
+
+        let mut bytes = fs::read(&binary).unwrap();
+        let index = object::File::parse(&*bytes)
+            .unwrap()
+            .section_by_name(".debug_info")
+            .unwrap()
+            .index()
+            .0;
+        // In a 64-bit ELF header and section header.
+        let table = u64::from_le_bytes(bytes[0x28..0x30].try_into().unwrap()) as usize;
+        let entry = u16::from_le_bytes(bytes[0x3a..0x3c].try_into().unwrap()) as usize;
+        let size = table + index * entry + 0x20;
+        let length = bytes.len() as u64;
+        bytes[size..size + 8].copy_from_slice(&length.to_le_bytes());
+        fs::write(&binary, bytes).unwrap();
+
+        let problem = DebugInfo::load(&Files::default(), &binary, None).err();
+        assert_eq!(
+            problem.as_deref(),
+            Some(".debug_info lies outside the file")
+        );
     }
 }
