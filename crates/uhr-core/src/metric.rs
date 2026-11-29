@@ -1,6 +1,6 @@
 use serde::Serialize;
 
-use crate::filter::{self, Filter};
+use crate::filter::{self, Filter, Selection};
 use crate::functions::Functions;
 use crate::recording::{Mode, Recording, Signal};
 
@@ -53,13 +53,7 @@ impl Metric {
 
     /// Fails if the recording lacks what the metric is made of.
     pub(crate) fn check(self, recording: &Recording) -> Result<(), Error> {
-        let has = |signal| {
-            recording
-                .manifest
-                .streams
-                .iter()
-                .any(|s| s.signals.contains(&signal))
-        };
+        let has = |signal| recording.manifest.recorded(signal);
         match self {
             Metric::OnCPU => Ok(()),
             Metric::OffCPU | Metric::Wall if !has(Signal::OffCPUTime) => {
@@ -70,6 +64,31 @@ impl Metric {
             Metric::PageFaults => Ok(()),
         }
     }
+
+    /// What of the recording passes `filter`, for a result of this metric.
+    /// Fails if the filter does, or passes only page faults and the metric
+    /// is of none.
+    pub(crate) fn select<'a>(
+        self,
+        recording: &'a Recording,
+        functions: &Functions,
+        filter: &'a Filter,
+    ) -> Result<Selection<'a>, filter::Error> {
+        if self != Metric::PageFaults {
+            filter.without_regions()?;
+        }
+        filter.resolve(recording, functions)
+    }
+}
+
+/// `amount` as a share of `whole`, none of nothing.
+pub(crate) fn share(amount: u64, whole: u64) -> f64 {
+    ratio(amount, whole).unwrap_or(0.0)
+}
+
+/// `part` as a share of `whole`, `None` of nothing.
+pub(crate) fn ratio(part: u64, whole: u64) -> Option<f64> {
+    (whole > 0).then(|| part as f64 / whole as f64)
 }
 
 /// The metric's amount of what passed a filter, by stack.
@@ -86,40 +105,41 @@ pub(crate) struct StackAmounts {
 }
 
 impl StackAmounts {
+    fn new(recording: &Recording) -> Self {
+        Self {
+            by_stack: vec![0; recording.stacks.len()],
+            user: vec![0; recording.stacks.len()],
+            no_stack: 0,
+            samples: 0,
+            off_cpu_intervals: 0,
+        }
+    }
+
     pub fn total(&self) -> u64 {
         self.by_stack.iter().sum::<u64>() + self.no_stack
     }
 }
 
-/// Fails if the filter does.
+/// The amount of `metric` that `selected` holds, which `Metric::select` made
+/// for it.
 pub(crate) fn stack_amounts(
     recording: &Recording,
-    functions: &Functions,
-    filter: &Filter,
+    selected: &Selection,
     metric: Metric,
-) -> Result<StackAmounts, filter::Error> {
-    let mut amounts = StackAmounts {
-        by_stack: vec![0; recording.stacks.len()],
-        user: vec![0; recording.stacks.len()],
-        no_stack: 0,
-        samples: 0,
-        off_cpu_intervals: 0,
-    };
+) -> StackAmounts {
+    let mut amounts = StackAmounts::new(recording);
     if metric == Metric::PageFaults {
-        for (_, sample) in filter.page_faults(recording, functions)? {
+        for (_, sample) in selected.page_faults() {
             amounts.by_stack[sample.stack as usize] += sample.faults;
             if sample.mode == Mode::User {
                 amounts.user[sample.stack as usize] += sample.faults;
             }
             amounts.samples += 1;
         }
-        return Ok(amounts);
-    }
-    if !filter.regions.is_empty() {
-        return Err(filter::Error::RegionsOfPageFaults);
+        return amounts;
     }
     if metric != Metric::OffCPU {
-        for sample in filter.samples(recording, functions)? {
+        for sample in selected.samples() {
             match sample.stack {
                 Some(stack) => {
                     amounts.by_stack[stack as usize] += sample.cpu_ns;
@@ -133,43 +153,28 @@ pub(crate) fn stack_amounts(
         }
     }
     if metric != Metric::OnCPU {
-        for (interval, start, end) in filter.off_cpu(recording, functions)? {
-            let ns = end - start;
-            match interval.stack {
-                Some(stack) => amounts.by_stack[stack as usize] += ns,
-                None => amounts.no_stack += ns,
+        for cut in selected.off_cpu() {
+            match cut.interval.stack {
+                Some(stack) => amounts.by_stack[stack as usize] += cut.ns(),
+                None => amounts.no_stack += cut.ns(),
             }
             amounts.off_cpu_intervals += 1;
         }
     }
-    Ok(amounts)
+    amounts
 }
 
 /// The off-CPU time that passed a filter, by the stack of the wakeup that
 /// ended it. Time without a waker stack, as a preempted thread's, is
 /// `no_stack`.
-pub(crate) fn waker_amounts(
-    recording: &Recording,
-    functions: &Functions,
-    filter: &Filter,
-) -> Result<StackAmounts, filter::Error> {
-    let mut amounts = StackAmounts {
-        by_stack: vec![0; recording.stacks.len()],
-        user: vec![0; recording.stacks.len()],
-        no_stack: 0,
-        samples: 0,
-        off_cpu_intervals: 0,
-    };
-    if !filter.regions.is_empty() {
-        return Err(filter::Error::RegionsOfPageFaults);
-    }
-    for (interval, start, end) in filter.off_cpu(recording, functions)? {
-        let ns = end - start;
-        match interval.wakeup.as_ref().and_then(|w| w.stack) {
-            Some(stack) => amounts.by_stack[stack as usize] += ns,
-            None => amounts.no_stack += ns,
+pub(crate) fn waker_amounts(recording: &Recording, selected: &Selection) -> StackAmounts {
+    let mut amounts = StackAmounts::new(recording);
+    for cut in selected.off_cpu() {
+        match cut.interval.wakeup.as_ref().and_then(|w| w.stack) {
+            Some(stack) => amounts.by_stack[stack as usize] += cut.ns(),
+            None => amounts.no_stack += cut.ns(),
         }
         amounts.off_cpu_intervals += 1;
     }
-    Ok(amounts)
+    amounts
 }

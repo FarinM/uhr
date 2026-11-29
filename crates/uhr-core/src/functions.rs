@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use serde::Serialize;
 
-use crate::recording::{InterpretedCode, KERNEL, Origin, Recording, bpf_program};
+use crate::recording::{Frame, InterpretedCode, KERNEL, Mapping, Origin, Recording, bpf_program};
 use crate::runtimes::{JitCode, RUNTIMES, binary_runtime, jit_code, starts_tell_apart};
 use crate::symbols::{FrameName, Symbols};
 
@@ -77,6 +77,12 @@ pub struct SourceLine {
 /// function, and debug symbols split it up.
 const ENTRY_POINT: &str = "EntryPoint";
 
+/// Where `function` is called outermost on a stack, whose functions `path`
+/// are leaf first, as `Functions::expand` gives them.
+pub(crate) fn outermost_call(path: &[u32], function: u32) -> Option<usize> {
+    path.iter().rposition(|&f| f == function)
+}
+
 /// What identifies a function's file. Copies of one binary at different
 /// paths share a build-id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -134,11 +140,12 @@ enum Jit<'a> {
 }
 
 /// Where one of the program's functions starts in its file, which tells
-/// apart functions of one name, as two classes' methods can be.
+/// apart functions of one name, as two classes' methods can be. Written as
+/// `line` or `line:column`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct Start {
-    line: u32,
-    column: Option<u32>,
+pub(crate) struct Start {
+    pub(crate) line: u32,
+    pub(crate) column: Option<u32>,
 }
 
 impl Start {
@@ -222,187 +229,238 @@ pub(crate) struct Step {
     pub(crate) line: Option<u32>,
 }
 
+/// The functions and lines found in the frames so far, each kept once.
+struct Builder<'a> {
+    recording: &'a Recording,
+    symbols: Option<&'a Symbols>,
+    ids: HashMap<Key<'a>, u32>,
+    functions: Vec<Function>,
+    roles: Vec<Role>,
+    starts: Vec<Option<Start>>,
+    line_ids: HashMap<(&'a str, u32), u32>,
+    lines: Vec<SourceLine>,
+}
+
+impl<'a> Builder<'a> {
+    /// The functions of a frame, innermost inlined call first, by the kind
+    /// of code it ran.
+    fn chain(&mut self, frame_id: usize, frame: &'a Frame) -> Vec<Step> {
+        let alone = self
+            .interpreted(frame)
+            .or_else(|| self.jit(frame))
+            .or_else(|| self.unmapped_kernel(frame_id, frame));
+        match alone {
+            Some(step) => vec![step],
+            None => self.native(frame_id, frame),
+        }
+    }
+
+    fn mapping(&self, frame: &Frame) -> Option<&'a Mapping> {
+        let recording = self.recording;
+        frame.mapping.map(|m| &recording.mappings[m as usize])
+    }
+
+    fn line(&mut self, place: Option<(&'a str, u32)>) -> Option<u32> {
+        let place = place?;
+        Some(*self.line_ids.entry(place).or_insert_with(|| {
+            self.lines.push(SourceLine {
+                file: place.0.to_owned(),
+                line: place.1,
+            });
+            self.lines.len() as u32 - 1
+        }))
+    }
+
+    /// The function `code` of the file `frame` is of, which `make` gives
+    /// if it is new.
+    fn function(&mut self, frame: &Frame, code: Code<'a>, make: impl FnOnce() -> Function) -> u32 {
+        // The same runtime code in other processes, or other copies of it,
+        // is one function.
+        let runtime = matches!(code, Code::Jit(_) | Code::Unnamed(_));
+        let module = module(self.mapping(frame)).filter(|_| !runtime);
+        let origin = (!runtime).then_some(frame.origin);
+        *self.ids.entry((origin, module, code)).or_insert_with(|| {
+            let function = make();
+            self.roles.push(role(&function, code));
+            self.starts.push(match code {
+                Code::Jit(Jit::Function { start, .. }) => start,
+                Code::Inlined { line, .. } => line.map(|line| Start { line, column: None }),
+                _ => None,
+            });
+            self.functions.push(function);
+            self.functions.len() as u32 - 1
+        })
+    }
+
+    /// Of a frame an interpreter ran, once its code has names.
+    fn interpreted(&mut self, frame: &'a Frame) -> Option<Step> {
+        let interpreted = frame.interpreted.filter(|_| self.symbols.is_some())?;
+        let code: &'a InterpretedCode = &self.recording.interpreted_code[interpreted.code as usize];
+        let key = match (&code.name, &code.file) {
+            (Some(name), Some(file)) => Code::Jit(Jit::Function {
+                runtime: &code.runtime,
+                file,
+                name: Some(name.as_str()).filter(|name| !name.is_empty()),
+                start: interpreted_start(code),
+            }),
+            _ => Code::Unnamed(&code.runtime),
+        };
+        let function = self.function(frame, key, || interpreted_function(code));
+        let place = code.file.as_deref().zip(interpreted.line);
+        Some(Step {
+            function,
+            line: self.line(place),
+        })
+    }
+
+    /// Of a frame in code a runtime compiled and named in its perf map.
+    fn jit(&mut self, frame: &'a Frame) -> Option<Step> {
+        let symbol = self.symbols.and(self.recording.jit_symbol(frame))?;
+        let code = jit_code(&symbol.name);
+        let key = match code {
+            Some(JitCode {
+                runtime,
+                function: Some(f),
+            }) => Jit::Function {
+                runtime,
+                file: f.file,
+                name: f.name,
+                start: f.start.and_then(Start::parse),
+            },
+            _ => Jit::Named(&symbol.name),
+        };
+        let function = self.function(frame, Code::Jit(key), || jit_function(&symbol.name, code));
+        Some(Step {
+            function,
+            line: None,
+        })
+    }
+
+    /// Of a frame in kernel code outside every mapping, as a BPF program.
+    fn unmapped_kernel(&mut self, frame_id: usize, frame: &'a Frame) -> Option<Step> {
+        if frame.mapping.is_some() {
+            return None;
+        }
+        let symbols = self.symbols?;
+        let symbol = self.recording.kernel_symbol(frame)?;
+        let program = bpf_program(&symbol.name);
+        let code = match program {
+            Some(program) => Code::Bpf(program),
+            None => Code::Unmapped(symbol.start),
+        };
+        let name = symbols.names[frame_id].as_ref().and_then(FrameName::symbol);
+        let function = self.function(frame, code, || Function {
+            id: program.map(|program| format!("bpf+{program}")),
+            name: name.map(str::to_owned),
+            placeholder: None,
+            inlined: false,
+            module: Some(match &symbol.module {
+                Some(module) => format!("[{module}]"),
+                None => KERNEL.to_owned(),
+            }),
+            build_id: None,
+            function_address: None,
+            file: None,
+            origin: frame.origin,
+        });
+        Some(Step {
+            function,
+            line: None,
+        })
+    }
+
+    /// Of a frame in a file's code: the calls inlined there, then the
+    /// function the machine code belongs to.
+    fn native(&mut self, frame_id: usize, frame: &'a Frame) -> Vec<Step> {
+        let symbols = self.symbols;
+        let mapping = self.mapping(frame);
+        let module = module(mapping);
+        let inline = symbols.map_or(&[][..], |s| &s.inline[frame_id]);
+        let mut chain = Vec::with_capacity(inline.len().max(1));
+        for call in inline.iter().take(inline.len().saturating_sub(1)) {
+            let (name, file, declared_at) = (
+                call.function.as_deref(),
+                call.decl_file.as_deref(),
+                call.decl_line,
+            );
+            let code = Code::Inlined {
+                name,
+                file,
+                line: declared_at,
+            };
+            let function = self.function(frame, code, || Function {
+                id: module.zip(name).map(|(module, name)| {
+                    let at = declared_at.map(|l| l.to_string()).unwrap_or_default();
+                    let hash = fnv1a(&[name, file.unwrap_or_default(), &at]);
+                    format!("{}+inline:{hash:016x}", module.as_str())
+                }),
+                name: name.map(str::to_owned),
+                placeholder: None,
+                inlined: true,
+                module: mapping.map(|m| m.path.clone()),
+                build_id: mapping.and_then(|m| m.build_id.clone()),
+                function_address: None,
+                file: file.map(str::to_owned),
+                origin: frame.origin,
+            });
+            chain.push(Step {
+                function,
+                line: self.line(call.file.as_deref().zip(call.line)),
+            });
+        }
+        let address = symbols.and_then(|s| s.function_addresses[frame_id]);
+        let function = self.function(frame, Code::Start(address), || {
+            let name = symbols.and_then(|s| s.names[frame_id].as_ref());
+            let placeholder = match name {
+                Some(FrameName::Placeholder(label)) => Some(label.clone()),
+                _ => None,
+            };
+            let boundary = placeholder.as_deref() != Some(ENTRY_POINT);
+            Function {
+                id: module
+                    .zip(address)
+                    .filter(|_| boundary)
+                    .map(|(module, address)| format!("{}+0x{address:x}", module.as_str())),
+                name: name.and_then(FrameName::symbol).map(str::to_owned),
+                placeholder,
+                inlined: false,
+                module: mapping.map(|m| m.path.clone()),
+                build_id: mapping.and_then(|m| m.build_id.clone()),
+                function_address: address,
+                file: inline.last().and_then(|outer| outer.decl_file.clone()),
+                origin: frame.origin,
+            }
+        });
+        chain.push(Step {
+            function,
+            line: self.line(inline.last().and_then(|o| o.file.as_deref().zip(o.line))),
+        });
+        chain
+    }
+}
+
+fn module(mapping: Option<&Mapping>) -> Option<Module<'_>> {
+    mapping.map(|m| match &m.build_id {
+        Some(id) => Module::BuildId(id),
+        None => Module::Path(&m.path),
+    })
+}
+
 impl Functions {
     pub(crate) fn new<'a>(recording: &'a Recording, symbols: Option<&'a Symbols>) -> Self {
-        let mut ids: HashMap<Key<'a>, u32> = HashMap::new();
-        let mut functions = Vec::new();
-        let mut roles = Vec::new();
-        let mut starts = Vec::new();
-        let mut line_ids: HashMap<(&'a str, u32), u32> = HashMap::new();
-        let mut lines = Vec::new();
-        let mut line = |place: Option<(&'a str, u32)>| {
-            let place = place?;
-            Some(*line_ids.entry(place).or_insert_with(|| {
-                lines.push(SourceLine {
-                    file: place.0.to_owned(),
-                    line: place.1,
-                });
-                lines.len() as u32 - 1
-            }))
+        let mut builder = Builder {
+            recording,
+            symbols,
+            ids: HashMap::new(),
+            functions: Vec::new(),
+            roles: Vec::new(),
+            starts: Vec::new(),
+            line_ids: HashMap::new(),
+            lines: Vec::new(),
         };
-        let chains = recording
-            .frames
-            .iter()
-            .enumerate()
-            .map(|(frame_id, frame)| {
-                let mapping = frame.mapping.map(|m| &recording.mappings[m as usize]);
-                let module = mapping.map(|m| match &m.build_id {
-                    Some(id) => Module::BuildId(id),
-                    None => Module::Path(&m.path),
-                });
-                let inline = symbols.map_or(&[][..], |s| &s.inline[frame_id]);
-                let mut function = |code: Code<'a>, make: &dyn Fn() -> Function| {
-                    // The same runtime code in other processes, or other
-                    // copies of it, is one function.
-                    let runtime = matches!(code, Code::Jit(_) | Code::Unnamed(_));
-                    let module = module.filter(|_| !runtime);
-                    let origin = (!runtime).then_some(frame.origin);
-                    *ids.entry((origin, module, code)).or_insert_with(|| {
-                        let function = make();
-                        roles.push(role(&function, code));
-                        starts.push(match code {
-                            Code::Jit(Jit::Function { start, .. }) => start,
-                            Code::Inlined { line, .. } => {
-                                line.map(|line| Start { line, column: None })
-                            }
-                            _ => None,
-                        });
-                        functions.push(function);
-                        functions.len() as u32 - 1
-                    })
-                };
-                if let Some(interpreted) = frame.interpreted.filter(|_| symbols.is_some()) {
-                    let code = &recording.interpreted_code[interpreted.code as usize];
-                    let key = match (&code.name, &code.file) {
-                        (Some(name), Some(file)) => Code::Jit(Jit::Function {
-                            runtime: &code.runtime,
-                            file,
-                            name: Some(name.as_str()).filter(|name| !name.is_empty()),
-                            start: interpreted_start(code),
-                        }),
-                        _ => Code::Unnamed(&code.runtime),
-                    };
-                    let id = function(key, &|| interpreted_function(code));
-                    let place = code.file.as_deref().zip(interpreted.line);
-                    return vec![Step {
-                        function: id,
-                        line: line(place),
-                    }];
-                }
-                if let Some(symbol) = symbols.and(recording.jit_symbol(frame)) {
-                    let code = jit_code(&symbol.name);
-                    let key = match code {
-                        Some(JitCode {
-                            runtime,
-                            function: Some(f),
-                        }) => Jit::Function {
-                            runtime,
-                            file: f.file,
-                            name: f.name,
-                            start: f.start.and_then(Start::parse),
-                        },
-                        _ => Jit::Named(&symbol.name),
-                    };
-                    let id = function(Code::Jit(key), &|| jit_function(&symbol.name, code));
-                    return vec![Step {
-                        function: id,
-                        line: None,
-                    }];
-                }
-                if frame.mapping.is_none()
-                    && let Some(symbol) = symbols.and(recording.kernel_symbol(frame))
-                {
-                    let program = bpf_program(&symbol.name);
-                    let code = match program {
-                        Some(program) => Code::Bpf(program),
-                        None => Code::Unmapped(symbol.start),
-                    };
-                    let name = symbols
-                        .and_then(|s| s.names[frame_id].as_ref())
-                        .and_then(FrameName::symbol);
-                    let id = function(code, &|| Function {
-                        id: program.map(|program| format!("bpf+{program}")),
-                        name: name.map(str::to_owned),
-                        placeholder: None,
-                        inlined: false,
-                        module: Some(match &symbol.module {
-                            Some(module) => format!("[{module}]"),
-                            None => KERNEL.to_owned(),
-                        }),
-                        build_id: None,
-                        function_address: None,
-                        file: None,
-                        origin: frame.origin,
-                    });
-                    return vec![Step {
-                        function: id,
-                        line: None,
-                    }];
-                }
-                let mut chain: Vec<Step> = inline
-                    .iter()
-                    .take(inline.len().saturating_sub(1))
-                    .map(|call| {
-                        let (name, file, declared_at) = (
-                            call.function.as_deref(),
-                            call.decl_file.as_deref(),
-                            call.decl_line,
-                        );
-                        let code = Code::Inlined {
-                            name,
-                            file,
-                            line: declared_at,
-                        };
-                        let id = function(code, &|| Function {
-                            id: module.zip(name).map(|(module, name)| {
-                                let at = declared_at.map(|l| l.to_string()).unwrap_or_default();
-                                let hash = fnv1a(&[name, file.unwrap_or_default(), &at]);
-                                format!("{}+inline:{hash:016x}", module.as_str())
-                            }),
-                            name: name.map(str::to_owned),
-                            placeholder: None,
-                            inlined: true,
-                            module: mapping.map(|m| m.path.clone()),
-                            build_id: mapping.and_then(|m| m.build_id.clone()),
-                            function_address: None,
-                            file: file.map(str::to_owned),
-                            origin: frame.origin,
-                        });
-                        Step {
-                            function: id,
-                            line: line(call.file.as_deref().zip(call.line)),
-                        }
-                    })
-                    .collect();
-                let address = symbols.and_then(|s| s.function_addresses[frame_id]);
-                let id = function(Code::Start(address), &|| {
-                    let name = symbols.and_then(|s| s.names[frame_id].as_ref());
-                    let placeholder = match name {
-                        Some(FrameName::Placeholder(label)) => Some(label.clone()),
-                        _ => None,
-                    };
-                    let boundary = placeholder.as_deref() != Some(ENTRY_POINT);
-                    Function {
-                        id: module
-                            .zip(address)
-                            .filter(|_| boundary)
-                            .map(|(module, address)| format!("{}+0x{address:x}", module.as_str())),
-                        name: name.and_then(FrameName::symbol).map(str::to_owned),
-                        placeholder,
-                        inlined: false,
-                        module: mapping.map(|m| m.path.clone()),
-                        build_id: mapping.and_then(|m| m.build_id.clone()),
-                        function_address: address,
-                        file: inline.last().and_then(|outer| outer.decl_file.clone()),
-                        origin: frame.origin,
-                    }
-                });
-                chain.push(Step {
-                    function: id,
-                    line: line(inline.last().and_then(|o| o.file.as_deref().zip(o.line))),
-                });
-                chain
-            })
+        let frames = recording.frames.iter().enumerate();
+        let chains = frames
+            .map(|(frame_id, frame)| builder.chain(frame_id, frame))
             .collect();
         Self {
             chains,
@@ -411,10 +469,10 @@ impl Functions {
                 .iter()
                 .map(|frame| frame.interpreted.is_some())
                 .collect(),
-            functions,
-            roles,
-            starts,
-            lines,
+            functions: builder.functions,
+            roles: builder.roles,
+            starts: builder.starts,
+            lines: builder.lines,
             symbolized: symbols.is_some(),
         }
     }
@@ -480,10 +538,9 @@ impl Functions {
         leaf
     }
 
-    /// Where a function starts or is declared in its file, as `line` or
-    /// `line:column`, where known.
-    pub(crate) fn start(&self, id: u32) -> Option<String> {
-        self.starts[id as usize].map(|start| start.to_string())
+    /// Where a function starts or is declared in its file, where known.
+    pub(crate) fn start(&self, id: u32) -> Option<Start> {
+        self.starts[id as usize]
     }
 
     pub(crate) fn line(&self, id: u32) -> &SourceLine {

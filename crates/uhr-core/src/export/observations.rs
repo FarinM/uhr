@@ -5,8 +5,8 @@ use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 use serde_json::{Value, json};
 
-use super::{Builder, Error, ObservationCounts, firefox, relative_ms};
-use crate::filter::Filter;
+use super::{Builder, ObservationCounts, firefox, relative_ms};
+use crate::filter::Selection;
 use crate::recording::{MemoryReading, Mode, ThreadState, Waker};
 
 /// What a marker says of its observation, under the keys of its schema.
@@ -19,7 +19,7 @@ pub(super) struct MarkerData {
 }
 
 enum Payload {
-    OffCpu {
+    OffCPU {
         state: ThreadState,
         /// `None` without a wakeup.
         waker: Option<Arc<str>>,
@@ -55,7 +55,7 @@ impl Serialize for MarkerData {
             false => "not recorded",
         };
         match &self.payload {
-            Payload::OffCpu {
+            Payload::OffCPU {
                 state,
                 waker,
                 stack_recorded,
@@ -106,13 +106,14 @@ impl Serialize for MarkerData {
 impl Builder<'_> {
     pub(super) fn observations(
         &mut self,
-        filter: &Filter,
-    ) -> Result<(ObservationCounts, Vec<firefox::Counter>), Error> {
+        selected: &Selection,
+    ) -> (ObservationCounts, Vec<firefox::Counter>) {
         let mut counts = ObservationCounts::default();
         // One label for all the waits a thread ended.
         let mut wakers: HashMap<(u32, u32, &str), Arc<str>> = HashMap::new();
         let interrupt: Arc<str> = "interrupt".into();
-        for (interval, start, end) in filter.off_cpu(self.recording, self.functions)? {
+        for cut in selected.off_cpu() {
+            let (interval, start, end) = (cut.interval, cut.start_ns, cut.end_ns);
             let thread = self.thread(interval.pid, interval.tid, interval.start_ns);
             let waker = interval.wakeup.as_ref().map(|w| match &w.waker {
                 Waker::Thread { pid, tid, name } => wakers
@@ -121,28 +122,27 @@ impl Builder<'_> {
                     .clone(),
                 Waker::Interrupt => interrupt.clone(),
             });
-            let wakeup = interval.wakeup.as_ref().map(|w| w.time_ns);
-            let data = |state: ThreadState| Payload::OffCpu {
+            let data = |state: ThreadState| Payload::OffCPU {
                 state,
                 waker: waker.clone(),
                 stack_recorded: interval.stack.is_some(),
             };
-            if let Some(wakeup) = wakeup {
-                if start < wakeup {
+            if let Some(woken) = cut.woken_ns() {
+                if start < woken {
                     self.marker(
                         thread,
                         "Off CPU: blocked",
                         start,
-                        Some(end.min(wakeup)),
+                        Some(woken),
                         interval.stack,
                         data(ThreadState::Blocked),
                     );
                 }
-                if end > wakeup {
+                if woken < end {
                     self.marker(
                         thread,
                         "Off CPU: runnable",
-                        start.max(wakeup),
+                        woken,
                         Some(end),
                         interval.stack,
                         data(ThreadState::Runnable),
@@ -160,9 +160,7 @@ impl Builder<'_> {
             }
             if let Some((wakeup, waker)) = interval.wakeup.as_ref().zip(waker)
                 && (start..=end).contains(&wakeup.time_ns)
-                && filter
-                    .to_ns
-                    .is_none_or(|to| wakeup.time_ns < self.start.saturating_add(to))
+                && selected.in_time_range(wakeup.time_ns)
             {
                 let data = Payload::Wakeup {
                     waker,
@@ -171,9 +169,9 @@ impl Builder<'_> {
                 self.marker(thread, "Wakeup", wakeup.time_ns, None, wakeup.stack, data);
             }
             counts.off_cpu_intervals += 1;
-            counts.off_cpu_ns += end - start;
+            counts.off_cpu_ns += cut.ns();
         }
-        for (_, fault) in filter.page_faults(self.recording, self.functions)? {
+        for (_, fault) in selected.page_faults() {
             let thread = self.thread(fault.pid, fault.tid, fault.time_ns);
             self.marker(
                 thread,
@@ -191,7 +189,7 @@ impl Builder<'_> {
         }
         let mut counters = Vec::<firefox::Counter>::new();
         let mut counter_ids = BTreeMap::<usize, (usize, u64)>::new();
-        if let Some(readings) = filter.memory(self.recording) {
+        if let Some(readings) = selected.memory() {
             let mut readings: Vec<_> = readings.collect();
             readings.sort_by_key(|r| r.time_ns);
             for reading in readings {
@@ -228,7 +226,7 @@ impl Builder<'_> {
                 counts.memory_readings += 1;
             }
         }
-        Ok((counts, counters))
+        (counts, counters)
     }
 
     fn marker(

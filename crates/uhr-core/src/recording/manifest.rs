@@ -40,6 +40,38 @@ impl Manifest {
             kernel_symbols,
         }
     }
+
+    /// Whether a collector captured `signal`.
+    pub fn recorded(&self, signal: Signal) -> bool {
+        self.streams.iter().any(|s| s.signals.contains(&signal))
+    }
+
+    /// Why its numbers break the format, if they do: results divide by
+    /// them and take their differences unchecked.
+    pub(crate) fn check(&self) -> Result<(), String> {
+        if let Some((start, end)) = self.start_ns.zip(self.end_ns)
+            && end < start
+        {
+            return Err("the capture ends before it starts".into());
+        }
+        for stream in &self.streams {
+            let sampling = stream.collector.sampling();
+            if sampling.is_some_and(|sampling| sampling.frequency_hz == 0) {
+                return Err(format!("stream {} samples at 0 Hz", stream.id));
+            }
+            if let Collector::Ebpf {
+                call_interval_ns: Some(0),
+                ..
+            } = stream.collector
+            {
+                return Err(format!(
+                    "stream {} counts calls in intervals of no time",
+                    stream.id
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The system the target ran on, which says how to read what was recorded,
@@ -49,6 +81,16 @@ impl Manifest {
 pub struct Platform {
     pub os: String,
     pub arch: String,
+}
+
+impl Platform {
+    pub fn is_linux(&self) -> bool {
+        self.os == "linux"
+    }
+
+    pub fn is_macos(&self) -> bool {
+        self.os == "macos"
+    }
 }
 
 /// Whether the names of kernel code were saved while recording, the only

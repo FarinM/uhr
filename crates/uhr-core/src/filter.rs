@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
@@ -69,145 +70,50 @@ impl Filter {
         *self == Self::default()
     }
 
-    /// Fails if `under` names a function that is not in the stacks, or a
-    /// name several functions share, or `syscalls` a syscall no stack is
-    /// in.
-    pub(crate) fn samples<'a>(
+    /// Works out what passes, once for all the tables a result reads. Fails
+    /// if `under` names a function that is not in the stacks, or a name
+    /// several functions share, or `syscalls` a syscall no stack is in.
+    pub(crate) fn resolve<'a>(
         &'a self,
         recording: &'a Recording,
         functions: &Functions,
-    ) -> Result<impl Iterator<Item = &'a Sample> + 'a, Error> {
-        // They were in no region of memory.
-        let samples = match self.regions.is_empty() {
-            true => &recording.samples[..],
-            false => &[],
-        };
-        let taken = self.taken(recording, functions, samples, |s| Taken {
-            pid: s.pid,
-            tid: s.tid,
-            mode: s.mode,
-            time_ns: s.time_ns,
-            stack: s.stack,
-        })?;
-        Ok(taken.map(|(_, sample)| sample))
+    ) -> Result<Selection<'a>, Error> {
+        Ok(Selection {
+            filter: self,
+            recording,
+            stacks: self.stacks(recording, functions)?,
+            in_regions: (!self.regions.is_empty()).then(|| regions::of_faults(recording)),
+            names: (!self.thread_names.is_empty()).then(|| NameMatcher::new(recording)),
+            range: self.time_range(recording.manifest.start_ns),
+            user_outside: !self.syscalls.is_empty() && syscalls::by_user_frames(recording),
+        })
     }
 
-    /// The page-fault samples that pass, with their places in the
-    /// recording's. Fails as `samples` does.
-    pub(crate) fn page_faults<'a>(
-        &'a self,
-        recording: &'a Recording,
-        functions: &Functions,
-    ) -> Result<impl Iterator<Item = (usize, &'a FaultSample)> + 'a, Error> {
-        let in_regions = (!self.regions.is_empty()).then(|| regions::of_faults(recording));
-        let taken = self.taken(recording, functions, &recording.page_faults, |s| Taken {
-            pid: s.pid,
-            tid: s.tid,
-            mode: s.mode,
-            time_ns: s.time_ns,
-            stack: Some(s.stack),
-        })?;
-        Ok(taken.filter(move |&(at, _)| {
-            in_regions.as_ref().is_none_or(|in_regions| {
-                in_regions[at]
-                    .is_some_and(|row| self.regions.contains(&recording.regions[row as usize].kind))
-            })
-        }))
+    /// Whether only page faults can pass: with a filter by region, as
+    /// nothing else was in a region of memory.
+    pub(crate) fn only_page_faults(&self) -> bool {
+        !self.regions.is_empty()
     }
 
-    /// What passes of `taken`, samples of threads on CPU, as `of` says, with
-    /// their places in it.
-    fn taken<'a, T>(
-        &'a self,
-        recording: &'a Recording,
-        functions: &Functions,
-        taken: &'a [T],
-        of: fn(&T) -> Taken,
-    ) -> Result<impl Iterator<Item = (usize, &'a T)> + 'a, Error> {
-        let stacks = self.stacks(recording, functions)?;
-        let mut names = (!self.thread_names.is_empty()).then(|| NameMatcher::new(recording));
-        let start_ns = recording.manifest.start_ns;
-        let user_outside = !self.syscalls.is_empty() && syscalls::by_user_frames(recording);
-        Ok(taken.iter().enumerate().filter(move |(_, sample)| {
-            let sample = of(sample);
-            (self.pids.is_empty() || self.pids.contains(&sample.pid))
-                && (self.tids.is_empty() || self.tids.contains(&sample.tid))
-                && (self.modes.is_empty() || self.modes.contains(&sample.mode))
-                && !(user_outside && sample.mode == Mode::User)
-                && self.in_time_range(sample.time_ns, start_ns)
-                && stacks
-                    .as_ref()
-                    .is_none_or(|stacks| sample.stack.is_some_and(|stack| stacks[stack as usize]))
-                && names
-                    .as_mut()
-                    .is_none_or(|names| names.matches(self, sample.pid, sample.tid, sample.time_ns))
-        }))
+    /// Fails for a filter only page faults pass, for a result that has
+    /// none: it would show nothing, as though nothing were. A result that
+    /// has them too leaves the rest out without a word.
+    pub(crate) fn without_regions(&self) -> Result<(), Error> {
+        match self.only_page_faults() {
+            true => Err(Error::RegionsOfPageFaults),
+            false => Ok(()),
+        }
     }
 
-    /// The off-CPU intervals that pass, each with how long it lies in the
-    /// time range. Fails like `samples`.
-    /// The off-CPU intervals that pass, each with its start and end cut to
-    /// the time range.
-    pub(crate) fn off_cpu<'a>(
-        &'a self,
-        recording: &'a Recording,
-        functions: &Functions,
-    ) -> Result<impl Iterator<Item = (&'a OffCPUInterval, u64, u64)> + 'a, Error> {
-        let stacks = self.stacks(recording, functions)?;
-        let mut names = (!self.thread_names.is_empty()).then(|| NameMatcher::new(recording));
-        let range = self.time_range(recording.manifest.start_ns);
-        Ok(recording.off_cpu.iter().filter_map(move |interval| {
-            let (start, end) =
-                range.map(|(from, to)| (interval.start_ns.max(from), interval.end_ns.min(to)))?;
-            let passes = self.modes.is_empty()
-                && self.regions.is_empty()
-                && start < end
-                && (self.pids.is_empty() || self.pids.contains(&interval.pid))
-                && (self.tids.is_empty() || self.tids.contains(&interval.tid))
-                && stacks.as_ref().is_none_or(|stacks| {
-                    interval.stack.is_some_and(|stack| stacks[stack as usize])
-                })
-                && names.as_mut().is_none_or(|names| {
-                    names.matches(self, interval.pid, interval.tid, interval.start_ns)
-                });
-            passes.then_some((interval, start, end))
-        }))
-    }
-
-    /// The memory readings that pass. `None` for a filter they can't take:
-    /// memory is read per process, not per thread, mode or stack.
-    pub(crate) fn memory<'a>(
-        &'a self,
-        recording: &'a Recording,
-    ) -> Option<impl Iterator<Item = &'a MemoryReading> + 'a> {
-        let per_process = self.tids.is_empty()
+    /// Whether memory readings can pass: memory is read per process, not
+    /// per thread, mode or stack.
+    pub(crate) fn takes_memory(&self) -> bool {
+        self.tids.is_empty()
             && self.thread_names.is_empty()
             && self.modes.is_empty()
             && self.under.is_empty()
             && self.syscalls.is_empty()
-            && self.regions.is_empty();
-        let start_ns = recording.manifest.start_ns;
-        per_process.then(|| {
-            recording.memory.iter().filter(move |reading| {
-                (self.pids.is_empty() || self.pids.contains(&reading.pid))
-                    && self.in_time_range(reading.time_ns, start_ns)
-            })
-        })
-    }
-
-    /// The readings of memory by kind of region that pass, as `memory`.
-    pub(crate) fn region_memory<'a>(
-        &'a self,
-        recording: &'a Recording,
-    ) -> Option<impl Iterator<Item = &'a RegionMemory> + 'a> {
-        let per_process = self.memory(recording).is_some();
-        let start_ns = recording.manifest.start_ns;
-        per_process.then(|| {
-            recording.region_memory.iter().filter(move |reading| {
-                (self.pids.is_empty() || self.pids.contains(&reading.pid))
-                    && self.in_time_range(reading.time_ns, start_ns)
-            })
-        })
+            && !self.only_page_faults()
     }
 
     /// Whether each stack passes `under` and `syscalls`. `None` without
@@ -336,10 +242,163 @@ impl Filter {
             self.to_ns.map_or(u64::MAX, |to| start.saturating_add(to)),
         ))
     }
+}
 
-    fn in_time_range(&self, time_ns: u64, start_ns: Option<u64>) -> bool {
-        self.time_range(start_ns)
+/// What of one recording passes a filter.
+pub(crate) struct Selection<'a> {
+    filter: &'a Filter,
+    recording: &'a Recording,
+    /// Whether each stack passes `under` and `syscalls`. `None` without
+    /// either.
+    stacks: Option<Vec<bool>>,
+    /// The region each page-fault sample was in, with a filter by region.
+    in_regions: Option<Vec<Option<u32>>>,
+    names: Option<NameMatcher<'a>>,
+    /// In absolute times, end exclusive. `None` if nothing can be in it.
+    range: Option<(u64, u64)>,
+    /// With a filter by syscall, where user frames tell the syscall: a
+    /// sample in user mode is in none.
+    user_outside: bool,
+}
+
+impl<'a> Selection<'a> {
+    /// The CPU samples that pass.
+    pub(crate) fn samples(&self) -> impl Iterator<Item = &'a Sample> + '_ {
+        let samples = match self.filter.only_page_faults() {
+            true => &[],
+            false => &self.recording.samples[..],
+        };
+        let taken = self.taken(samples, |s| Taken {
+            pid: s.pid,
+            tid: s.tid,
+            mode: s.mode,
+            time_ns: s.time_ns,
+            stack: s.stack,
+        });
+        taken.map(|(_, sample)| sample)
+    }
+
+    /// The page-fault samples that pass, with their places in the
+    /// recording's.
+    pub(crate) fn page_faults(&self) -> impl Iterator<Item = (usize, &'a FaultSample)> + '_ {
+        let (filter, recording) = (self.filter, self.recording);
+        let taken = self.taken(&recording.page_faults, |s| Taken {
+            pid: s.pid,
+            tid: s.tid,
+            mode: s.mode,
+            time_ns: s.time_ns,
+            stack: Some(s.stack),
+        });
+        taken.filter(move |&(at, _)| {
+            self.in_regions.as_ref().is_none_or(|in_regions| {
+                in_regions[at].is_some_and(|row| {
+                    filter
+                        .regions
+                        .contains(&recording.regions[row as usize].kind)
+                })
+            })
+        })
+    }
+
+    /// What passes of `taken`, samples of threads on CPU, as `of` says, with
+    /// their places in it.
+    fn taken<T>(
+        &self,
+        taken: &'a [T],
+        of: fn(&T) -> Taken,
+    ) -> impl Iterator<Item = (usize, &'a T)> + '_ {
+        let filter = self.filter;
+        taken.iter().enumerate().filter(move |(_, sample)| {
+            let sample = of(sample);
+            (filter.pids.is_empty() || filter.pids.contains(&sample.pid))
+                && (filter.tids.is_empty() || filter.tids.contains(&sample.tid))
+                && (filter.modes.is_empty() || filter.modes.contains(&sample.mode))
+                && !(self.user_outside && sample.mode == Mode::User)
+                && self.in_time_range(sample.time_ns)
+                && self
+                    .stacks
+                    .as_ref()
+                    .is_none_or(|stacks| sample.stack.is_some_and(|stack| stacks[stack as usize]))
+                && self.names.as_ref().is_none_or(|names| {
+                    names.matches(filter, sample.pid, sample.tid, sample.time_ns)
+                })
+        })
+    }
+
+    /// The off-CPU intervals that pass, each cut to the time range. None
+    /// with a filter by mode: time off CPU has none.
+    pub(crate) fn off_cpu(&self) -> impl Iterator<Item = Cut<'a>> + '_ {
+        let filter = self.filter;
+        self.recording.off_cpu.iter().filter_map(move |interval| {
+            let (start_ns, end_ns) = self
+                .range
+                .map(|(from, to)| (interval.start_ns.max(from), interval.end_ns.min(to)))?;
+            let passes = filter.modes.is_empty()
+                && !filter.only_page_faults()
+                && start_ns < end_ns
+                && (filter.pids.is_empty() || filter.pids.contains(&interval.pid))
+                && (filter.tids.is_empty() || filter.tids.contains(&interval.tid))
+                && self.stacks.as_ref().is_none_or(|stacks| {
+                    interval.stack.is_some_and(|stack| stacks[stack as usize])
+                })
+                && self.names.as_ref().is_none_or(|names| {
+                    names.matches(filter, interval.pid, interval.tid, interval.start_ns)
+                });
+            passes.then_some(Cut {
+                interval,
+                start_ns,
+                end_ns,
+            })
+        })
+    }
+
+    /// The memory readings that pass. `None` for a filter they can't take.
+    pub(crate) fn memory(&self) -> Option<impl Iterator<Item = &'a MemoryReading> + '_> {
+        let filter = self.filter;
+        filter.takes_memory().then(|| {
+            self.recording.memory.iter().filter(move |reading| {
+                (filter.pids.is_empty() || filter.pids.contains(&reading.pid))
+                    && self.in_time_range(reading.time_ns)
+            })
+        })
+    }
+
+    /// The readings of memory by kind of region that pass, as `memory`.
+    pub(crate) fn region_memory(&self) -> Option<impl Iterator<Item = &'a RegionMemory> + '_> {
+        let filter = self.filter;
+        filter.takes_memory().then(|| {
+            self.recording.region_memory.iter().filter(move |reading| {
+                (filter.pids.is_empty() || filter.pids.contains(&reading.pid))
+                    && self.in_time_range(reading.time_ns)
+            })
+        })
+    }
+
+    /// Whether a time on the recording's clock is in the filter's range.
+    pub(crate) fn in_time_range(&self, time_ns: u64) -> bool {
+        self.range
             .is_some_and(|(from, to)| from <= time_ns && time_ns < to)
+    }
+}
+
+/// The part of an off-CPU interval that lies in a filter's time range.
+pub(crate) struct Cut<'a> {
+    pub(crate) interval: &'a OffCPUInterval,
+    pub(crate) start_ns: u64,
+    pub(crate) end_ns: u64,
+}
+
+impl Cut<'_> {
+    pub(crate) fn ns(&self) -> u64 {
+        self.end_ns - self.start_ns
+    }
+
+    /// When in it the thread was woken: blocked until then, it waited for a
+    /// CPU from then on. A wakeup outside it counts as at its nearer end.
+    /// `None` without a wakeup.
+    pub(crate) fn woken_ns(&self) -> Option<u64> {
+        let wakeup = self.interval.wakeup.as_ref()?;
+        Some(wakeup.time_ns.clamp(self.start_ns, self.end_ns))
     }
 }
 
@@ -355,23 +414,24 @@ struct Taken {
 struct NameMatcher<'a> {
     names: ThreadNames<'a>,
     /// Many samples share a name, so each name is matched once.
-    matched: HashMap<&'a str, bool>,
+    matched: RefCell<HashMap<&'a str, bool>>,
 }
 
 impl<'a> NameMatcher<'a> {
     fn new(recording: &'a Recording) -> Self {
         Self {
             names: ThreadNames::new(recording),
-            matched: HashMap::new(),
+            matched: RefCell::new(HashMap::new()),
         }
     }
 
-    fn matches(&mut self, filter: &Filter, pid: u32, tid: u32, time_ns: u64) -> bool {
+    fn matches(&self, filter: &Filter, pid: u32, tid: u32, time_ns: u64) -> bool {
         let Some(name) = self.names.at(pid, tid, time_ns) else {
             return false;
         };
         *self
             .matched
+            .borrow_mut()
             .entry(name)
             .or_insert_with(|| filter.matches_name(name))
     }

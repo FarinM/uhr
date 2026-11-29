@@ -8,10 +8,10 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use crate::coverage::{Coverage, SymbolCoverage};
+use crate::coverage::{Coverage, Names, SymbolCoverage};
 use crate::filter::{self, Filter};
-use crate::functions::{self, Function, Functions};
-use crate::metric::{self, Metric, Unit, stack_amounts};
+use crate::functions::{self, Function, Functions, outermost_call};
+use crate::metric::{self, Metric, Unit, share, stack_amounts};
 use crate::recording::{self, Origin, Recording};
 use crate::symbols::Symbols;
 
@@ -126,13 +126,13 @@ pub fn run(
         .as_deref()
         .map(|root| functions.select(root))
         .transpose()?;
-    let amounts = stack_amounts(recording, &functions, &query.filter, query.metric)?;
+    let selected = query.metric.select(recording, &functions, &query.filter)?;
+    let amounts = stack_amounts(recording, &selected, query.metric);
     let value = amounts.total();
 
     let mut folded: HashMap<Vec<u32>, u64> = HashMap::new();
-    let (mut graphed, mut named) = (0, 0);
-    let mut unnamed_amounts: BTreeMap<Origin, u64> = BTreeMap::new();
-    let mut unnamed = BTreeSet::new();
+    let mut graphed = 0;
+    let mut names = Names::default();
     let mut path = Vec::new();
     for (stack, &weight) in recording.stacks.iter().zip(&amounts.by_stack) {
         if weight == 0 {
@@ -140,42 +140,22 @@ pub fn run(
         }
         path.clear();
         path.extend(functions.expand(stack));
-        // Leaf first, so the outermost call is the last.
         let end = match root {
-            Some(root) => match path.iter().rposition(|&f| f == root) {
+            Some(root) => match outermost_call(&path, root) {
                 Some(outermost) => outermost + 1,
                 None => continue,
             },
             None => path.len(),
         };
-        if end == 0 {
-            continue;
-        }
         path.truncate(end);
         path.reverse();
         graphed += weight;
-        unnamed.clear();
-        unnamed.extend(path.iter().filter_map(|&f| {
-            let function = functions.get(f);
-            function.name.is_none().then_some(function.origin)
-        }));
-        if unnamed.is_empty() {
-            named += weight;
-        }
-        for &origin in &unnamed {
-            *unnamed_amounts.entry(origin).or_insert(0) += weight;
-        }
+        names.add(&functions, path.iter().copied(), weight);
         *folded.entry(path.clone()).or_insert(0) += weight;
     }
 
     let (blocks, paths) = blocks(&functions, folded);
-    let share = |amount: u64| {
-        if value == 0 {
-            0.0
-        } else {
-            amount as f64 / value as f64
-        }
-    };
+    let (named_share, unnamed_by_origin) = names.shares(graphed);
     Ok(FlameGraph {
         command: recording.manifest.target.command.clone(),
         metric: query.metric,
@@ -186,15 +166,12 @@ pub fn run(
         off_cpu_intervals: amounts.off_cpu_intervals,
         value,
         graphed,
-        graphed_share: share(graphed),
+        graphed_share: share(graphed, value),
         stacks: paths.len(),
         coverage: FlameGraphCoverage {
-            named_share: (graphed > 0).then(|| named as f64 / graphed as f64),
-            unnamed_by_origin: unnamed_amounts
-                .into_iter()
-                .map(|(origin, amount)| (origin, amount as f64 / graphed as f64))
-                .collect(),
-            no_stack_share: share(amounts.no_stack),
+            named_share,
+            unnamed_by_origin,
+            no_stack_share: share(amounts.no_stack, value),
             symbols: SymbolCoverage::of(recording, symbols),
             recording: Coverage::of(recording),
         },

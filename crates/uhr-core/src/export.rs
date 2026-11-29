@@ -12,7 +12,7 @@ use crate::filter::{self, Filter};
 use crate::functions::{Function, Functions, Step};
 use crate::recording::{self, Origin, Recording};
 use crate::symbols::Symbols;
-use crate::threads::ThreadNames;
+use crate::threads::{Lifetimes, ThreadNames};
 use crate::wall_clock;
 
 mod firefox;
@@ -81,7 +81,8 @@ pub fn run(
     let labels = labels(&functions);
     let start = recording.manifest.start_ns.unwrap_or(0);
     let mut builder = Builder::new(recording, &functions, &labels, start);
-    let mut samples: Vec<_> = filter.samples(recording, &functions)?.collect();
+    let selected = filter.resolve(recording, &functions)?;
+    let mut samples: Vec<_> = selected.samples().collect();
     samples.sort_by_key(|s| s.time_ns);
     let mut cpu_ns = 0;
     let mut unnamed_cpu_ns = 0;
@@ -114,7 +115,7 @@ pub fn run(
             unnamed_cpu_ns += sample.cpu_ns;
         }
     }
-    let (observations, counters) = builder.observations(filter)?;
+    let (observations, counters) = builder.observations(&selected);
     if samples.is_empty()
         && observations.off_cpu_intervals == 0
         && observations.page_fault_samples == 0
@@ -133,7 +134,7 @@ pub fn run(
     if !recording.region_memory.is_empty() {
         limitations.push("Per-region resident-memory readings are not exported.".into());
     }
-    if !recording.memory.is_empty() && filter.memory(recording).is_none() {
+    if !recording.memory.is_empty() && !filter.takes_memory() {
         limitations.push("Process memory is omitted because the filter selects threads, modes, stacks, syscalls or regions.".into());
     }
     if observations.memory_readings > 0 {
@@ -163,7 +164,6 @@ pub fn run(
         .streams
         .iter()
         .filter_map(|s| s.collector.sampling())
-        .filter(|s| s.frequency_hz > 0)
         .map(|s| 1000.0 / s.frequency_hz as f64)
         .reduce(f64::min)
         .unwrap_or(1.0);
@@ -227,9 +227,7 @@ struct Builder<'a> {
     labels: &'a [String],
     start: u64,
     names: ThreadNames<'a>,
-    lifetimes: BTreeMap<(u32, u32), Vec<usize>>,
-    /// The lifetimes of each pid's main threads, by start.
-    mains: BTreeMap<u32, Vec<usize>>,
+    lifetimes: Lifetimes,
     thread_ids: HashMap<ThreadKey, usize>,
     process_ends: HashMap<usize, Option<u64>>,
     tid_uses: HashMap<u32, usize>,
@@ -245,28 +243,13 @@ impl<'a> Builder<'a> {
         labels: &'a [String],
         start: u64,
     ) -> Self {
-        let mut lifetimes: BTreeMap<_, Vec<_>> = BTreeMap::new();
-        let mut mains: BTreeMap<_, Vec<_>> = BTreeMap::new();
-        for (i, thread) in recording.threads.iter().enumerate() {
-            lifetimes
-                .entry((thread.pid, thread.tid))
-                .or_default()
-                .push(i);
-            if thread.main {
-                mains.entry(thread.pid).or_default().push(i);
-            }
-        }
-        for rows in lifetimes.values_mut().chain(mains.values_mut()) {
-            rows.sort_by_key(|&i| recording.threads[i].start_ns);
-        }
         let mut builder = Self {
             recording,
             functions,
             labels,
             start,
             names: ThreadNames::new(recording),
-            lifetimes,
-            mains,
+            lifetimes: Lifetimes::new(recording.threads.clone()),
             thread_ids: HashMap::new(),
             process_ends: HashMap::new(),
             tid_uses: HashMap::new(),
@@ -290,19 +273,21 @@ impl<'a> Builder<'a> {
         builder
     }
 
+    /// The lifetime of the main thread of the process that had `pid` at
+    /// `time`. `None` before the first.
     fn process_row(&self, pid: u32, time: u64) -> Option<usize> {
-        let rows = self.mains.get(&pid)?;
-        let end =
-            rows.partition_point(|&i| self.recording.threads[i].start_ns.is_none_or(|t| t <= time));
+        let rows = self.lifetimes.mains(pid);
+        let started = self.lifetimes.started(rows, Some(time));
         // The main thread may exit while workers keep the process alive.
-        rows.get(end.checked_sub(1)?).copied()
+        rows.get(started.checked_sub(1)?).copied()
     }
 
+    /// The lifetime of a thread id that `time` lies in. `None` outside
+    /// every one, for which the export shows a thread of its own.
     fn lifetime(&self, pid: u32, tid: u32, time: u64) -> Option<usize> {
-        let rows = self.lifetimes.get(&(pid, tid))?;
-        let end =
-            rows.partition_point(|&i| self.recording.threads[i].start_ns.is_none_or(|t| t <= time));
-        let index = *rows.get(end.checked_sub(1)?)?;
+        let rows = self.lifetimes.of(pid, tid);
+        let started = self.lifetimes.started(rows, Some(time));
+        let index = *rows.get(started.checked_sub(1)?)?;
         self.recording.threads[index]
             .end_ns
             .is_none_or(|t| time <= t)
@@ -323,12 +308,8 @@ impl<'a> Builder<'a> {
             .and_then(|t| t.end_ns)
             .or(self.recording.manifest.end_ns)
             .unwrap_or(u64::MAX);
-        let rows = self
-            .lifetimes
-            .get(&(pid, tid))
-            .map_or(&[][..], Vec::as_slice);
-        let after =
-            rows.partition_point(|&i| self.recording.threads[i].start_ns.is_none_or(|t| t <= time));
+        let rows = self.lifetimes.of(pid, tid);
+        let after = self.lifetimes.started(rows, Some(time));
         let previous_end = after
             .checked_sub(1)
             .and_then(|i| self.recording.threads[rows[i]].end_ns);
@@ -452,12 +433,8 @@ impl<'a> Builder<'a> {
                     let place = (source == f.file.as_deref())
                         .then(|| self.functions.start(step.function))
                         .flatten();
-                    let (line, column) = place
-                        .as_deref()
-                        .map(|s| s.split_once(':').map_or((s, None), |(l, c)| (l, Some(c))))
-                        .map_or((None, None), |(l, c)| {
-                            (l.parse().ok(), c.and_then(|c| c.parse().ok()))
-                        });
+                    let (line, column) =
+                        place.map_or((None, None), |start| (Some(start.line), start.column));
                     let resource = match lib {
                         None => -1,
                         Some(lib) => t.resource(lib, f.module.as_deref().unwrap()) as i64,

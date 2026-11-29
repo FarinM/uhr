@@ -1,11 +1,11 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use serde::Serialize;
 
-use crate::coverage::{Coverage, SymbolCoverage};
+use crate::coverage::{Coverage, Names, SymbolCoverage};
 use crate::filter::{self, Filter};
-use crate::functions::{self, Function, Functions};
+use crate::functions::{self, Function, Functions, outermost_call};
 use crate::metric::{self, Metric, Unit, stack_amounts};
 use crate::recording::{self, Origin, Recording, Unwinding};
 use crate::symbols::Symbols;
@@ -130,7 +130,8 @@ pub fn run(
     query.metric.check(recording)?;
     let functions = Functions::new(recording, symbols);
     let target = functions.select(&query.function)?;
-    let amounts = stack_amounts(recording, &functions, &query.filter, query.metric)?;
+    let selected = query.metric.select(recording, &functions, &query.filter)?;
+    let amounts = stack_amounts(recording, &selected, query.metric);
     let value = amounts.total();
 
     // One level past the limit, to count what the limit cuts.
@@ -138,9 +139,7 @@ pub fn run(
     let mut callers = Tree::default();
     let mut callees = Tree::default();
     let (mut total, mut self_, mut no_caller) = (0, 0, 0);
-    let mut named = 0;
-    let mut unnamed_amounts: BTreeMap<Origin, u64> = BTreeMap::new();
-    let mut unnamed = BTreeSet::new();
+    let mut names = Names::default();
     let mut path = Vec::new();
     for (stack, &weight) in recording.stacks.iter().zip(&amounts.by_stack) {
         if weight == 0 {
@@ -148,8 +147,7 @@ pub fn run(
         }
         path.clear();
         path.extend(functions.expand(stack));
-        // Leaf first, so the outermost call is the last.
-        let Some(outermost) = path.iter().rposition(|&f| f == target) else {
+        let Some(outermost) = outermost_call(&path, target) else {
             continue;
         };
         total += weight;
@@ -164,34 +162,19 @@ pub fn run(
                 .saturating_add(query.depth)
                 .saturating_add(1)
                 .min(path.len());
-        unnamed.clear();
-        unnamed.extend(path[shown].iter().filter_map(|&f| {
-            let function = functions.get(f);
-            function.name.is_none().then_some(function.origin)
-        }));
-        if unnamed.is_empty() {
-            named += weight;
-        }
-        for &origin in &unnamed {
-            *unnamed_amounts.entry(origin).or_insert(0) += weight;
-        }
+        names.add(&functions, path[shown].iter().copied(), weight);
 
         callers.add(path[outermost + 1..].iter().take(levels), weight, false);
         let below = path[..outermost].iter().rev();
         callees.add(below.take(levels), weight, outermost <= levels);
     }
 
-    let share = |amount: u64| {
-        if value == 0 {
-            0.0
-        } else {
-            amount as f64 / value as f64
-        }
-    };
+    let share = |amount: u64| metric::share(amount, value);
     let emit = |tree: &Tree, callees: bool| tree.emit(None, 0, query, &functions, &share, callees);
     let (callers_nodes, callers_omitted) = emit(&callers, false);
     let (callees_nodes, callees_omitted) = emit(&callees, true);
 
+    let (named_share, unnamed_by_origin) = names.shares(total);
     let mut recording_coverage = Coverage::of(recording);
     let frame_pointers = recording.manifest.streams.iter().any(|stream| {
         let stacks = stream.coverage.stacks.as_ref();
@@ -223,11 +206,8 @@ pub fn run(
         callees: callees_nodes,
         callees_omitted,
         coverage: CallPathsCoverage {
-            named_share: ratio(named, total),
-            unnamed_by_origin: unnamed_amounts
-                .into_iter()
-                .map(|(origin, amount)| (origin, amount as f64 / total as f64))
-                .collect(),
+            named_share,
+            unnamed_by_origin,
             no_stack_share: share(amounts.no_stack),
             symbols: SymbolCoverage::of(recording, symbols),
             recording: recording_coverage,
@@ -328,8 +308,4 @@ impl Tree {
             .collect();
         (nodes, omitted)
     }
-}
-
-fn ratio(part: u64, whole: u64) -> Option<f64> {
-    (whole > 0).then(|| part as f64 / whole as f64)
 }

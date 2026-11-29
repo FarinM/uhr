@@ -47,7 +47,7 @@ pub(crate) fn of_stacks<'a>(
     if by_user_frames(recording) {
         return of_macos_stacks(recording, functions);
     }
-    let linux = recording.manifest.platform.os == "linux";
+    let linux = recording.manifest.platform.is_linux();
     let marks: Vec<Option<Mark>> = (0..functions.len() as u32)
         .map(|id| {
             let function = functions.get(id);
@@ -109,7 +109,7 @@ pub(crate) fn of_stacks<'a>(
 /// macOS, where a stack's syscall comes from its user frames, which the
 /// samples of a poll's user and kernel time share.
 pub(crate) fn by_user_frames(recording: &Recording) -> bool {
-    recording.manifest.platform.os == "macos"
+    recording.manifest.platform.is_macos()
 }
 
 /// On macOS, where uhr sees no kernel frames, a thread in a syscall is at
@@ -258,14 +258,11 @@ pub struct CallsWindow {
 /// counted by interval, have none for a filter by name, or by time.
 pub(crate) fn counted(recording: &Recording, filter: &Filter) -> Option<CountedCalls> {
     let manifest = &recording.manifest;
-    let streamed = manifest
-        .streams
-        .iter()
-        .any(|s| s.signals.contains(&Signal::SyscallCalls));
+    let streamed = manifest.recorded(Signal::SyscallCalls);
     let rows = &recording.syscall_calls;
     let named = filter.thread_names.is_empty() || rows.iter().all(|c| c.thread_name.is_some());
     let countable =
-        named && filter.modes.is_empty() && filter.under.is_empty() && filter.regions.is_empty();
+        named && filter.modes.is_empty() && filter.under.is_empty() && !filter.only_page_faults();
     if !streamed || !countable {
         return None;
     }

@@ -1,6 +1,59 @@
 use std::collections::HashMap;
 
-use crate::recording::Recording;
+use crate::recording::{Recording, Thread};
+
+/// The lifetimes of each thread id, and of the main threads of each pid, in
+/// the order they started: the kernel reuses ids. A lifetime is a row of
+/// `threads`.
+pub(crate) struct Lifetimes {
+    pub(crate) threads: Vec<Thread>,
+    /// Ones that started before the recording come first.
+    by_id: HashMap<(u32, u32), Vec<usize>>,
+    /// One for each process that had the pid, and each exec on macOS.
+    mains: HashMap<u32, Vec<usize>>,
+}
+
+impl Lifetimes {
+    pub(crate) fn new(threads: Vec<Thread>) -> Self {
+        let mut by_id: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+        let mut mains: HashMap<u32, Vec<usize>> = HashMap::new();
+        for (row, thread) in threads.iter().enumerate() {
+            by_id.entry((thread.pid, thread.tid)).or_default().push(row);
+            if thread.main {
+                mains.entry(thread.pid).or_default().push(row);
+            }
+        }
+        for rows in by_id.values_mut().chain(mains.values_mut()) {
+            rows.sort_by_key(|&row| threads[row].start_ns);
+        }
+        Self {
+            threads,
+            by_id,
+            mains,
+        }
+    }
+
+    /// The lifetimes of a thread id, by start.
+    pub(crate) fn of(&self, pid: u32, tid: u32) -> &[usize] {
+        self.by_id.get(&(pid, tid)).map_or(&[], Vec::as_slice)
+    }
+
+    /// The lifetimes of the main threads of a pid, by start.
+    pub(crate) fn mains(&self, pid: u32) -> &[usize] {
+        self.mains.get(&pid).map_or(&[], Vec::as_slice)
+    }
+
+    /// How many of `rows`, lifetimes by start, had started by `time`, where
+    /// `None` is before the recording. The last of those is the one that
+    /// held the id then, if it had not ended.
+    pub(crate) fn started(&self, rows: &[usize], time: Option<u64>) -> usize {
+        rows.partition_point(|&row| match (self.threads[row].start_ns, time) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some(start), Some(time)) => start <= time,
+        })
+    }
+}
 
 /// Oldest first. Names set before the recording have no time and come first.
 type History<'a> = Vec<(Option<u64>, &'a str)>;

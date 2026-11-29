@@ -161,10 +161,7 @@ pub(crate) fn add_stream(
 /// in their kernel stacks, whichever collector took those. Asked before the
 /// programs' stream is among the recording's.
 fn overhead_ns(recording: &Recording, found: &Found) -> Option<u64> {
-    let streams = &recording.manifest.streams;
-    let kernel_sampled = streams
-        .iter()
-        .any(|stream| stream.signals.contains(&Signal::KernelStacks));
+    let kernel_sampled = recording.manifest.recorded(Signal::KernelStacks);
     recording
         .in_programs(&found.tags)
         .filter(|_| kernel_sampled || found.samples.is_some())

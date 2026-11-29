@@ -249,7 +249,7 @@ async fn resolve(recording: &Recording) -> Symbols {
         ));
     }
 
-    let macos = recording.manifest.platform.os == "macos";
+    let macos = recording.manifest.platform.is_macos();
     let caches = OnceLock::new();
     let saved = saved_images(recording);
     for ((path, build_id), frames) in by_file {
@@ -373,7 +373,7 @@ pub fn system_symbols(
                 .push((id as u32, lookup));
         }
     }
-    let macos = recording.manifest.platform.os == "macos";
+    let macos = recording.manifest.platform.is_macos();
     let caches = OnceLock::new();
     let mut symbols = Vec::new();
     for ((path, build_id), frames) in by_file {

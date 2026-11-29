@@ -167,10 +167,12 @@ impl Recording {
     /// did not finish. Checks first what `read` checks, so a recording that
     /// could not be read back is never written.
     pub fn write(&self, dir: &Path) -> Result<()> {
-        self.validate().map_err(|reason| Error::Invalid {
+        let invalid = |reason| Error::Invalid {
             path: dir.to_owned(),
             reason,
-        })?;
+        };
+        self.manifest.check().map_err(invalid)?;
+        self.validate().map_err(invalid)?;
         fs::create_dir_all(dir).map_err(Error::io("creating", dir))?;
         self.write_tables(dir)?;
         let path = dir.join(MANIFEST);
@@ -235,9 +237,7 @@ impl Recording {
             | Collector::Mach { .. }
             | Collector::TaskInfo { .. } => None,
         })?;
-        let sampled = streams
-            .iter()
-            .any(|s| s.signals.contains(&Signal::KernelStacks));
+        let sampled = self.manifest.recorded(Signal::KernelStacks);
         self.in_programs(tags).filter(|_| sampled)
     }
 
@@ -364,7 +364,13 @@ pub fn read_manifest(dir: &Path) -> Result<Manifest> {
             found: version.format_version,
         });
     }
-    serde_json::from_slice(&text).map_err(Error::manifest("parsing", &path))
+    let manifest: Manifest =
+        serde_json::from_slice(&text).map_err(Error::manifest("parsing", &path))?;
+    manifest.check().map_err(|reason| Error::Invalid {
+        path: dir.to_owned(),
+        reason,
+    })?;
+    Ok(manifest)
 }
 
 fn check_id(kind: &str, index: usize, target: &str, id: u32, len: usize) -> Result<(), String> {

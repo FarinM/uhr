@@ -1,5 +1,6 @@
 //! The short readable form of results, beside their JSON.
 
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::Path;
 
@@ -10,13 +11,13 @@ use crate::export;
 use crate::filter::Filter;
 use crate::flamegraph::FlameGraph;
 use crate::functions::Function;
-use crate::metric::{Metric, Unit};
+use crate::metric::{self, Metric, Unit};
 use crate::overview::{CPUTime, Memory, MemoryUsage, Overview};
 use crate::query::{
     FunctionRow, GroupBy, Latency, ModuleRow, QueryResult, RegionRow, Rows, SyscallRow, WakerRow,
     WokenBy,
 };
-use crate::recording::{Exit, RegionKind, ThreadState};
+use crate::recording::{Exit, Origin, RegionKind, ThreadState};
 
 pub fn write_report(out: &mut impl Write, report: &Report) -> io::Result<()> {
     for check in &report.checks {
@@ -366,31 +367,27 @@ pub fn write_flamegraph(out: &mut impl Write, graph: &FlameGraph, output: &Path)
         writeln!(out, "filter: {}", describe_filter(&graph.filter))?;
     }
     let coverage = &graph.coverage;
-    writeln!(out, "\ncoverage")?;
-    if let Some(share) = coverage.named_share {
-        writeln!(
-            out,
-            "  graphed {} with every frame named: {:.1}%",
+    let named = coverage.named_share.map(|share| {
+        format!(
+            "graphed {} with every frame named: {:.1}%",
             counted(graph.unit),
             share * 100.0
-        )?;
-    }
-    for (origin, share) in &coverage.unnamed_by_origin {
-        writeln!(out, "  unnamed {}: {:.1}%", origin.as_str(), share * 100.0)?;
-    }
-    write_no_stack(out, graph.metric, coverage.no_stack_share)?;
-    write_symbol_coverage(out, &coverage.symbols)?;
-    write_coverage(out, &coverage.recording)
+        )
+    });
+    write_stack_coverage(
+        out,
+        StackCoverage {
+            named,
+            unnamed_by_origin: &coverage.unnamed_by_origin,
+            without: Vec::from_iter(no_stack(graph.metric, coverage.no_stack_share)),
+            symbols: &coverage.symbols,
+            recording: &coverage.recording,
+        },
+    )
 }
 
 pub fn write_call_paths(out: &mut impl Write, result: &CallPaths) -> io::Result<()> {
-    let percent = |amount: u64| {
-        if result.value == 0 {
-            0.0
-        } else {
-            amount as f64 / result.value as f64 * 100.0
-        }
-    };
+    let percent = |amount: u64| metric::share(amount, result.value) * 100.0;
     writeln!(
         out,
         "{}  {}",
@@ -426,26 +423,27 @@ pub fn write_call_paths(out: &mut impl Write, result: &CallPaths) -> io::Result<
     write_nodes(out, &result.callees, &result.callees_omitted, 0, &percent)?;
 
     let coverage = &result.coverage;
-    writeln!(out, "\ncoverage")?;
-    match coverage.named_share {
-        Some(share) => writeln!(
-            out,
-            "  function {} with every frame named, within the depth: {:.1}%",
+    let named = match coverage.named_share {
+        Some(share) => format!(
+            "function {} with every frame named, within the depth: {:.1}%",
             counted(result.unit),
             share * 100.0
         ),
-        None => writeln!(
-            out,
-            "  named frames: unknown, no {} in the function",
+        None => format!(
+            "named frames: unknown, no {} in the function",
             counted(result.unit)
         ),
-    }?;
-    for (origin, share) in &coverage.unnamed_by_origin {
-        writeln!(out, "  unnamed {}: {:.1}%", origin.as_str(), share * 100.0)?;
-    }
-    write_no_stack(out, result.metric, coverage.no_stack_share)?;
-    write_symbol_coverage(out, &coverage.symbols)?;
-    write_coverage(out, &coverage.recording)
+    };
+    write_stack_coverage(
+        out,
+        StackCoverage {
+            named: Some(named),
+            unnamed_by_origin: &coverage.unnamed_by_origin,
+            without: Vec::from_iter(no_stack(result.metric, coverage.no_stack_share)),
+            symbols: &coverage.symbols,
+            recording: &coverage.recording,
+        },
+    )
 }
 
 fn write_nodes(
@@ -508,7 +506,9 @@ pub fn write_query(out: &mut impl Write, result: &QueryResult) -> io::Result<()>
         writeln!(out, "filter: {}\n", describe_filter(&result.filter))?;
     }
     match &result.rows {
-        Rows::Functions(rows) => write_function_rows(out, result.group_by, rows)?,
+        Rows::Functions(rows) => {
+            write_function_rows(out, by, result.group_by == GroupBy::Line, rows)?;
+        }
         Rows::Modules(rows) => write_module_rows(out, rows)?,
         Rows::Syscalls(rows) => write_syscall_rows(out, rows, result.unit)?,
         Rows::Regions(rows) => write_region_rows(out, rows)?,
@@ -532,58 +532,54 @@ pub fn write_query(out: &mut impl Write, result: &QueryResult) -> io::Result<()>
     }
 
     let coverage = &result.coverage;
-    writeln!(out, "\ncoverage")?;
-    match coverage.named_share {
-        Some(share) => writeln!(
-            out,
-            "  {} with a named leaf frame: {:.1}%",
+    let named = match coverage.named_share {
+        Some(share) => format!(
+            "{} with a named leaf frame: {:.1}%",
             counted(result.unit),
             share * 100.0
         ),
-        None => writeln!(
-            out,
-            "  {0} with a named leaf frame: unknown, no {0}",
+        None => format!(
+            "{0} with a named leaf frame: unknown, no {0}",
             counted(result.unit)
         ),
-    }?;
-    for (origin, share) in &coverage.unnamed_by_origin {
-        writeln!(out, "  unnamed {}: {:.1}%", origin.as_str(), share * 100.0)?;
-    }
-    match result.group_by {
-        GroupBy::WakerFunction if coverage.no_stack_share > 0.0 => writeln!(
-            out,
-            "  off-CPU time no wakeup with a stack ended: {:.1}% (see --group-by waker)",
+    };
+    let no_stack = match result.group_by {
+        GroupBy::WakerFunction if coverage.no_stack_share > 0.0 => Some(format!(
+            "off-CPU time no wakeup with a stack ended: {:.1}% (see --group-by waker)",
             coverage.no_stack_share * 100.0
-        )?,
-        GroupBy::WakerFunction => {}
-        _ => write_no_stack(out, result.metric, coverage.no_stack_share)?,
-    }
-    if let Some(share) = coverage.own_programs_share {
-        writeln!(
-            out,
-            "  {} in uhr's eBPF programs: {:.1}%",
+        )),
+        GroupBy::WakerFunction => None,
+        _ => no_stack(result.metric, coverage.no_stack_share),
+    };
+    let own_programs = coverage.own_programs_share.map(|share| {
+        format!(
+            "{} in uhr's eBPF programs: {:.1}%",
             counted(result.unit),
             share * 100.0
-        )?;
-    }
-    write_symbol_coverage(out, &coverage.symbols)?;
-    write_coverage(out, &coverage.recording)
+        )
+    });
+    write_stack_coverage(
+        out,
+        StackCoverage {
+            named: Some(named),
+            unnamed_by_origin: &coverage.unnamed_by_origin,
+            without: no_stack.into_iter().chain(own_programs).collect(),
+            symbols: &coverage.symbols,
+            recording: &coverage.recording,
+        },
+    )
 }
 
+/// `by` heads the rows, which have their lines if `with_lines`.
 fn write_function_rows(
     out: &mut impl Write,
-    group_by: GroupBy,
+    by: &str,
+    with_lines: bool,
     rows: &[FunctionRow],
 ) -> io::Result<()> {
-    let by_line = group_by == GroupBy::Line;
-    let by = match group_by {
-        GroupBy::Line => "line",
-        GroupBy::WakerFunction => "waker function",
-        _ => "function",
-    };
     writeln!(out, "{:>7} {:>7}  {by}", "self", "total")?;
     for row in rows {
-        let line = match (by_line, &row.line) {
+        let line = match (with_lines, &row.line) {
             (false, _) => String::new(),
             (true, Some(line)) => {
                 let file = line.file.rsplit('/').next().unwrap_or(&line.file);
@@ -759,16 +755,40 @@ fn counted(unit: Unit) -> &'static str {
     }
 }
 
-fn write_no_stack(out: &mut impl Write, metric: Metric, share: f64) -> io::Result<()> {
+/// What a result weighed by stacks says of how well its own are covered,
+/// each a line, before what holds for any result of the recording.
+struct StackCoverage<'a> {
+    /// How much has names, as the result counts that.
+    named: Option<String>,
+    unnamed_by_origin: &'a BTreeMap<Origin, f64>,
+    /// How much has no stack, and what else the rows leave out.
+    without: Vec<String>,
+    symbols: &'a SymbolCoverage,
+    recording: &'a Coverage,
+}
+
+fn write_stack_coverage(out: &mut impl Write, coverage: StackCoverage) -> io::Result<()> {
+    writeln!(out, "\ncoverage")?;
+    if let Some(named) = coverage.named {
+        writeln!(out, "  {named}")?;
+    }
+    for (origin, share) in coverage.unnamed_by_origin {
+        writeln!(out, "  unnamed {}: {:.1}%", origin.as_str(), share * 100.0)?;
+    }
+    for line in coverage.without {
+        writeln!(out, "  {line}")?;
+    }
+    write_symbol_coverage(out, coverage.symbols)?;
+    write_coverage(out, coverage.recording)
+}
+
+fn no_stack(metric: Metric, share: f64) -> Option<String> {
     let what = match metric {
         Metric::OnCPU => "CPU time",
         Metric::OffCPU => "off-CPU time",
         Metric::Wall | Metric::PageFaults => "time",
     };
-    if share > 0.0 {
-        writeln!(out, "  {what} without a stack: {:.1}%", share * 100.0)?;
-    }
-    Ok(())
+    (share > 0.0).then(|| format!("{what} without a stack: {:.1}%", share * 100.0))
 }
 
 fn write_symbol_coverage(out: &mut impl Write, coverage: &SymbolCoverage) -> io::Result<()> {

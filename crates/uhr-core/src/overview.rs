@@ -1,17 +1,19 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::Path;
 
 use serde::Serialize;
 
 use crate::coverage::Coverage;
-use crate::filter::{self, Filter};
+use crate::filter::{self, Cut, Filter, Selection};
 use crate::functions::Functions;
+use crate::metric::ratio;
 use crate::recording::{
-    self, Collector, Exit, Manifest, MemoryReading, Mode, OffCPUInterval, Recording, RegionKind,
-    Sample, Signal, Thread, ThreadState,
+    self, Collector, Exit, Manifest, MemoryReading, Mode, Recording, RegionKind, Sample, Signal,
+    Thread, ThreadState,
 };
 use crate::symbols::Symbols;
-use crate::threads::ThreadNames;
+use crate::threads::{Lifetimes, ThreadNames};
 use crate::wall_clock;
 
 /// Time level 0: how much CPU time each process and thread used, in which
@@ -260,120 +262,25 @@ pub fn run(
     filter: &Filter,
     top: usize,
 ) -> Result<Overview, Error> {
-    // It would show no time and no memory, as though none were.
-    if !filter.regions.is_empty() {
-        return Err(filter::Error::RegionsOfPageFaults.into());
-    }
+    // It shows no page faults.
+    filter.without_regions()?;
     let manifest = &recording.manifest;
     let start = manifest.start_ns;
     let duration = start
         .zip(manifest.end_ns)
-        .map_or(0, |(start, end)| end.saturating_sub(start));
-    let from = filter.from_ns.unwrap_or(0);
-    let window = Window {
-        start_ns: from.min(duration),
-        end_ns: filter
-            .to_ns
-            .unwrap_or(duration)
-            .clamp(from.min(duration), duration),
-    };
-    // Absolute times, for comparing with the tables. Presence in the window
-    // is half-open up to `limit`, like the time filter, but without one the
-    // window keeps the end of the capture.
-    let base = start.unwrap_or(0);
-    let bounds = Bounds {
-        from: base.saturating_add(from),
-        to: base + window.end_ns,
-        limit: base + filter.to_ns.unwrap_or(duration + 1).min(duration + 1),
-    };
+        .map_or(0, |(start, end)| end - start);
+    let window = Window::of(filter, duration);
+    let bounds = Bounds::of(start.unwrap_or(0), filter, &window, duration);
 
-    let kernel_sampled = manifest
-        .streams
-        .iter()
-        .any(|s| s.signals.contains(&Signal::KernelCPUSamples))
-        || recording.samples.iter().any(|s| s.mode == Mode::Kernel);
-    let empty = CPUTime::new(kernel_sampled);
-    let switches_recorded = manifest
-        .streams
-        .iter()
-        .any(|s| s.signals.contains(&Signal::OffCPUTime));
-    let wakeups_recorded = manifest
-        .streams
-        .iter()
-        .any(|s| s.signals.contains(&Signal::Wakeups));
-    let no_off_cpu = switches_recorded.then(|| OffCPUTime {
-        wakeup_latency_ns: wakeups_recorded.then_some(0),
-        ..OffCPUTime::default()
-    });
-
-    let lifetimes = Lifetimes::new(recording);
+    let lifetimes = Lifetimes::new(threads_seen(recording));
     let names = ThreadNames::new(recording);
-    let lives: Vec<Life> = lifetimes
-        .threads
-        .iter()
-        .map(|thread| {
-            let present = bounds.presence(thread);
-            Life {
-                names: names.during(thread.pid, thread.tid, present.0, present.1),
-                present: present.0 < present.1,
-                alive: bounds.clip(thread),
-                process: (thread.pid, lifetimes.main_at(thread.pid, thread.start_ns)),
-            }
-        })
-        .collect();
-    let row = |id: usize| {
-        let (thread, life) = (&lifetimes.threads[id], &lives[id]);
-        ThreadRow {
-            pid: thread.pid,
-            tid: thread.tid,
-            names: life.names.iter().map(|n| n.to_string()).collect(),
-            start_ns: thread.start_ns.map(|t| t.saturating_sub(base)),
-            end_ns: thread.end_ns.map(|t| t.saturating_sub(base)),
-            alive_ns: life.alive.1.saturating_sub(life.alive.0),
-            cpu: empty.clone(),
-            on_cpu_share: None,
-            off_cpu: no_off_cpu.clone(),
-            runnable_share: None,
-            blocked_share: None,
-            unknown_state_share: None,
-        }
-    };
-    let mut threads: HashMap<usize, ThreadRow> = HashMap::new();
-    for (id, (thread, life)) in lifetimes.threads.iter().zip(&lives).enumerate() {
-        if life.present && filter.matches_thread(thread.pid, thread.tid, life.names.iter().copied())
-        {
-            threads.insert(id, row(id));
-        }
-    }
-
-    let mut cpu = empty.clone();
+    let lives = lives(&lifetimes, &names, &bounds);
     let functions = Functions::new(recording, symbols);
-    for sample in filter.samples(recording, &functions)? {
-        cpu.add(sample);
-        let id = lifetimes.of(sample.pid, sample.tid, sample.time_ns);
-        // Inserts the lifetime if the sample lies outside it, so the
-        // sample still counts.
-        threads.entry(id).or_insert_with(|| row(id)).cpu.add(sample);
-    }
-    let mut off_cpu = no_off_cpu.clone();
-    for (interval, start, end) in filter.off_cpu(recording, &functions)? {
-        if let Some(total) = off_cpu.as_mut() {
-            total.add(interval, start, end);
-        }
-        let id = lifetimes.of(interval.pid, interval.tid, interval.start_ns);
-        let row = threads.entry(id).or_insert_with(|| row(id));
-        if let Some(time) = row.off_cpu.as_mut() {
-            time.add(interval, start, end);
-        }
-    }
+    let selected = filter.resolve(recording, &functions)?;
+    let none = Times::none(recording);
+    let (total, by_thread) = times(&selected, filter, &lifetimes, &lives, &none);
 
-    let mut processes = processes(
-        &lifetimes,
-        &lives,
-        &threads,
-        &(empty.clone(), no_off_cpu),
-        base,
-    );
+    let mut processes = processes(&lifetimes, &lives, &by_thread, &none, bounds.base);
     processes.sort_by(|a, b| {
         b.cpu
             .cpu_ns
@@ -382,17 +289,9 @@ pub fn run(
     });
     let processes_omitted = processes.len().saturating_sub(top);
     processes.truncate(top);
-    let mut threads: Vec<ThreadRow> = threads
-        .into_values()
-        .map(|mut row| {
-            row.on_cpu_share = ratio(row.cpu.cpu_ns, row.alive_ns);
-            if let Some(time) = &row.off_cpu {
-                row.runnable_share = ratio(time.runnable_ns, row.alive_ns);
-                row.blocked_share = ratio(time.blocked_ns, row.alive_ns);
-                row.unknown_state_share = ratio(time.unknown_state_ns, row.alive_ns);
-            }
-            row
-        })
+    let mut threads: Vec<ThreadRow> = by_thread
+        .into_iter()
+        .map(|(id, times)| thread_row(&lifetimes.threads[id], &lives[id], times, bounds.base))
         .collect();
     threads.sort_by(|a, b| {
         b.cpu
@@ -404,32 +303,155 @@ pub fn run(
     let threads_omitted = threads.len().saturating_sub(top);
     threads.truncate(top);
 
-    let memory = memory(recording, filter, &lifetimes, &names, base, top);
+    let memory = memory(recording, &selected, &lifetimes, &names, bounds.base, top);
+    let coverage = coverage(recording, &memory);
+    let (times_of_day, times_of_day_unknown) = match TimesOfDay::of(manifest, &window) {
+        Ok(times) => (Some(times), None),
+        Err(unknown) => (None, Some(unknown.to_string())),
+    };
+    Ok(Overview {
+        command: manifest.target.command.clone(),
+        exit: manifest.target.exit.clone(),
+        filter: filter.clone(),
+        recording_start_ns: start,
+        recording_duration_ns: duration,
+        window,
+        times_of_day,
+        times_of_day_unknown,
+        cpu_utilization: ratio(total.cpu.cpu_ns, window.end_ns - window.start_ns),
+        cpu: total.cpu,
+        off_cpu: total.off_cpu,
+        processes,
+        processes_omitted,
+        threads,
+        threads_omitted,
+        memory: memory.ok(),
+        coverage,
+    })
+}
+
+/// The CPU time and the time off CPU of what passed a filter.
+#[derive(Clone)]
+struct Times {
+    cpu: CPUTime,
+    /// `None` if context switches were not recorded.
+    off_cpu: Option<OffCPUTime>,
+}
+
+impl Times {
+    /// No time, with the parts the recording's signals let it have.
+    fn none(recording: &Recording) -> Self {
+        let manifest = &recording.manifest;
+        let kernel_sampled = manifest.recorded(Signal::KernelCPUSamples)
+            || recording.samples.iter().any(|s| s.mode == Mode::Kernel);
+        let off_cpu = manifest.recorded(Signal::OffCPUTime).then(|| OffCPUTime {
+            wakeup_latency_ns: manifest.recorded(Signal::Wakeups).then_some(0),
+            ..OffCPUTime::default()
+        });
+        Self {
+            cpu: CPUTime::new(kernel_sampled),
+            off_cpu,
+        }
+    }
+}
+
+/// What the window holds of each thread lifetime.
+fn lives<'a>(lifetimes: &Lifetimes, names: &ThreadNames<'a>, bounds: &Bounds) -> Vec<Life<'a>> {
+    let life = |thread: &Thread| {
+        let present = bounds.presence(thread);
+        Life {
+            names: names.during(thread.pid, thread.tid, present.start, present.end),
+            present: !present.is_empty(),
+            alive: bounds.clip(thread),
+            process: ProcessKey {
+                pid: thread.pid,
+                main: main_at(lifetimes, thread.pid, thread.start_ns),
+            },
+        }
+    };
+    lifetimes.threads.iter().map(life).collect()
+}
+
+/// The times of all that passed, and of each thread lifetime: of those in
+/// the window that the filter can match, which may have none, and of those
+/// the samples and intervals that passed count for.
+fn times(
+    selected: &Selection,
+    filter: &Filter,
+    lifetimes: &Lifetimes,
+    lives: &[Life],
+    none: &Times,
+) -> (Times, HashMap<usize, Times>) {
+    let mut by_thread: HashMap<usize, Times> = HashMap::new();
+    for (id, (thread, life)) in lifetimes.threads.iter().zip(lives).enumerate() {
+        if life.present && filter.matches_thread(thread.pid, thread.tid, life.names.iter().copied())
+        {
+            by_thread.insert(id, none.clone());
+        }
+    }
+    let mut total = none.clone();
+    for sample in selected.samples() {
+        total.cpu.add(sample);
+        let id = lifetime_of(lifetimes, sample.pid, sample.tid, sample.time_ns);
+        let times = by_thread.entry(id).or_insert_with(|| none.clone());
+        times.cpu.add(sample);
+    }
+    for cut in selected.off_cpu() {
+        if let Some(total) = total.off_cpu.as_mut() {
+            total.add(&cut);
+        }
+        let interval = cut.interval;
+        let id = lifetime_of(lifetimes, interval.pid, interval.tid, interval.start_ns);
+        let times = by_thread.entry(id).or_insert_with(|| none.clone());
+        if let Some(time) = times.off_cpu.as_mut() {
+            time.add(&cut);
+        }
+    }
+    (total, by_thread)
+}
+
+fn thread_row(thread: &Thread, life: &Life, times: Times, base: u64) -> ThreadRow {
+    let alive_ns = life.alive.end.saturating_sub(life.alive.start);
+    let off_cpu_share = |ns: fn(&OffCPUTime) -> u64| {
+        let time = times.off_cpu.as_ref()?;
+        ratio(ns(time), alive_ns)
+    };
+    ThreadRow {
+        pid: thread.pid,
+        tid: thread.tid,
+        names: life.names.iter().map(|n| n.to_string()).collect(),
+        start_ns: thread.start_ns.map(|t| t.saturating_sub(base)),
+        end_ns: thread.end_ns.map(|t| t.saturating_sub(base)),
+        alive_ns,
+        on_cpu_share: ratio(times.cpu.cpu_ns, alive_ns),
+        runnable_share: off_cpu_share(|time| time.runnable_ns),
+        blocked_share: off_cpu_share(|time| time.blocked_ns),
+        unknown_state_share: off_cpu_share(|time| time.unknown_state_ns),
+        cpu: times.cpu,
+        off_cpu: times.off_cpu,
+    }
+}
+
+/// What the recording leaves an overview unable to say.
+fn coverage(recording: &Recording, memory: &Result<Memory, NoMemory>) -> Coverage {
+    let manifest = &recording.manifest;
     let mut coverage = Coverage::of(recording);
-    if !switches_recorded {
+    if !manifest.recorded(Signal::OffCPUTime) {
         coverage.unknown.push(
             "why threads were off CPU (blocked, sleeping or waiting to run): context switches \
              were not recorded"
                 .into(),
         );
     }
-    let memory_read = manifest
-        .streams
-        .iter()
-        .any(|s| s.signals.contains(&Signal::ResidentMemory));
-    let faults_sampled = manifest
-        .streams
-        .iter()
-        .any(|s| s.signals.contains(&Signal::PageFaults));
     coverage.unknown.push(
-        match &memory {
-            Some(_) if faults_sampled => {
+        match memory {
+            Ok(_) if manifest.recorded(Signal::PageFaults) => {
                 "which code holds the memory: page faults show the code that first touched it, \
                  but no allocations were recorded"
             }
-            Some(_) => "which code uses the memory: no allocations or page faults were recorded",
-            None if !memory_read => "memory use: it was not read",
-            None => {
+            Ok(_) => "which code uses the memory: no allocations or page faults were recorded",
+            Err(NoMemory::NotRead) => "memory use: it was not read",
+            Err(NoMemory::Filtered) => {
                 "memory use: it is read per process, so a filter by thread, mode, stack or syscall \
              leaves it out"
             }
@@ -448,63 +470,51 @@ pub fn run(
             stream.id
         ));
     }
-
-    let (times_of_day, times_of_day_unknown) = match TimesOfDay::of(manifest, &window) {
-        Ok(times) => (Some(times), None),
-        Err(unknown) => (None, Some(unknown.to_string())),
-    };
-    Ok(Overview {
-        command: manifest.target.command.clone(),
-        exit: manifest.target.exit.clone(),
-        filter: filter.clone(),
-        recording_start_ns: start,
-        recording_duration_ns: duration,
-        window,
-        times_of_day,
-        times_of_day_unknown,
-        cpu_utilization: ratio(cpu.cpu_ns, window.end_ns - window.start_ns),
-        cpu,
-        off_cpu,
-        processes,
-        processes_omitted,
-        threads,
-        threads_omitted,
-        memory,
-        coverage,
-    })
+    coverage
 }
 
-/// The memory of each process lifetime, from the readings `filter` keeps.
+/// Why an overview has no memory.
+enum NoMemory {
+    NotRead,
+    /// Memory is read per process, so only filters by process and time
+    /// apply to it.
+    Filtered,
+}
+
+/// The memory of each process lifetime, from the readings that passed.
 fn memory(
     recording: &Recording,
-    filter: &Filter,
+    selected: &Selection,
     lifetimes: &Lifetimes,
     names: &ThreadNames,
     base: u64,
     top: usize,
-) -> Option<Memory> {
-    let interval_ns = recording
-        .manifest
-        .streams
-        .iter()
+) -> Result<Memory, NoMemory> {
+    let streams = recording.manifest.streams.iter();
+    let interval_ns = streams
         .filter(|s| s.signals.contains(&Signal::ResidentMemory))
         .find_map(|s| match s.collector {
             Collector::Procfs { interval_ns } | Collector::TaskInfo { interval_ns } => {
                 Some(interval_ns)
             }
             _ => None,
-        })?;
-    let mut lives: HashMap<(u32, Option<usize>), Vec<&MemoryReading>> = HashMap::new();
-    for reading in filter.memory(recording)? {
-        let life = lifetimes.main_at(reading.pid, Some(reading.time_ns));
-        lives.entry((reading.pid, life)).or_default().push(reading);
+        })
+        .ok_or(NoMemory::NotRead)?;
+    let process = |pid: u32, time_ns: u64| ProcessKey {
+        pid,
+        main: main_at(lifetimes, pid, Some(time_ns)),
+    };
+    let mut lives: HashMap<ProcessKey, Vec<&MemoryReading>> = HashMap::new();
+    for reading in selected.memory().ok_or(NoMemory::Filtered)? {
+        let process = process(reading.pid, reading.time_ns);
+        lives.entry(process).or_default().push(reading);
     }
     // The last reading by kind of region of each process lifetime.
-    let mut regions: HashMap<(u32, Option<usize>), RegionsUsage> = HashMap::new();
-    for reading in filter.region_memory(recording)? {
-        let life = lifetimes.main_at(reading.pid, Some(reading.time_ns));
+    let mut regions: HashMap<ProcessKey, RegionsUsage> = HashMap::new();
+    for reading in selected.region_memory().ok_or(NoMemory::Filtered)? {
+        let process = process(reading.pid, reading.time_ns);
         let time_ns = reading.time_ns.saturating_sub(base);
-        let usage = regions.entry((reading.pid, life)).or_insert(RegionsUsage {
+        let usage = regions.entry(process).or_insert(RegionsUsage {
             time_ns,
             kinds: Vec::new(),
         });
@@ -541,7 +551,7 @@ fn memory(
     };
     let mut processes: Vec<MemoryRow> = lives
         .into_iter()
-        .map(|((pid, life), readings)| {
+        .map(|(process, readings)| {
             // In time order, as the recording keeps them.
             let (first, last) = (readings[0], readings[readings.len() - 1]);
             let max = readings
@@ -550,16 +560,17 @@ fn memory(
                 .rev()
                 .max_by_key(|r| r.rss_bytes())
                 .unwrap_or(last);
+            let ProcessKey { pid, main } = process;
             MemoryRow {
                 pid,
-                name: life
+                name: main
                     .and_then(|main| names.at(pid, lifetimes.threads[main].tid, last.time_ns))
                     .map(str::to_owned),
                 readings: readings.len() as u64,
                 first: usage(first),
                 last: usage(last),
                 max: usage(max),
-                regions: regions.remove(&(pid, life)),
+                regions: regions.remove(&process),
             }
         })
         .collect();
@@ -571,7 +582,7 @@ fn memory(
     });
     let processes_omitted = processes.len().saturating_sub(top);
     processes.truncate(top);
-    Some(Memory {
+    Ok(Memory {
         interval_ns,
         processes,
         processes_omitted,
@@ -579,21 +590,20 @@ fn memory(
 }
 
 impl OffCPUTime {
-    /// Adds `interval`'s time from `start` to `end`.
-    fn add(&mut self, interval: &OffCPUInterval, start: u64, end: u64) {
+    fn add(&mut self, cut: &Cut) {
         self.intervals += 1;
-        match interval.state {
-            ThreadState::Runnable => self.runnable_ns += end - start,
+        match cut.interval.state {
+            ThreadState::Runnable => self.runnable_ns += cut.ns(),
             ThreadState::Blocked => {
-                let wakeup = interval.wakeup.as_ref();
-                let woken = wakeup.map_or(end, |w| w.time_ns.clamp(start, end));
-                self.blocked_ns += woken - start;
-                self.runnable_ns += end - woken;
+                // Without a wakeup, it counts as blocked to its end.
+                let woken = cut.woken_ns().unwrap_or(cut.end_ns);
+                self.blocked_ns += woken - cut.start_ns;
+                self.runnable_ns += cut.end_ns - woken;
                 if let Some(ns) = self.wakeup_latency_ns.as_mut() {
-                    *ns += end - woken;
+                    *ns += cut.end_ns - woken;
                 }
             }
-            ThreadState::Unknown => self.unknown_state_ns += end - start,
+            ThreadState::Unknown => self.unknown_state_ns += cut.ns(),
         }
     }
 
@@ -641,93 +651,68 @@ impl CPUTime {
     }
 }
 
-/// Every thread lifetime, including ids that only appear in samples or
-/// off-CPU intervals.
-struct Lifetimes {
-    threads: Vec<Thread>,
-    /// Lifetimes of each thread id, by start. Ones that started before the
-    /// recording come first.
-    by_id: HashMap<(u32, u32), Vec<usize>>,
-    /// Lifetimes of the main threads of each pid, by start: one for each
-    /// process that had the pid, and each exec on macOS.
-    mains: HashMap<u32, Vec<usize>>,
-}
-
-impl Lifetimes {
-    fn new(recording: &Recording) -> Self {
-        let mut threads = recording.threads.clone();
-        let mut by_id: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
-        for (id, thread) in threads.iter().enumerate() {
-            by_id.entry((thread.pid, thread.tid)).or_default().push(id);
-        }
-        let seen = recording
-            .samples
-            .iter()
-            .map(|s| (s.pid, s.tid))
-            .chain(recording.off_cpu.iter().map(|i| (i.pid, i.tid)));
-        for (pid, tid) in seen {
-            by_id.entry((pid, tid)).or_insert_with(|| {
-                threads.push(Thread {
-                    pid,
-                    tid,
-                    parent_pid: None,
-                    parent_tid: None,
-                    start_ns: None,
-                    end_ns: None,
-                    // Of a thread the recording has no row for, only Linux
-                    // tells, by its id.
-                    main: pid == tid,
-                });
-                vec![threads.len() - 1]
+/// The recording's thread lifetimes, and one for each id that only appears
+/// in samples or off-CPU intervals.
+fn threads_seen(recording: &Recording) -> Vec<Thread> {
+    let mut threads = recording.threads.clone();
+    let mut known: HashSet<(u32, u32)> = threads.iter().map(|t| (t.pid, t.tid)).collect();
+    let seen = recording
+        .samples
+        .iter()
+        .map(|s| (s.pid, s.tid))
+        .chain(recording.off_cpu.iter().map(|i| (i.pid, i.tid)));
+    for (pid, tid) in seen {
+        if known.insert((pid, tid)) {
+            threads.push(Thread {
+                pid,
+                tid,
+                parent_pid: None,
+                parent_tid: None,
+                start_ns: None,
+                end_ns: None,
+                // Of a thread the recording has no row for, only Linux
+                // tells, by its id.
+                main: pid == tid,
             });
         }
-        let mut mains: HashMap<u32, Vec<usize>> = HashMap::new();
-        for (id, thread) in threads.iter().enumerate().filter(|(_, t)| t.main) {
-            mains.entry(thread.pid).or_default().push(id);
-        }
-        for ids in by_id.values_mut().chain(mains.values_mut()) {
-            ids.sort_by_key(|&id| threads[id].start_ns);
-        }
+    }
+    threads
+}
+
+/// The lifetime of a thread id a sample at `time_ns` counts for: the last
+/// that started by then, whether or not it had ended, and the first for a
+/// sample from before every one, so that each sample counts for a thread.
+fn lifetime_of(lifetimes: &Lifetimes, pid: u32, tid: u32, time_ns: u64) -> usize {
+    let rows = lifetimes.of(pid, tid);
+    let started = lifetimes.started(rows, Some(time_ns));
+    *rows
+        .get(started.saturating_sub(1))
+        .expect("every thread id seen has a lifetime")
+}
+
+/// The lifetime of the main thread of the process that had `pid` at `time`,
+/// where `None` is before the recording: the last that started by then, or
+/// the first for a time before every one.
+fn main_at(lifetimes: &Lifetimes, pid: u32, time: Option<u64>) -> Option<usize> {
+    let rows = lifetimes.mains(pid);
+    rows.get(lifetimes.started(rows, time).saturating_sub(1))
+        .copied()
+}
+
+impl Window {
+    fn of(filter: &Filter, duration: u64) -> Self {
+        let from = filter.from_ns.unwrap_or(0).min(duration);
         Self {
-            threads,
-            by_id,
-            mains,
+            start_ns: from,
+            end_ns: filter.to_ns.unwrap_or(duration).clamp(from, duration),
         }
-    }
-
-    /// The last lifetime of a thread id that started by `time`, where
-    /// `None` is before the recording.
-    fn at(&self, pid: u32, tid: u32, time: Option<u64>) -> Option<usize> {
-        let ids = self.by_id.get(&(pid, tid))?;
-        let started = ids.partition_point(|&id| match (self.threads[id].start_ns, time) {
-            (None, _) => true,
-            (Some(_), None) => false,
-            (Some(start), Some(time)) => start <= time,
-        });
-        Some(ids[started.saturating_sub(1)])
-    }
-
-    fn of(&self, pid: u32, tid: u32, time_ns: u64) -> usize {
-        self.at(pid, tid, Some(time_ns))
-            .expect("every thread id seen has a lifetime")
-    }
-
-    /// The lifetime of the main thread of the process that had `pid` at
-    /// `time`, where `None` is before the recording: the last that started
-    /// by then.
-    fn main_at(&self, pid: u32, time: Option<u64>) -> Option<usize> {
-        let ids = self.mains.get(&pid)?;
-        let started = ids.partition_point(|&id| match (self.threads[id].start_ns, time) {
-            (None, _) => true,
-            (Some(_), None) => false,
-            (Some(start), Some(time)) => start <= time,
-        });
-        Some(ids[started.saturating_sub(1)])
     }
 }
 
-/// The window in absolute times.
+/// The window in absolute times, for comparing with the tables.
 struct Bounds {
+    /// What the times of a result are offsets from: the recording's start.
+    base: u64,
     from: u64,
     /// Where the time alive ends.
     to: u64,
@@ -736,28 +721,36 @@ struct Bounds {
 }
 
 impl Bounds {
-    /// When the thread was in the window, half-open. It counts as alive
-    /// at the moment it exits.
-    fn presence(&self, thread: &Thread) -> (u64, u64) {
-        (
-            thread
-                .start_ns
-                .map_or(self.from, |start| start.max(self.from)),
-            thread
-                .end_ns
-                .map_or(self.limit, |end| end.saturating_add(1).min(self.limit)),
-        )
+    /// Presence in the window is half-open up to `limit`, like the time
+    /// filter, but without one the window keeps the end of the capture.
+    fn of(base: u64, filter: &Filter, window: &Window, duration: u64) -> Self {
+        Self {
+            base,
+            from: base.saturating_add(filter.from_ns.unwrap_or(0)),
+            to: base + window.end_ns,
+            limit: base + filter.to_ns.unwrap_or(duration + 1).min(duration + 1),
+        }
+    }
+
+    /// When the thread was in the window. It counts as alive at the moment
+    /// it exits.
+    fn presence(&self, thread: &Thread) -> Range<u64> {
+        let from = thread
+            .start_ns
+            .map_or(self.from, |start| start.max(self.from));
+        let to = thread
+            .end_ns
+            .map_or(self.limit, |end| end.saturating_add(1).min(self.limit));
+        from..to
     }
 
     /// The part of a lifetime inside the window, empty when the start comes
     /// after the end.
-    fn clip(&self, thread: &Thread) -> (u64, u64) {
-        (
-            thread
-                .start_ns
-                .map_or(self.from, |start| start.max(self.from)),
-            thread.end_ns.map_or(self.to, |end| end.min(self.to)),
-        )
+    fn clip(&self, thread: &Thread) -> Range<u64> {
+        let from = thread
+            .start_ns
+            .map_or(self.from, |start| start.max(self.from));
+        from..thread.end_ns.map_or(self.to, |end| end.min(self.to))
     }
 }
 
@@ -767,47 +760,62 @@ struct Life<'a> {
     names: Vec<&'a str>,
     present: bool,
     /// Absolute times it was alive in the window.
-    alive: (u64, u64),
-    /// Its pid and the lifetime of that pid's main thread, if seen.
-    process: (u32, Option<usize>),
+    alive: Range<u64>,
+    process: ProcessKey,
+}
+
+/// One process lifetime: a pid, and the lifetime of the main thread it had
+/// then, if seen.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ProcessKey {
+    pid: u32,
+    main: Option<usize>,
 }
 
 /// One row per process lifetime that has a thread row.
 fn processes(
     lifetimes: &Lifetimes,
     lives: &[Life],
-    threads: &HashMap<usize, ThreadRow>,
-    empty: &(CPUTime, Option<OffCPUTime>),
+    by_thread: &HashMap<usize, Times>,
+    none: &Times,
     base: u64,
 ) -> Vec<ProcessRow> {
-    let mut members: HashMap<(u32, Option<usize>), Vec<usize>> = HashMap::new();
+    let mut members: HashMap<ProcessKey, Vec<usize>> = HashMap::new();
     for (id, life) in lives.iter().enumerate() {
-        if life.present || threads.contains_key(&id) {
+        if life.present || by_thread.contains_key(&id) {
             members.entry(life.process).or_default().push(id);
         }
     }
-    let mut times: HashMap<(u32, Option<usize>), (CPUTime, Option<OffCPUTime>)> = HashMap::new();
-    for (&id, row) in threads {
-        let (cpu, off_cpu) = times
+    let mut times: HashMap<ProcessKey, Times> = HashMap::new();
+    for (&id, of_thread) in by_thread {
+        let of_process = times
             .entry(lives[id].process)
-            .or_insert_with(|| empty.clone());
-        cpu.merge(&row.cpu);
-        if let (Some(total), Some(time)) = (off_cpu.as_mut(), &row.off_cpu) {
+            .or_insert_with(|| none.clone());
+        of_process.cpu.merge(&of_thread.cpu);
+        if let (Some(total), Some(time)) = (of_process.off_cpu.as_mut(), &of_thread.off_cpu) {
             total.merge(time);
         }
     }
     times
         .into_iter()
-        .map(|((pid, main), (cpu, off_cpu))| {
-            let ids = &members[&(pid, main)];
-            let first = ids.iter().map(|&id| lives[id].alive.0).min().unwrap_or(0);
-            let last = ids.iter().map(|&id| lives[id].alive.1).max().unwrap_or(0);
+        .map(|(process, Times { cpu, off_cpu })| {
+            let ProcessKey { pid, main } = process;
+            let ids = &members[&process];
+            let first = ids
+                .iter()
+                .map(|&id| lives[id].alive.start)
+                .min()
+                .unwrap_or(0);
+            let last = ids.iter().map(|&id| lives[id].alive.end).max().unwrap_or(0);
             let alive_ns = last.saturating_sub(first);
             let starts = ids.iter().map(|&id| lifetimes.threads[id].start_ns);
             let ends = ids.iter().map(|&id| lifetimes.threads[id].end_ns);
             let last_name = |id: usize| lives[id].names.last().map(|n| n.to_string());
             let name = main.and_then(last_name).or_else(|| {
-                let first = ids.iter().copied().min_by_key(|&id| lives[id].alive.0)?;
+                let first = ids
+                    .iter()
+                    .copied()
+                    .min_by_key(|&id| lives[id].alive.start)?;
                 last_name(first)
             });
             ProcessRow {
@@ -829,8 +837,4 @@ fn processes(
             }
         })
         .collect()
-}
-
-fn ratio(part: u64, whole: u64) -> Option<f64> {
-    (whole > 0).then(|| part as f64 / whole as f64)
 }

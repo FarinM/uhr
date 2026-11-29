@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
+use crate::functions::Functions;
+use crate::metric::ratio;
 use crate::recording::{MissingSignal, Origin, Recording, Signal, Unwinding};
 use crate::symbols::{Source, SourceStatus, Symbols};
 
@@ -158,6 +160,58 @@ impl Coverage {
             .missing_signals
             .extend(recording.manifest.missing_signals.iter().cloned());
         coverage
+    }
+}
+
+/// How much of a result's amount is of stacks whose frames have names.
+/// Which frames of a stack count is the result's to say.
+#[derive(Default)]
+pub(crate) struct Names {
+    named: u64,
+    unnamed: BTreeMap<Origin, u64>,
+    /// Of the stack being added, each once. Kept between stacks, as a
+    /// vector keeps its room when emptied, so that adding one allocates
+    /// nothing.
+    origins: Vec<Origin>,
+}
+
+impl Names {
+    /// Adds a stack's amount, `weight`, of which `counted` are the functions
+    /// that count. Placeholders are no names.
+    pub(crate) fn add(
+        &mut self,
+        functions: &Functions,
+        counted: impl IntoIterator<Item = u32>,
+        weight: u64,
+    ) {
+        if weight == 0 {
+            return;
+        }
+        self.origins.clear();
+        for function in counted.into_iter().map(|f| functions.get(f)) {
+            if function.name.is_none() && !self.origins.contains(&function.origin) {
+                self.origins.push(function.origin);
+            }
+        }
+        if self.origins.is_empty() {
+            self.named += weight;
+        }
+        // A stack with unnamed frames of two origins counts for both.
+        for &origin in &self.origins {
+            *self.unnamed.entry(origin).or_insert(0) += weight;
+        }
+    }
+
+    /// Of `whole`, the share with every counted frame named, `None` of
+    /// nothing, and the share with an unnamed one of each origin.
+    pub(crate) fn shares(self, whole: u64) -> (Option<f64>, BTreeMap<Origin, f64>) {
+        let unnamed = self.unnamed.into_iter();
+        (
+            ratio(self.named, whole),
+            unnamed
+                .map(|(origin, amount)| (origin, amount as f64 / whole as f64))
+                .collect(),
+        )
     }
 }
 

@@ -4,8 +4,8 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use crate::coverage::{Coverage, SymbolCoverage};
-use crate::filter::{self, Filter};
+use crate::coverage::{Coverage, Names, SymbolCoverage};
+use crate::filter::{self, Filter, Selection};
 use crate::functions::{Function, Functions, SourceLine};
 use crate::metric::{self, Metric, StackAmounts, Unit, stack_amounts, waker_amounts};
 use crate::recording::{self, Origin, Recording, RegionKind, Signal, ThreadState, Waker};
@@ -251,19 +251,20 @@ pub fn run(
     query: &Query,
 ) -> Result<QueryResult, Error> {
     query.metric.check(recording)?;
-    let streams = &recording.manifest.streams;
-    let recorded = |signal| streams.iter().any(|s| s.signals.contains(&signal));
+    let manifest = &recording.manifest;
     match query.group_by {
         GroupBy::Region if query.metric != Metric::PageFaults => {
             return Err(Error::RegionsOfPageFaults);
         }
-        GroupBy::Region if !recorded(Signal::MemoryRegions) => return Err(Error::NoRegions),
+        GroupBy::Region if !manifest.recorded(Signal::MemoryRegions) => {
+            return Err(Error::NoRegions);
+        }
         GroupBy::Waker | GroupBy::WakerFunction if query.metric != Metric::OffCPU => {
             return Err(Error::WakersOfOffCPU);
         }
-        GroupBy::Waker | GroupBy::WakerFunction if !recorded(Signal::Wakeups) => {
-            let missing = streams.iter().flat_map(|s| &s.missing_signals);
-            let mut missing = missing.chain(&recording.manifest.missing_signals);
+        GroupBy::Waker | GroupBy::WakerFunction if !manifest.recorded(Signal::Wakeups) => {
+            let missing = manifest.streams.iter().flat_map(|s| &s.missing_signals);
+            let mut missing = missing.chain(&manifest.missing_signals);
             let reason = match missing.find(|m| m.signal == Signal::Wakeups) {
                 Some(missing) => missing.reason.clone(),
                 None => "uhr was not asked to see them. Record without --no-wakeups".into(),
@@ -273,19 +274,13 @@ pub fn run(
         _ => {}
     }
     let functions = Functions::new(recording, symbols);
+    let selected = query.metric.select(recording, &functions, &query.filter)?;
     let amounts = match query.group_by {
-        GroupBy::WakerFunction => waker_amounts(recording, &functions, &query.filter)?,
-        _ => stack_amounts(recording, &functions, &query.filter, query.metric)?,
+        GroupBy::WakerFunction => waker_amounts(recording, &selected),
+        _ => stack_amounts(recording, &selected, query.metric),
     };
     let value = amounts.total();
-
-    let share = |amount: u64| {
-        if value == 0 {
-            0.0
-        } else {
-            amount as f64 / value as f64
-        }
-    };
+    let share = |amount: u64| metric::share(amount, value);
     let mut calls_window = None;
     let mut rows = match query.group_by {
         GroupBy::Function | GroupBy::Line => Rows::Functions(function_rows(
@@ -312,10 +307,8 @@ pub fn run(
                 &share,
             ))
         }
-        GroupBy::Region => {
-            Rows::Regions(region_rows(recording, &functions, &query.filter, &share)?)
-        }
-        GroupBy::Waker => Rows::Wakers(waker_rows(recording, &functions, &query.filter, &share)?),
+        GroupBy::Region => Rows::Regions(region_rows(recording, &selected, &share)),
+        GroupBy::Waker => Rows::Wakers(waker_rows(&selected, &share)),
         GroupBy::WakerFunction => Rows::Functions(function_rows(
             recording,
             &functions,
@@ -326,23 +319,15 @@ pub fn run(
     };
     let rows_omitted = rows.truncate(query.top);
 
-    let mut unnamed_by_origin = BTreeMap::new();
-    let mut named = 0;
+    let mut names = Names::default();
     for (stack, &weight) in recording.stacks.iter().zip(&amounts.by_stack) {
-        let leaf = functions.get(functions.leaf(stack));
-        if leaf.name.is_some() {
-            named += weight;
-        } else if weight > 0 {
-            *unnamed_by_origin.entry(leaf.origin).or_insert(0) += weight;
-        }
+        names.add(&functions, [functions.leaf(stack)], weight);
     }
+    let (named_share, unnamed_by_origin) = names.shares(value);
 
     let coverage = QueryCoverage {
-        named_share: (value > 0).then(|| share(named)),
-        unnamed_by_origin: unnamed_by_origin
-            .into_iter()
-            .map(|(origin, amount)| (origin, share(amount)))
-            .collect(),
+        named_share,
+        unnamed_by_origin,
         no_stack_share: share(amounts.no_stack),
         own_programs_share: recording.in_own_programs().map(|own| {
             share(
@@ -413,7 +398,7 @@ fn function_rows(
             *keys
                 .iter()
                 .find(|step| step.function == own)
-                .unwrap_or(&keys[0])
+                .expect("the function a stack counts for is on it")
         })
         .into_iter()
         .map(|(step, amounts)| row(step.function, step.line, amounts))
@@ -583,17 +568,16 @@ fn syscall_rows(
     rows
 }
 
-/// The page faults that pass `filter`, by the kind and file of the region
-/// each was in.
+/// The page faults that passed, by the kind and file of the region each
+/// was in.
 fn region_rows(
     recording: &Recording,
-    functions: &Functions,
-    filter: &Filter,
+    selected: &Selection,
     share: &impl Fn(u64) -> f64,
-) -> Result<Vec<RegionRow>, filter::Error> {
+) -> Vec<RegionRow> {
     let in_regions = regions::of_faults(recording);
     let mut faults: HashMap<(Option<RegionKind>, Option<&str>), u64> = HashMap::new();
-    for (at, sample) in filter.page_faults(recording, functions)? {
+    for (at, sample) in selected.page_faults() {
         let region = in_regions[at].map(|row| &recording.regions[row as usize]);
         let key = region.map_or((None, None), |r| (Some(r.kind), r.path.as_deref()));
         *faults.entry(key).or_default() += sample.faults;
@@ -613,7 +597,7 @@ fn region_rows(
             .then_with(|| a.kind.cmp(&b.kind))
             .then_with(|| a.path.cmp(&b.path))
     });
-    Ok(rows)
+    rows
 }
 
 #[derive(Default)]
@@ -623,17 +607,12 @@ struct Waits {
     latency_ns: u64,
 }
 
-/// The off-CPU time that passes `filter`, by what ended each wait.
-fn waker_rows(
-    recording: &Recording,
-    functions: &Functions,
-    filter: &Filter,
-    share: &impl Fn(u64) -> f64,
-) -> Result<Vec<WakerRow>, filter::Error> {
+/// The off-CPU time that passed, by what ended each wait.
+fn waker_rows(selected: &Selection, share: &impl Fn(u64) -> f64) -> Vec<WakerRow> {
     type Key<'a> = (ThreadState, Option<WokenBy>, Option<(u32, u32, &'a str)>);
     let mut by_waker: HashMap<Key, Waits> = HashMap::new();
-    for (interval, start, end) in filter.off_cpu(recording, functions)? {
-        let wakeup = interval.wakeup.as_ref();
+    for cut in selected.off_cpu() {
+        let wakeup = cut.interval.wakeup.as_ref();
         let (woken_by, thread) = match wakeup.map(|w| &w.waker) {
             Some(Waker::Thread { pid, tid, name }) => {
                 (Some(WokenBy::Thread), Some((*pid, *tid, name.as_str())))
@@ -642,12 +621,12 @@ fn waker_rows(
             None => (None, None),
         };
         let waits = by_waker
-            .entry((interval.state, woken_by, thread))
+            .entry((cut.interval.state, woken_by, thread))
             .or_default();
         waits.intervals += 1;
-        waits.ns += end - start;
-        if let Some(wakeup) = wakeup {
-            waits.latency_ns += end - wakeup.time_ns.clamp(start, end);
+        waits.ns += cut.ns();
+        if let Some(woken_ns) = cut.woken_ns() {
+            waits.latency_ns += cut.end_ns - woken_ns;
         }
     }
     let mut rows: Vec<WakerRow> = by_waker
@@ -672,7 +651,7 @@ fn waker_rows(
             .then_with(|| (a.waker_pid, a.waker_tid).cmp(&(b.waker_pid, b.waker_tid)))
             .then_with(|| a.waker_name.cmp(&b.waker_name))
     });
-    Ok(rows)
+    rows
 }
 
 /// The self and total amount of each key. `keys` lists the keys of a

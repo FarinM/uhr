@@ -700,6 +700,67 @@ fn will_not_write_memory_readings_out_of_order() {
     assert!(error.to_string().contains("memory reading 1"), "{error}");
 }
 
+/// That a recording whose manifest has `change` is not written, and where
+/// one was, not read.
+fn rejects_manifest(name: &str, change: impl Fn(&mut Manifest), why: &str) {
+    let rejects = |error: Error| match error {
+        Error::Invalid { reason, .. } => assert!(reason.contains(why), "{reason}"),
+        error => panic!("{error}"),
+    };
+    let mut recording = example();
+    change(&mut recording.manifest);
+    rejects(
+        recording
+            .write(&scratch(&format!("{name}_written")))
+            .unwrap_err(),
+    );
+
+    let dir = scratch(name);
+    example().write(&dir).unwrap();
+    let manifest = serde_json::to_vec(&recording.manifest).unwrap();
+    fs::write(dir.join("manifest.json"), manifest).unwrap();
+    rejects(Recording::read(&dir).unwrap_err());
+    rejects(read_manifest(&dir).unwrap_err());
+}
+
+#[test]
+fn rejects_a_capture_that_ends_before_it_starts() {
+    rejects_manifest(
+        "ends_before_start",
+        |manifest| manifest.end_ns = Some(999),
+        "the capture ends before it starts",
+    );
+}
+
+#[test]
+fn rejects_a_stream_that_samples_at_no_frequency() {
+    let change = |manifest: &mut Manifest| {
+        let Collector::Perf { sampling, .. } = &mut manifest.streams[0].collector else {
+            panic!("the first stream is perf's");
+        };
+        sampling.as_mut().unwrap().frequency_hz = 0;
+    };
+    rejects_manifest("no_frequency", change, "stream perf samples at 0 Hz");
+}
+
+#[test]
+fn rejects_calls_counted_in_intervals_of_no_time() {
+    let change = |manifest: &mut Manifest| {
+        manifest.streams[0].collector = Collector::Ebpf {
+            programs: Vec::new(),
+            sampling: None,
+            page_faults: None,
+            call_interval_ns: Some(0),
+            skipped_syscalls: Vec::new(),
+        };
+    };
+    rejects_manifest(
+        "no_call_interval",
+        change,
+        "stream perf counts calls in intervals of no time",
+    );
+}
+
 #[test]
 fn rejects_unfinished_recordings() {
     let dir = scratch("unfinished");
