@@ -718,7 +718,7 @@ fn keeps_only_samples_under_a_function() {
     };
     assert_eq!(cpu_ns(&["main"]), 10);
     assert_eq!(cpu_ns(&["recurse"]), 8);
-    // The placeholder has no name to pick it by, only its id.
+    // By its id, as the placeholder has no name.
     assert_eq!(cpu_ns(&["leaf", "/bin/app+0x40"]), 9);
 
     let result = run(&recording(), Some(&symbols()), &under(&["recurse"])).unwrap();
@@ -773,16 +773,20 @@ fn picks_a_function_as_the_text_of_a_result_shows_it() {
     // Each row, as the text shows its function, picks that function.
     let inlining = symbols_with_inlining();
     let result = run(&recording(), Some(&inlining), &query(10)).unwrap();
-    let named = function_rows(&result)
-        .iter()
-        .filter(|row| row.function.name.is_some());
-    for row in named {
-        let shown = text::function_name(&row.function);
+    for row in function_rows(&result) {
+        let shown = row.function.shown();
         let picked = run(&recording(), Some(&inlining), &under(&[&shown])).unwrap();
         assert_eq!(picked.value, row.total, "{shown}");
     }
     let helper = run(&recording(), Some(&inlining), &under(&["helper (inlined)"]));
     assert_eq!(helper.unwrap().value, 8);
+
+    // So does code without a name.
+    let under_one = |function: &str| run(&recording(), Some(&symbols()), &under(&[function]));
+    assert_eq!(
+        under_one("fun_40 (no symbol) @0x40").unwrap().value,
+        under_one("/bin/app+0x40").unwrap().value
+    );
 
     // No function is written so: none starts there, and leaf is not inlined.
     for missing in ["worker @0x30", "leaf (inlined)", "leaf @0xzz"] {

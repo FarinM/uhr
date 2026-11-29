@@ -784,7 +784,7 @@ fn run_flamegraph(
         let mut parts: Vec<String> = graph
             .root
             .iter()
-            .map(|root| format!("from {}", text::function_name(root)))
+            .map(|root| format!("from {}", root.shown()))
             .collect();
         if !graph.filter.is_empty() {
             parts.push(text::describe_filter(&graph.filter));

@@ -45,6 +45,25 @@ pub struct Function {
     pub origin: Origin,
 }
 
+impl Function {
+    /// As the text of a result writes it: its name, or for code with none
+    /// what stands in for one, then what tells apart functions of one name,
+    /// where it starts or that it is inlined. `Functions::select` takes it
+    /// back.
+    pub fn shown(&self) -> String {
+        let name = match (&self.name, &self.placeholder) {
+            (Some(name), _) => name.clone(),
+            (None, Some(placeholder)) => format!("{placeholder} (no symbol)"),
+            (None, None) => "<unnamed>".into(),
+        };
+        match self.function_address {
+            Some(address) => format!("{name} @0x{address:x}"),
+            None if self.inlined => format!("{name} (inlined)"),
+            None => name,
+        }
+    }
+}
+
 /// A place in source code, from debug info.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct SourceLine {
@@ -485,12 +504,8 @@ impl Functions {
         let mut named: Vec<_> = all()
             .filter(|(_, f)| f.name.as_deref() == Some(wanted))
             .collect();
-        if named.is_empty()
-            && let Some((name, shown)) = Shown::of(wanted)
-        {
-            named = all()
-                .filter(|(_, f)| f.name.as_deref() == Some(name) && shown.is(f))
-                .collect();
+        if named.is_empty() {
+            named = all().filter(|(_, f)| f.shown() == wanted).collect();
         }
         match named[..] {
             [] => Err(Error::NotFound(wanted.to_owned())),
@@ -515,34 +530,6 @@ impl Functions {
 
     pub(crate) fn get(&self, id: u32) -> &Function {
         &self.functions[id as usize]
-    }
-}
-
-/// What the text of a result writes after a function's name, which tells
-/// apart functions of one name.
-enum Shown {
-    /// ` @0x` and where the function starts, in hex.
-    Start(u32),
-    /// ` (inlined)`.
-    Inlined,
-}
-
-impl Shown {
-    /// A function's name and what follows it, if `text` is written so.
-    fn of(text: &str) -> Option<(&str, Self)> {
-        if let Some(name) = text.strip_suffix(" (inlined)") {
-            return Some((name, Shown::Inlined));
-        }
-        let (name, start) = text.rsplit_once(" @0x")?;
-        let start = u32::from_str_radix(start, 16).ok()?;
-        Some((name, Shown::Start(start)))
-    }
-
-    fn is(&self, function: &Function) -> bool {
-        match *self {
-            Shown::Start(start) => function.function_address == Some(start),
-            Shown::Inlined => function.inlined,
-        }
     }
 }
 

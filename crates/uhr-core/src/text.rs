@@ -360,7 +360,7 @@ pub fn write_flamegraph(out: &mut impl Write, graph: &FlameGraph, output: &Path)
         graph.stacks
     )?;
     if let Some(root) = &graph.root {
-        writeln!(out, "from {}  {}", function_name(root), module_name(root))?;
+        writeln!(out, "from {}  {}", root.shown(), module_name(root))?;
     }
     if !graph.filter.is_empty() {
         writeln!(out, "filter: {}", describe_filter(&graph.filter))?;
@@ -394,7 +394,7 @@ pub fn write_call_paths(out: &mut impl Write, result: &CallPaths) -> io::Result<
     writeln!(
         out,
         "{}  {}",
-        function_name(&result.function),
+        result.function.shown(),
         module_name(&result.function)
     )?;
     writeln!(
@@ -468,7 +468,7 @@ fn write_nodes(
             out,
             "{:>6.1}%  {indent}{}  {}{leaf}",
             percent(node.value),
-            function_name(&node.function),
+            node.function.shown(),
             module_name(&node.function)
         )?;
         write_nodes(out, &node.children, &node.omitted, level + 1, percent)?;
@@ -595,7 +595,7 @@ fn write_function_rows(
             "{:>6.1}% {:>6.1}%  {}{line}  {}",
             row.self_share * 100.0,
             row.total_share * 100.0,
-            function_name(&row.function),
+            row.function.shown(),
             module_name(&row.function),
         )?;
     }
@@ -889,19 +889,6 @@ fn bytes(n: u64) -> String {
         unit += 1;
     }
     format!("{value:.1} {}", units[unit])
-}
-
-pub fn function_name(function: &Function) -> String {
-    let name = match (&function.name, &function.placeholder) {
-        (Some(function), _) => function.clone(),
-        (None, Some(placeholder)) => format!("{placeholder} (no symbol)"),
-        (None, None) => "<unnamed>".into(),
-    };
-    match function.function_address {
-        Some(address) => format!("{name} @0x{address:x}"),
-        None if function.inlined => format!("{name} (inlined)"),
-        None => name,
-    }
 }
 
 fn module_name(function: &Function) -> &str {
