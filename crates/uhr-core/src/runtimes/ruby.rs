@@ -6,15 +6,12 @@
 //!
 //! The offsets are those of Ruby 3.2's headers, which it does not publish.
 
-use std::ops::Range;
-
-use super::process::{bytes_at, symbols, thread_local, u32_at, u64_at};
+use super::process::{Binary, binaries, bytes_at, missing, string_bytes, u32_at, u64_at};
 use super::text;
 use super::{
-    ArrayEnd, Code, Copy, Error, Frames, Interpreter, Memory, Process, Read, Runtime, Step, Thread,
-    Walk, WalkedFrame,
+    ArrayEnd, Code, Copy, Error, Found, Frames, Interpreter, Memory, Process, Read, Record,
+    Runtime, Step, Thread, Walk, WalkedFrame,
 };
-use crate::recording::Mapping;
 
 pub(super) struct Ruby;
 
@@ -33,8 +30,7 @@ impl Runtime for Ruby {
     }
 }
 
-/// The longest name or file read, and the most lines of one function.
-const MAX_STRING: u64 = 4096;
+/// The most lines read of one function.
 const MAX_LINES: u64 = 1 << 20;
 
 /// In `rb_execution_context_t`, its stack, which its frames end the stack
@@ -98,24 +94,15 @@ const BLOCK_BYTES: u64 = 80;
 const BLOCK_BITS: u64 = 16;
 
 struct CRuby {
-    version: String,
-    walk: Walk,
-    eval_loop: Vec<Range<u64>>,
+    found: Found,
 }
 
 fn find(ruby: &dyn Runtime, process: &dyn Process) -> Result<Option<Box<dyn Interpreter>>, Error> {
-    let file_name = |m: &Mapping| m.path.rsplit('/').next().unwrap_or(&m.path).to_owned();
-    let mut files: Vec<&Mapping> = Vec::new();
-    for mapping in process.mappings() {
-        if ruby.is_binary(&file_name(mapping)) && !files.iter().any(|m| m.path == mapping.path) {
-            files.push(mapping);
-        }
-    }
-    files.sort_by_key(|m| !file_name(m).starts_with("libruby"));
-    for mapping in files {
-        let symbols = symbols(process, mapping, |name| {
-            matches!(name, "ruby_version" | "vm_exec_core" | "rb_vm_exec")
-        })?;
+    let files = binaries(ruby, process, |name| name.starts_with("libruby"));
+    for mapping in &files {
+        let binary = Binary::read(process, mapping)?;
+        let symbols = binary
+            .symbols(|name| matches!(name, "ruby_version" | "vm_exec_core" | "rb_vm_exec"))?;
         let Some(version) = symbols.get("ruby_version") else {
             continue;
         };
@@ -127,12 +114,15 @@ fn find(ruby: &dyn Runtime, process: &dyn Process) -> Result<Option<Box<dyn Inte
         let version = String::from_utf8_lossy(&version[..end]).into_owned();
         if !version.starts_with("3.2.") {
             return Err(Error::Unsupported {
-                runtime: "ruby",
-                version,
+                runtime: ruby.name(),
+                build: version,
             });
         }
-        let Some(state) = thread_local(process, mapping, "ruby_current_ec")? else {
-            return Ok(None);
+        let Some(state) = binary.thread_local("ruby_current_ec")? else {
+            return Err(Error::NotReady {
+                runtime: ruby.name(),
+                what: "ruby_current_ec",
+            });
         };
         // The eval loop is a static function, which only a stripped
         // library's debug info names. Without it, the function it is
@@ -171,12 +161,15 @@ fn find(ruby: &dyn Runtime, process: &dyn Process) -> Result<Option<Box<dyn Inte
             awaits: None,
         };
         return Ok(Some(Box::new(CRuby {
-            version,
-            walk,
-            eval_loop,
+            found: Found {
+                runtime: ruby.name(),
+                version,
+                walk,
+                eval_loop,
+            },
         })));
     }
-    Ok(None)
+    missing(ruby, &files, "ruby_version")
 }
 
 impl CRuby {
@@ -188,26 +181,31 @@ impl CRuby {
             TYPE_STRING => value,
             TYPE_ARRAY => match flags & FLAG_USER1 {
                 0 => {
-                    let elements = u64_at(memory, "a Ruby array", value + ARRAY_HEAP_ELEMENTS)?;
+                    let elements = u64_at(
+                        memory,
+                        "a Ruby array",
+                        value.wrapping_add(ARRAY_HEAP_ELEMENTS),
+                    )?;
                     u64_at(memory, "a Ruby array", elements)?
                 }
-                _ => u64_at(memory, "a Ruby array", value + ARRAY_ELEMENTS)?,
+                _ => u64_at(memory, "a Ruby array", value.wrapping_add(ARRAY_ELEMENTS))?,
             },
-            _ => return Err(Error::Invalid(format!("no Ruby string at {value:#x}"))),
+            _ => return Err(Error::Torn(format!("no Ruby string at {value:#x}"))),
         };
         let flags = u64_at(memory, "a Ruby string's flags", value)?;
         if flags & FLAGS_TYPE != TYPE_STRING {
-            return Err(Error::Invalid(format!("no Ruby string at {value:#x}")));
+            return Err(Error::Torn(format!("no Ruby string at {value:#x}")));
         }
-        let length = u64_at(memory, "a Ruby string's length", value + STRING_LENGTH)?;
-        if length > MAX_STRING {
-            return Err(Error::Invalid(format!("a Ruby string of {length} bytes")));
-        }
+        let length = u64_at(
+            memory,
+            "a Ruby string's length",
+            value.wrapping_add(STRING_LENGTH),
+        )?;
         let chars = match flags & FLAG_USER1 {
-            0 => value + STRING_CHARS,
-            _ => u64_at(memory, "a Ruby string", value + STRING_CHARS)?,
+            0 => value.wrapping_add(STRING_CHARS),
+            _ => u64_at(memory, "a Ruby string", value.wrapping_add(STRING_CHARS))?,
         };
-        let bytes = bytes_at(memory, "a Ruby string", chars, length as usize)?;
+        let bytes = string_bytes(memory, "a Ruby string", chars, length)?;
         Ok(text::utf8(&bytes))
     }
 
@@ -219,11 +217,13 @@ impl CRuby {
         size: u64,
         entries: u64,
     ) -> Result<Vec<u64>, Error> {
-        let table = u64_at(memory, "a Ruby line index", body + BODY_LINES_INDEX)?;
+        let table = u64_at(
+            memory,
+            "a Ruby line index",
+            body.wrapping_add(BODY_LINES_INDEX),
+        )?;
         if table == 0 {
-            return Err(Error::Invalid(
-                "a Ruby function without a line index".into(),
-            ));
+            return Err(Error::Torn("a Ruby function without a line index".into()));
         }
         let mut positions = Vec::new();
         let immediate = bytes_at(
@@ -247,7 +247,7 @@ impl CRuby {
         }
         if size > IMMEDIATE_POSITIONS {
             let blocks = (size - IMMEDIATE_POSITIONS).div_ceil(512);
-            let at = table + 8 * IMMEDIATE_WORDS;
+            let at = table.wrapping_add(8 * IMMEDIATE_WORDS);
             let bytes = bytes_at(
                 memory,
                 "a Ruby line index",
@@ -272,30 +272,13 @@ impl CRuby {
 }
 
 impl Interpreter for CRuby {
-    fn runtime(&self) -> &'static str {
-        "ruby"
+    fn found(&self) -> &Found {
+        &self.found
     }
 
-    fn version(&self) -> &str {
-        &self.version
-    }
-
-    fn walk(&self) -> &Walk {
-        &self.walk
-    }
-
-    fn eval_loop(&self) -> &[Range<u64>] {
-        &self.eval_loop
-    }
-
-    fn frame(&self, bytes: &[u8]) -> WalkedFrame {
-        let word = |at: usize| {
-            bytes
-                .get(at..at + 8)
-                .map_or(0, |b| u64::from_ne_bytes(b.try_into().unwrap()))
-        };
-        let (pc, iseq) = (word(FRAME_PC), word(FRAME_ISEQ as usize));
-        let flags = word(FRAME_COPY as usize);
+    fn frame(&self, record: &Record) -> WalkedFrame {
+        let (pc, iseq) = (record.word(FRAME_PC), record.word(FRAME_ISEQ as usize));
+        let flags = record.word(FRAME_COPY as usize);
         // A C function's frame holds what it is in place of code, and a
         // placeholder's runs none.
         let magic = flags & FRAME_MAGIC;
@@ -314,21 +297,33 @@ impl Interpreter for CRuby {
         let flags = u64_at(memory, "a Ruby iseq's flags", iseq)?;
         let imemo = (flags >> FLAGS_USER) & 0xf;
         if flags & FLAGS_TYPE != TYPE_IMEMO || imemo != IMEMO_ISEQ {
-            return Err(Error::Invalid(format!("no Ruby code at {iseq:#x}")));
+            return Err(Error::Torn(format!("no Ruby code at {iseq:#x}")));
         }
-        let body = u64_at(memory, "a Ruby iseq", iseq + ISEQ_BODY)?;
-        let field = |offset: u64| u64_at(memory, "a Ruby iseq's body", body + offset);
+        let body = u64_at(memory, "a Ruby iseq", iseq.wrapping_add(ISEQ_BODY))?;
+        let field = |offset: u64| u64_at(memory, "a Ruby iseq's body", body.wrapping_add(offset));
         let name = self.string(memory, field(BODY_LABEL)?)?;
         let file = self.string(memory, field(BODY_PATH)?)?;
-        let first_line = u32_at(memory, "a Ruby iseq's first line", body + BODY_FIRST_LINE)?;
+        let first_line = u32_at(
+            memory,
+            "a Ruby iseq's first line",
+            body.wrapping_add(BODY_FIRST_LINE),
+        )?;
         let first_column = u32_at(
             memory,
             "a Ruby iseq's first column",
-            body + BODY_FIRST_COLUMN,
+            body.wrapping_add(BODY_FIRST_COLUMN),
         )?;
-        let size = u64::from(u32_at(memory, "a Ruby iseq's size", body + BODY_SIZE)?);
+        let size = u64::from(u32_at(
+            memory,
+            "a Ruby iseq's size",
+            body.wrapping_add(BODY_SIZE),
+        )?);
         let encoded = field(BODY_ENCODED)?;
-        let entries = u64::from(u32_at(memory, "a Ruby line table", body + BODY_LINES_SIZE)?);
+        let entries = u64::from(u32_at(
+            memory,
+            "a Ruby line table",
+            body.wrapping_add(BODY_LINES_SIZE),
+        )?);
         let mut lines = Vec::new();
         if entries <= MAX_LINES && size <= MAX_LINES * 64 {
             let table = field(BODY_LINES)?;
@@ -344,7 +339,8 @@ impl Interpreter for CRuby {
                 let at = i * LINE_ENTRY as usize;
                 let line = i32::from_ne_bytes(table[at..at + 4].try_into().unwrap());
                 if let Ok(line) = u32::try_from(line) {
-                    lines.push((encoded + 8 * start..encoded + 8 * end, line));
+                    let at = |position: u64| encoded.wrapping_add(8 * position);
+                    lines.push((at(*start)..at(end), line));
                 }
             }
         }
@@ -413,18 +409,21 @@ mod tests {
         let mut memory = Bytes { at: 0x1000, bytes };
         memory.bytes.extend(table);
         let ruby = CRuby {
-            version: "3.2.3".into(),
-            walk: Walk {
-                frames: Frames::Native,
-                copy: Copy {
-                    from: 0,
-                    bytes: 0,
-                    reads: Vec::new(),
+            found: Found {
+                runtime: "ruby",
+                version: "3.2.3".into(),
+                walk: Walk {
+                    frames: Frames::Native,
+                    copy: Copy {
+                        from: 0,
+                        bytes: 0,
+                        reads: Vec::new(),
+                    },
+                    frame_pointers: false,
+                    awaits: None,
                 },
-                frame_pointers: false,
-                awaits: None,
+                eval_loop: Vec::new(),
             },
-            eval_loop: Vec::new(),
         };
         let positions = ruby.positions(&memory, 0x1000, size, 5).unwrap();
         assert_eq!(positions, wanted);

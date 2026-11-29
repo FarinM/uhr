@@ -14,7 +14,7 @@ use uhr_core::recording::{Frame, Interner, Mapping};
 use uhr_core::runtimes::stacks::{self, Interpreters, Program, ReadCode, code_addresses};
 use uhr_core::runtimes::walker::{Status, Walked, Walker};
 use uhr_core::runtimes::{
-    self, Child, Frames, Interpreter, Memory, Probe, ProbeCommand, Prober, Process,
+    self, Child, Frames, Interpreter, Memory, Probe, ProbeCommand, Prober, Process, Retry,
 };
 
 use crate::images::{ImageInfos, read_listed_image};
@@ -30,10 +30,6 @@ struct Live<'a> {
 }
 
 impl Process for Live<'_> {
-    fn pid(&self) -> u32 {
-        self.pid
-    }
-
     fn mappings(&self) -> &[Mapping] {
         self.mappings
     }
@@ -103,7 +99,6 @@ const PROBE_STACK: u64 = 1 << 20;
 struct Probed {
     child: Child,
     said: String,
-    pid: u32,
     task: Task,
     mappings: Vec<Mapping>,
 }
@@ -129,7 +124,6 @@ impl Probed {
         Ok(Self {
             child,
             said,
-            pid: hello.pid,
             task: hello.task,
             mappings,
         })
@@ -154,10 +148,6 @@ fn mappings(task: &Task, pid: u32) -> io::Result<Vec<Mapping>> {
 }
 
 impl Process for Probed {
-    fn pid(&self) -> u32 {
-        self.pid
-    }
-
     fn mappings(&self) -> &[Mapping] {
         &self.mappings
     }
@@ -277,20 +267,22 @@ impl Runtime {
                 };
             }
             Ok(None) => {}
-            Err(error @ runtimes::Error::Read { .. }) => {
-                debug!(pid, %error, "looking for its runtime again when it loads more");
-            }
-            Err(runtimes::Error::Learning { .. }) => {
-                self.state = State::Looking {
-                    samples,
-                    again: Some(Instant::now() + LEARNING),
-                };
-            }
-            Err(reason) => {
-                debug!(pid, %reason, "not reading the frames of its runtime");
-                unsupported.push(reason.to_string());
-                self.state = State::Unsupported;
-            }
+            Err(error) => match error.retry() {
+                Retry::Soon => {
+                    self.state = State::Looking {
+                        samples,
+                        again: Some(Instant::now() + LEARNING),
+                    };
+                }
+                Retry::Later | Retry::OnceItMapsMore => {
+                    debug!(pid, %error, "looking for its runtime again when it loads more");
+                }
+                Retry::Never => {
+                    debug!(pid, reason = %error, "not reading the frames of its runtime");
+                    unsupported.push(error.to_string());
+                    self.state = State::Unsupported;
+                }
+            },
         }
     }
 
@@ -335,12 +327,7 @@ impl Runtime {
         let State::Walking { interpreter, .. } = &self.state else {
             return;
         };
-        let addresses = code_addresses(
-            &**interpreter,
-            &walked.records,
-            walked.record_bytes,
-            walked.awaited,
-        );
+        let addresses = code_addresses(&**interpreter, walked.records());
         let pid = self.program.pid;
         for address in addresses {
             let before = self.code.get(&address);
@@ -376,9 +363,7 @@ impl Runtime {
             walked: Some(interpreter),
             of: interpreter,
             status: Some(walked.status),
-            records: &walked.records,
-            record_bytes: walked.record_bytes,
-            awaited: walked.awaited,
+            records: walked.records(),
             code: &code,
             cut_short: sample.cut_short,
             // The ends come from unwind tables, which find frames a walk of

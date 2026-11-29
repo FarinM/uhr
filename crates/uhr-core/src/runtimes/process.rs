@@ -8,8 +8,8 @@ use std::ops::Range;
 
 use samply_symbols::object::{self, Object, ObjectSection, ObjectSegment, ObjectSymbol};
 
-use super::Error;
 use super::probe::Prober;
+use super::{Error, Runtime};
 use crate::macho;
 use crate::recording::Mapping;
 
@@ -19,7 +19,6 @@ pub trait Memory {
 }
 
 pub trait Process {
-    fn pid(&self) -> u32;
     /// Its mappings of files, by start.
     fn mappings(&self) -> &[Mapping];
     /// What the file of a mapping holds: the one mapped, even if its path
@@ -51,60 +50,231 @@ pub trait Process {
     }
 }
 
-/// Where the symbols `wanted` of a mapping's file are in the process: from
-/// its symbol table, or its dynamic one if it has none, and from its
-/// separate debug info where the system keeps that, as for the functions
-/// of a stripped library only that names.
-pub(super) fn symbols(
-    process: &dyn Process,
-    mapping: &Mapping,
-    wanted: impl Fn(&str) -> bool,
-) -> Result<HashMap<String, Range<u64>>, Error> {
-    let bytes = read_file(process, mapping)?;
-    let (file, data) = parse(&bytes, mapping)?;
-    let bias = bias(&file, mapping)
-        .ok_or_else(|| Error::Invalid(format!("{} is not mapped as code", mapping.path)))?;
-    if file.format() == object::BinaryFormat::MachO {
-        let mut found = macho_symbols(&file, data, bias, &wanted);
-        // A dSYM keeps its binary's addresses.
-        if let Some(uuid) = file.mach_uuid().ok().flatten()
-            && let Some(debug) = process.debug_file(&uuid)
-            && let Some((debug, data)) = parse_debug(&debug, &uuid)
+/// The longest name or path read from a process: memory that is no string
+/// says any length.
+pub(super) const MAX_STRING: u64 = 4096;
+
+/// The name of a mapping's file, without where it is.
+pub(super) fn file_name(mapping: &Mapping) -> &str {
+    mapping.path.rsplit('/').next().unwrap_or(&mapping.path)
+}
+
+/// The files of `runtime` that `process` maps, each once, those whose name
+/// `first` holds for before the others: a library that holds the runtime
+/// comes before a program that only starts it.
+pub(super) fn binaries<'a>(
+    runtime: &dyn Runtime,
+    process: &'a dyn Process,
+    first: impl Fn(&str) -> bool,
+) -> Vec<&'a Mapping> {
+    let mut files: Vec<&Mapping> = Vec::new();
+    for mapping in process.mappings() {
+        if runtime.is_binary(file_name(mapping)) && !files.iter().any(|m| m.path == mapping.path) {
+            files.push(mapping);
+        }
+    }
+    files.sort_by_key(|mapping| !first(file_name(mapping)));
+    files
+}
+
+/// What a look says that found none of a runtime's `files` to name
+/// `symbol`, by which it would find the runtime's frames: that the process
+/// does not run it, if it maps none of them.
+pub(super) fn missing<T>(
+    runtime: &dyn Runtime,
+    files: &[&Mapping],
+    symbol: &'static str,
+) -> Result<Option<T>, Error> {
+    match files.first() {
+        Some(file) => Err(Error::Missing {
+            runtime: runtime.name(),
+            path: file.path.clone(),
+            symbol,
+        }),
+        None => Ok(None),
+    }
+}
+
+/// A mapping's file, read once for all that a look for a runtime takes
+/// from it.
+pub(super) struct Binary<'a> {
+    process: &'a dyn Process,
+    mapping: &'a Mapping,
+    bytes: Vec<u8>,
+}
+
+impl<'a> Binary<'a> {
+    pub(super) fn read(process: &'a dyn Process, mapping: &'a Mapping) -> Result<Self, Error> {
+        let bytes = process.file(mapping).map_err(|source| Error::File {
+            path: mapping.path.clone(),
+            source,
+        })?;
+        Ok(Self {
+            process,
+            mapping,
+            bytes,
+        })
+    }
+
+    /// Where the symbols `wanted` of a mapping's file are in the process: from
+    /// its symbol table, or its dynamic one if it has none, and from its
+    /// separate debug info where the system keeps that, as for the functions
+    /// of a stripped library only that names.
+    /// What its code runs on.
+    pub(super) fn architecture(&self) -> Result<object::Architecture, Error> {
+        Ok(parse(&self.bytes, self.mapping)?.0.architecture())
+    }
+
+    pub(super) fn symbols(
+        &self,
+        wanted: impl Fn(&str) -> bool,
+    ) -> Result<HashMap<String, Range<u64>>, Error> {
+        let (process, mapping) = (self.process, self.mapping);
+        let (file, data) = parse(&self.bytes, mapping)?;
+        let bias = bias(&file, mapping)
+            .ok_or_else(|| Error::Unreadable(format!("{} is not mapped as code", mapping.path)))?;
+        if file.format() == object::BinaryFormat::MachO {
+            let mut found = macho_symbols(&file, data, bias, &wanted);
+            // A dSYM keeps its binary's addresses.
+            if let Some(uuid) = file.mach_uuid().ok().flatten()
+                && let Some(debug) = process.debug_file(&uuid)
+                && let Some((debug, data)) = parse_debug(&debug, &uuid)
+            {
+                for (name, range) in macho_symbols(&debug, data, bias, &wanted) {
+                    found.entry(name).or_insert(range);
+                }
+            }
+            return Ok(found);
+        }
+        let mut found = HashMap::new();
+        let mut add = |file: &object::File| {
+            for symbol in file.symbols().chain(file.dynamic_symbols()) {
+                let Ok(name) = symbol.name() else {
+                    continue;
+                };
+                // Labels, such as one that marks where code ends, are no
+                // definitions, but are in a section.
+                if symbol.section_index().is_some() && wanted(name) {
+                    let start = symbol.address().wrapping_add(bias);
+                    found
+                        .entry(name.to_owned())
+                        .or_insert(start..start.wrapping_add(symbol.size()));
+                }
+            }
+        };
+        add(&file);
+        let debug = file
+            .build_id()
+            .ok()
+            .flatten()
+            .and_then(|id| process.debug_file(id));
+        if let Some(debug) = debug
+            && let Ok(debug) = object::File::parse(&*debug)
         {
-            for (name, range) in macho_symbols(&debug, data, bias, &wanted) {
-                found.entry(name).or_insert(range);
-            }
+            add(&debug);
         }
-        return Ok(found);
+        Ok(found)
     }
-    let mut found = HashMap::new();
-    let mut add = |file: &object::File| {
-        for symbol in file.symbols().chain(file.dynamic_symbols()) {
-            let Ok(name) = symbol.name() else {
-                continue;
-            };
-            // Labels, such as one that marks where code ends, are no
-            // definitions, but are in a section.
-            if symbol.section_index().is_some() && wanted(name) {
-                let start = symbol.address().wrapping_add(bias);
-                found
-                    .entry(name.to_owned())
-                    .or_insert(start..start + symbol.size());
-            }
+
+    /// Where the section `name` of a mapping's file is in the process.
+    pub(super) fn section(&self, name: &str) -> Result<Option<Range<u64>>, Error> {
+        let mapping = self.mapping;
+        let (file, _) = parse(&self.bytes, mapping)?;
+        let Some(bias) = bias(&file, mapping) else {
+            return Ok(None);
+        };
+        Ok(file.section_by_name(name).map(|section| {
+            let start = section.address().wrapping_add(bias);
+            start..start.wrapping_add(section.size())
+        }))
+    }
+
+    /// The pointers to follow from a thread's thread pointer to its thread-local
+    /// `symbol` of a mapping's file, as glibc finds those of a library: the
+    /// dynamic linker writes where the variable is where the file's relocation
+    /// of it says. `None` until it has.
+    ///
+    /// A relocation of the module's index has the dynamic linker write the
+    /// index it gave the module, by which the thread finds its block of the
+    /// module's thread-locals, in a table the thread pointer points to. One of
+    /// a TLS descriptor has it write a function that finds the variable, and
+    /// its argument: for a block the thread was given at its start, the
+    /// variable's offset from the thread pointer, else the module's index and
+    /// the variable's offset in its block.
+    pub(super) fn thread_local(&self, symbol: &str) -> Result<Option<Vec<i32>>, Error> {
+        let (process, mapping) = (self.process, self.mapping);
+        let (file, _) = parse(&self.bytes, mapping)?;
+        if file.format() != object::BinaryFormat::Elf {
+            return Err(Error::Unreadable(format!(
+                "uhr finds thread-locals only in ELF files, not in {}",
+                mapping.path
+            )));
         }
-    };
-    add(&file);
-    let debug = file
-        .build_id()
-        .ok()
-        .flatten()
-        .and_then(|id| process.debug_file(id));
-    if let Some(debug) = debug
-        && let Ok(debug) = object::File::parse(&*debug)
-    {
-        add(&debug);
+        let bias = bias(&file, mapping)
+            .ok_or_else(|| Error::Unreadable(format!("{} is not mapped as code", mapping.path)))?;
+        let missing =
+            || Error::Unreadable(format!("{} has no thread-local {symbol}", mapping.path));
+        let architecture = file.architecture();
+        // Where glibc's thread control block keeps the table, and the
+        // relocations of a module's index and of a descriptor.
+        let (table, module_index, descriptor) = match architecture {
+            object::Architecture::X86_64 => (
+                8,
+                object::elf::R_X86_64_DTPMOD64,
+                object::elf::R_X86_64_TLSDESC,
+            ),
+            object::Architecture::Aarch64 => (
+                0,
+                object::elf::R_AARCH64_TLS_DTPMOD,
+                object::elf::R_AARCH64_TLSDESC,
+            ),
+            other => {
+                return Err(Error::Unreadable(format!(
+                    "uhr can't find thread-locals on {other:?}"
+                )));
+            }
+        };
+        let (index, variable) = file
+            .dynamic_symbols()
+            .find(|s| s.name() == Ok(symbol) && s.kind() == object::SymbolKind::Tls)
+            .map(|s| (s.index(), s.address()))
+            .ok_or_else(missing)?;
+        let (slot, kind) = file
+            .dynamic_relocations()
+            .into_iter()
+            .flatten()
+            .find_map(|(offset, relocation)| {
+                let object::RelocationFlags::Elf { r_type } = relocation.flags() else {
+                    return None;
+                };
+                (relocation.target() == object::RelocationTarget::Symbol(index)
+                    && (r_type == module_index || r_type == descriptor))
+                    .then_some((offset.wrapping_add(bias), r_type))
+            })
+            .ok_or_else(missing)?;
+        let memory = process.memory();
+        let too_far = |offset: u64| Error::Unreadable(format!("{symbol} is {offset:#x} in"));
+        if kind == module_index {
+            let module = u64_at(memory, "a module's index", slot)?;
+            return in_block(table, module, variable).map_err(too_far);
+        }
+        let function = u64_at(memory, "a TLS descriptor", slot)?;
+        let argument = u64_at(memory, "a TLS descriptor", slot.wrapping_add(8))?;
+        if function == 0 {
+            return Ok(None);
+        }
+        if returns_its_argument(memory, architecture, function) {
+            let offset = i32::try_from(argument as i64).map_err(|_| too_far(argument))?;
+            return Ok(Some(vec![offset]));
+        }
+        let module = u64_at(memory, "a TLS descriptor's module", argument)?;
+        let offset = u64_at(
+            memory,
+            "a TLS descriptor's offset",
+            argument.wrapping_add(8),
+        )?;
+        in_block(table, module, offset).map_err(too_far)
     }
-    Ok(found)
 }
 
 /// The symbols `wanted` of a Mach-O file, by their names without the
@@ -122,10 +292,10 @@ fn macho_symbols(
         symbol.section_index()?;
         Some(symbol.address())
     }));
-    bounds.extend(
-        file.sections()
-            .flat_map(|section| [section.address(), section.address() + section.size()]),
-    );
+    bounds.extend(file.sections().flat_map(|section| {
+        let start = section.address();
+        [start, start.wrapping_add(section.size())]
+    }));
     bounds.sort_unstable();
     bounds.dedup();
     let mut found = HashMap::new();
@@ -149,23 +319,6 @@ fn macho_symbols(
     found
 }
 
-/// Where the section `name` of a mapping's file is in the process.
-pub(super) fn section(
-    process: &dyn Process,
-    mapping: &Mapping,
-    name: &str,
-) -> Result<Option<Range<u64>>, Error> {
-    let bytes = read_file(process, mapping)?;
-    let (file, _) = parse(&bytes, mapping)?;
-    let Some(bias) = bias(&file, mapping) else {
-        return Ok(None);
-    };
-    Ok(file.section_by_name(name).map(|section| {
-        let start = section.address().wrapping_add(bias);
-        start..start + section.size()
-    }))
-}
-
 /// The build id of the 64-bit ELF file a mapping maps from its start, read
 /// from the notes the program headers say it holds, in the process's
 /// memory, which saves reading the file.
@@ -186,7 +339,8 @@ pub(super) fn mapped_build_id(memory: &dyn Memory, mapping: &Mapping) -> Option<
         half(54),
         half(56),
     );
-    if table + entry * count > size || entry < 56 {
+    let fits = |from: u64, length: u64| from.checked_add(length).is_some_and(|end| end <= size);
+    if !fits(table, entry * count) || entry < 56 {
         return None;
     }
     let headers = bytes_at(
@@ -200,7 +354,7 @@ pub(super) fn mapped_build_id(memory: &dyn Memory, mapping: &Mapping) -> Option<
         let kind = u32::from_le_bytes(header[0..4].try_into().ok()?);
         let offset = u64::from_le_bytes(header[8..16].try_into().ok()?);
         let length = u64::from_le_bytes(header[32..40].try_into().ok()?);
-        if kind != PT_NOTE || offset + length > size || length > 1 << 16 {
+        if kind != PT_NOTE || !fits(offset, length) || length > 1 << 16 {
             continue;
         }
         let notes = bytes_at(memory, "ELF notes", mapping.start + offset, length as usize).ok()?;
@@ -255,7 +409,7 @@ pub(super) fn debug_symbols(
             let start = symbol.address().wrapping_add(bias);
             found
                 .entry(name.to_owned())
-                .or_insert(start..start + symbol.size());
+                .or_insert(start..start.wrapping_add(symbol.size()));
         }
     }
     found
@@ -272,13 +426,6 @@ fn parse_debug<'a>(bytes: &'a [u8], build_id: &[u8]) -> Option<(object::File<'a>
         Some(found) if Some(found) != uuid => None,
         _ => Some((file, data)),
     }
-}
-
-fn read_file(process: &dyn Process, mapping: &Mapping) -> Result<Vec<u8>, Error> {
-    process.file(mapping).map_err(|source| Error::File {
-        path: mapping.path.clone(),
-        source,
-    })
 }
 
 /// The object a mapping's file holds, and its bytes: in a universal Mach-O
@@ -304,92 +451,6 @@ fn parse<'a>(bytes: &'a [u8], mapping: &Mapping) -> Result<(object::File<'a>, &'
 /// The most modules with thread-locals a process has, past which the
 /// dynamic linker has written no index of one.
 const MAX_MODULES: u64 = 1 << 16;
-
-/// The pointers to follow from a thread's thread pointer to its thread-local
-/// `symbol` of a mapping's file, as glibc finds those of a library: the
-/// dynamic linker writes where the variable is where the file's relocation
-/// of it says. `None` until it has.
-///
-/// A relocation of the module's index has the dynamic linker write the
-/// index it gave the module, by which the thread finds its block of the
-/// module's thread-locals, in a table the thread pointer points to. One of
-/// a TLS descriptor has it write a function that finds the variable, and
-/// its argument: for a block the thread was given at its start, the
-/// variable's offset from the thread pointer, else the module's index and
-/// the variable's offset in its block.
-pub(super) fn thread_local(
-    process: &dyn Process,
-    mapping: &Mapping,
-    symbol: &str,
-) -> Result<Option<Vec<i32>>, Error> {
-    let bytes = read_file(process, mapping)?;
-    let (file, _) = parse(&bytes, mapping)?;
-    if file.format() != object::BinaryFormat::Elf {
-        return Err(Error::Invalid(format!(
-            "uhr finds thread-locals only in ELF files, not in {}",
-            mapping.path
-        )));
-    }
-    let bias = bias(&file, mapping)
-        .ok_or_else(|| Error::Invalid(format!("{} is not mapped as code", mapping.path)))?;
-    let missing = || Error::Invalid(format!("{} has no thread-local {symbol}", mapping.path));
-    let architecture = file.architecture();
-    // Where glibc's thread control block keeps the table, and the
-    // relocations of a module's index and of a descriptor.
-    let (table, module_index, descriptor) = match architecture {
-        object::Architecture::X86_64 => (
-            8,
-            object::elf::R_X86_64_DTPMOD64,
-            object::elf::R_X86_64_TLSDESC,
-        ),
-        object::Architecture::Aarch64 => (
-            0,
-            object::elf::R_AARCH64_TLS_DTPMOD,
-            object::elf::R_AARCH64_TLSDESC,
-        ),
-        other => {
-            return Err(Error::Invalid(format!(
-                "uhr can't find thread-locals on {other:?}"
-            )));
-        }
-    };
-    let (index, variable) = file
-        .dynamic_symbols()
-        .find(|s| s.name() == Ok(symbol) && s.kind() == object::SymbolKind::Tls)
-        .map(|s| (s.index(), s.address()))
-        .ok_or_else(missing)?;
-    let (slot, kind) = file
-        .dynamic_relocations()
-        .into_iter()
-        .flatten()
-        .find_map(|(offset, relocation)| {
-            let object::RelocationFlags::Elf { r_type } = relocation.flags() else {
-                return None;
-            };
-            (relocation.target() == object::RelocationTarget::Symbol(index)
-                && (r_type == module_index || r_type == descriptor))
-                .then_some((offset.wrapping_add(bias), r_type))
-        })
-        .ok_or_else(missing)?;
-    let memory = process.memory();
-    let too_far = |offset: u64| Error::Invalid(format!("{symbol} is {offset:#x} in"));
-    if kind == module_index {
-        let module = u64_at(memory, "a module's index", slot)?;
-        return in_block(table, module, variable).map_err(too_far);
-    }
-    let function = u64_at(memory, "a TLS descriptor", slot)?;
-    let argument = u64_at(memory, "a TLS descriptor", slot + 8)?;
-    if function == 0 {
-        return Ok(None);
-    }
-    if returns_its_argument(memory, architecture, function) {
-        let offset = i32::try_from(argument as i64).map_err(|_| too_far(argument))?;
-        return Ok(Some(vec![offset]));
-    }
-    let module = u64_at(memory, "a TLS descriptor's module", argument)?;
-    let offset = u64_at(memory, "a TLS descriptor's offset", argument + 8)?;
-    in_block(table, module, offset).map_err(too_far)
-}
 
 /// The path to the variable at `offset` in the block of module `module`,
 /// or the offset, too far to follow. The dynamic linker gives modules
@@ -460,8 +521,8 @@ fn bias(file: &object::File, mapping: &Mapping) -> Option<u64> {
     }
     file.segments().find_map(|segment| {
         let (offset, size) = segment.file_range();
-        let inside =
-            offset / PAGE * PAGE <= mapping.file_offset && mapping.file_offset < offset + size;
+        let inside = offset / PAGE * PAGE <= mapping.file_offset
+            && mapping.file_offset < offset.saturating_add(size);
         inside.then(|| {
             let address = segment
                 .address()
@@ -503,6 +564,20 @@ pub(super) fn identity_of(what: impl Hash) -> u64 {
     let mut hasher = DefaultHasher::new();
     what.hash(&mut hasher);
     hasher.finish()
+}
+
+/// The `length` bytes of the string at `address`, which `what` names the
+/// kind of, unless that is longer than any uhr reads.
+pub(super) fn string_bytes(
+    memory: &dyn Memory,
+    what: &'static str,
+    address: u64,
+    length: u64,
+) -> Result<Vec<u8>, Error> {
+    if length > MAX_STRING {
+        return Err(Error::Torn(format!("{what} of {length} bytes")));
+    }
+    bytes_at(memory, what, address, length as usize)
 }
 
 pub(super) fn bytes_at(
@@ -592,9 +667,6 @@ mod glibc {
     }
 
     impl Process for Itself {
-        fn pid(&self) -> u32 {
-            std::process::id()
-        }
         fn mappings(&self) -> &[Mapping] {
             &self.mappings
         }
@@ -693,7 +765,11 @@ mod glibc {
                 .iter()
                 .find(|m| m.path.ends_with(&format!("/lib{name}.so")) && m.file_offset == 0)
                 .unwrap();
-            let path = thread_local(&process, mapping, "current").unwrap().unwrap();
+            let path = Binary::read(&process, mapping)
+                .unwrap()
+                .thread_local("current")
+                .unwrap()
+                .unwrap();
             assert_eq!(path.len(), pointers, "{name}: {path:?}");
             assert_eq!(follow(&process, &path), value, "{name}: {path:?}");
         }
@@ -719,9 +795,6 @@ mod macho_files {
     }
 
     impl Process for Mapped {
-        fn pid(&self) -> u32 {
-            1
-        }
         fn mappings(&self) -> &[Mapping] {
             &self.0
         }
@@ -797,7 +870,10 @@ mod macho_files {
         };
         let process = Mapped(vec![mapping(&library, uuid(&library))]);
         let wanted = |name: &str| matches!(name, "hidden" | "shown");
-        let found = symbols(&process, &process.0[0], wanted).unwrap();
+        let found = Binary::read(&process, &process.0[0])
+            .unwrap()
+            .symbols(wanted)
+            .unwrap();
         assert!(found.contains_key("shown"), "{found:?}");
         assert!(found.contains_key("hidden"), "{found:?}");
         let id = super::macho::uuid(&uuid(&library)).unwrap();
@@ -809,7 +885,10 @@ mod macho_files {
         let dsym = |library: &Path| library.with_extension("dylib.dSYM");
         fs::remove_dir_all(dsym(&library)).unwrap();
         fs::rename(dsym(&other), dsym(&library)).unwrap();
-        let found = symbols(&process, &process.0[0], wanted).unwrap();
+        let found = Binary::read(&process, &process.0[0])
+            .unwrap()
+            .symbols(wanted)
+            .unwrap();
         assert!(!found.contains_key("hidden"), "{found:?}");
         assert!(debug_symbols(&process, &process.0[0], &id, wanted).is_empty());
         fs::remove_dir_all(&dir).unwrap();
@@ -882,10 +961,10 @@ mod macho_files {
                 build_id: Some(uuid.clone()),
                 time_ns: None,
             }]);
-            let found = symbols(&process, &process.0[0], |name| {
-                matches!(name, "first" | "second" | "counter")
-            })
-            .unwrap();
+            let found = Binary::read(&process, &process.0[0])
+                .unwrap()
+                .symbols(|name| matches!(name, "first" | "second" | "counter"))
+                .unwrap();
             let (first, second) = (start + addresses[0], start + addresses[1]);
             assert_eq!(found["first"], first..second, "{uuid}");
             assert_eq!(found["second"].start, second, "{uuid}");

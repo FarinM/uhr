@@ -756,7 +756,11 @@ sample says the count. uhr also looks again a while later until it finds
 one, for code they don't see mapped, as where a mapping is made executable
 after, or where they can't count, without the kernel's BTF or the
 trampolines that programs at a kernel function's return run from, as on
-arm64 before Linux 6.0. Samples taken before have only the interpreter's
+arm64 before Linux 6.0. Where a process maps a file of a runtime but none
+that names what uhr finds its frames by, as a build without those symbols,
+the stream's known biases say so, and uhr looks again only as the process
+maps more code, or after the longest wait. A runtime uhr can't read does
+not keep it from finding another the process runs. Samples taken before have only the interpreter's
 native frames, and coverage counts them. Each sample says how many times its
 process had exec'd, as the kernel counts in its task, so each program a
 process runs is looked at and counted apart. While the process runs, uhr

@@ -15,12 +15,12 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use super::process::{bytes_at, symbols, u32_at, u64_at};
+use super::process::{Binary, MAX_STRING, bytes_at, file_name, string_bytes, u32_at, u64_at};
 use super::text;
 use super::{
-    Code, Copy, Error, Frames, Interpreter, Memory, Process, Read, Runtime, Walk, WalkedFrame,
+    Code, Copy, Error, Found, Frames, Interpreter, Memory, Process, Read, Record, Runtime, Walk,
+    WalkedFrame,
 };
-use crate::recording::Mapping;
 
 pub(super) struct Jvm;
 
@@ -49,7 +49,6 @@ const SLOTS_BELOW_LAST_SP_TO_BYTECODE: i32 = 6;
 /// hold a `Method` where it does, as the stub that calls into Java.
 const MAX_BYTECODE: u64 = 1 << 16;
 
-const MAX_STRING: u64 = 4096;
 const MAX_LINES: usize = 1 << 16;
 const MAX_LINE_TABLE: u64 = 1 << 20;
 
@@ -79,9 +78,8 @@ struct Layout {
 }
 
 struct HotSpot {
-    version: String,
+    found: Found,
     layout: Layout,
-    walk: Walk,
 }
 
 /// HotSpot's tables of where its structures keep their fields, of the
@@ -94,15 +92,14 @@ struct Tables {
 }
 
 fn find(jvm: &dyn Runtime, process: &dyn Process) -> Result<Option<Box<dyn Interpreter>>, Error> {
-    let file_name = |m: &Mapping| m.path.rsplit('/').next().unwrap_or(&m.path).to_owned();
     let Some(mapping) = process
         .mappings()
         .iter()
-        .find(|m| jvm.is_binary(&file_name(m)))
+        .find(|m| jvm.is_binary(file_name(m)))
     else {
         return Ok(None);
     };
-    let symbols = symbols(process, mapping, |name| name.starts_with("gHotSpotVM"))?;
+    let symbols = Binary::read(process, mapping)?.symbols(|name| name.starts_with("gHotSpotVM"))?;
     let memory = process.memory();
     let tables = Tables::read(memory, &symbols)?;
     let field = |name: &str| {
@@ -110,23 +107,24 @@ fn find(jvm: &dyn Runtime, process: &dyn Process) -> Result<Option<Box<dyn Inter
             .fields
             .get(name)
             .copied()
-            .ok_or_else(|| Error::Invalid(format!("HotSpot does not say where {name} is")))
+            .ok_or_else(|| Error::Unreadable(format!("HotSpot does not say where {name} is")))
     };
     let size = |name: &str| {
         tables
             .sizes
             .get(name)
             .copied()
-            .ok_or_else(|| Error::Invalid(format!("HotSpot does not say how big {name} is")))
+            .ok_or_else(|| Error::Unreadable(format!("HotSpot does not say how big {name} is")))
     };
     let constant = |name: &str| {
         tables
             .constants
             .get(name)
             .copied()
-            .ok_or_else(|| Error::Invalid(format!("HotSpot does not say what {name} is")))
+            .ok_or_else(|| Error::Unreadable(format!("HotSpot does not say what {name} is")))
     };
     let last_sp = constant("frame::interpreter_frame_last_sp_offset")?;
+    let slot = |below: i32| last_sp.wrapping_sub(below).wrapping_mul(8);
     let layout = Layout {
         method_const: field("Method::_constMethod")?,
         const_constants: field("ConstMethod::_constants")?,
@@ -147,8 +145,8 @@ fn find(jvm: &dyn Runtime, process: &dyn Process) -> Result<Option<Box<dyn Inter
             .constants
             .get("ConstMethodFlags::_misc_has_linenumber_table")
             .map_or(0, |&flag| flag as u32),
-        method_slot: 8 * (last_sp - SLOTS_BELOW_LAST_SP_TO_METHOD),
-        bytecode_slot: 8 * (last_sp - SLOTS_BELOW_LAST_SP_TO_BYTECODE),
+        method_slot: slot(SLOTS_BELOW_LAST_SP_TO_METHOD),
+        bytecode_slot: slot(SLOTS_BELOW_LAST_SP_TO_BYTECODE),
     };
     let version = match tables.statics.get("Abstract_VM_Version::_s_vm_release") {
         Some(&at) => {
@@ -159,15 +157,15 @@ fn find(jvm: &dyn Runtime, process: &dyn Process) -> Result<Option<Box<dyn Inter
     };
     let slots = [layout.bytecode_slot, layout.method_slot];
     let from = slots.into_iter().min().unwrap_or(0);
-    let to = slots.into_iter().max().unwrap_or(0) + 8;
+    let to = slots.into_iter().max().unwrap_or(0).wrapping_add(8);
     let walk = Walk {
         frames: Frames::Native,
         copy: Copy {
             from,
-            bytes: (to - from) as u32,
+            bytes: to.wrapping_sub(from) as u32,
             // The `ConstMethod`, which the bytecode follows.
             reads: vec![Read {
-                word: (layout.method_slot - from) as u32,
+                word: layout.method_slot.wrapping_sub(from) as u32,
                 offset: layout.method_const as i32,
             }],
         },
@@ -175,9 +173,14 @@ fn find(jvm: &dyn Runtime, process: &dyn Process) -> Result<Option<Box<dyn Inter
         awaits: None,
     };
     Ok(Some(Box::new(HotSpot {
-        version,
+        found: Found {
+            runtime: jvm.name(),
+            version,
+            walk,
+            // The interpreter's code is generated, in no file.
+            eval_loop: Vec::new(),
+        },
         layout,
-        walk,
     })))
 }
 
@@ -185,7 +188,8 @@ fn find(jvm: &dyn Runtime, process: &dyn Process) -> Result<Option<Box<dyn Inter
 fn c_string(memory: &dyn Memory, address: u64) -> Result<String, Error> {
     let mut text = Vec::new();
     while text.len() < MAX_STRING as usize {
-        let chunk = bytes_at(memory, "a C string", address + text.len() as u64, 64)?;
+        let at = address.wrapping_add(text.len() as u64);
+        let chunk = bytes_at(memory, "a C string", at, 64)?;
         match chunk.iter().position(|&b| b == 0) {
             Some(end) => {
                 text.extend(&chunk[..end]);
@@ -203,7 +207,7 @@ impl Tables {
             symbols
                 .get(&format!("gHotSpotVM{name}"))
                 .map(|range| range.start)
-                .ok_or_else(|| Error::Invalid(format!("libjvm has no gHotSpotVM{name}")))
+                .ok_or_else(|| Error::Unreadable(format!("libjvm has no gHotSpotVM{name}")))
         };
         let int = |name: &str| -> Result<u64, Error> {
             Ok(u64::from(u32_at(
@@ -218,12 +222,22 @@ impl Tables {
             sizes: HashMap::new(),
             constants: HashMap::new(),
         };
-        // Each table ends with an entry without a name.
-        let entries = |table: &str, stride: &str| -> Result<(u64, u64), Error> {
-            let first = u64_at(memory, "a HotSpot table", at(table)?)?;
-            Ok((first, int(stride)?))
+        // The entries of a table and where each keeps its name, which the
+        // table ends with one without.
+        let entries = |table: &str, stride: &str, name: u64| -> Result<Vec<(u64, u64)>, Error> {
+            let mut entry = u64_at(memory, "a HotSpot table", at(table)?)?;
+            let stride = int(stride)?;
+            let mut entries = Vec::new();
+            for _ in 0..1 << 16 {
+                let name = u64_at(memory, "a HotSpot table", entry.wrapping_add(name))?;
+                if name == 0 {
+                    break;
+                }
+                entries.push((entry, name));
+                entry = entry.wrapping_add(stride);
+            }
+            Ok(entries)
         };
-        let (mut entry, stride) = entries("Structs", "StructEntryArrayStride")?;
         let (type_name, field_name) = (
             int("StructEntryTypeNameOffset")?,
             int("StructEntryFieldNameOffset")?,
@@ -233,46 +247,29 @@ impl Tables {
             int("StructEntryOffsetOffset")?,
             int("StructEntryAddressOffset")?,
         );
-        for _ in 0..1 << 16 {
-            let name = u64_at(memory, "a HotSpot table", entry + type_name)?;
-            if name == 0 {
-                break;
-            }
-            let field = u64_at(memory, "a HotSpot table", entry + field_name)?;
+        for (entry, name) in entries("Structs", "StructEntryArrayStride", type_name)? {
+            let field = u64_at(memory, "a HotSpot table", entry.wrapping_add(field_name))?;
             let name = format!("{}::{}", c_string(memory, name)?, c_string(memory, field)?);
-            if u32_at(memory, "a HotSpot table", entry + is_static)? != 0 {
-                let at = u64_at(memory, "a HotSpot table", entry + address)?;
+            if u32_at(memory, "a HotSpot table", entry.wrapping_add(is_static))? != 0 {
+                let at = u64_at(memory, "a HotSpot table", entry.wrapping_add(address))?;
                 tables.statics.insert(name, at);
             } else {
-                let at = u64_at(memory, "a HotSpot table", entry + offset)?;
+                let at = u64_at(memory, "a HotSpot table", entry.wrapping_add(offset))?;
                 tables.fields.insert(name, at);
             }
-            entry += stride;
         }
-        let (mut entry, stride) = entries("Types", "TypeEntryArrayStride")?;
         let (type_name, size) = (int("TypeEntryTypeNameOffset")?, int("TypeEntrySizeOffset")?);
-        for _ in 0..1 << 16 {
-            let name = u64_at(memory, "a HotSpot table", entry + type_name)?;
-            if name == 0 {
-                break;
-            }
-            let bytes = u64_at(memory, "a HotSpot table", entry + size)?;
+        for (entry, name) in entries("Types", "TypeEntryArrayStride", type_name)? {
+            let bytes = u64_at(memory, "a HotSpot table", entry.wrapping_add(size))?;
             tables.sizes.insert(c_string(memory, name)?, bytes);
-            entry += stride;
         }
-        let (mut entry, stride) = entries("IntConstants", "IntConstantEntryArrayStride")?;
         let (name_at, value) = (
             int("IntConstantEntryNameOffset")?,
             int("IntConstantEntryValueOffset")?,
         );
-        for _ in 0..1 << 16 {
-            let name = u64_at(memory, "a HotSpot table", entry + name_at)?;
-            if name == 0 {
-                break;
-            }
-            let value = u32_at(memory, "a HotSpot table", entry + value)? as i32;
+        for (entry, name) in entries("IntConstants", "IntConstantEntryArrayStride", name_at)? {
+            let value = u32_at(memory, "a HotSpot table", entry.wrapping_add(value))? as i32;
             tables.constants.insert(c_string(memory, name)?, value);
-            entry += stride;
         }
         Ok(tables)
     }
@@ -284,20 +281,15 @@ impl HotSpot {
         let length = bytes_at(
             memory,
             "a HotSpot symbol",
-            symbol + self.layout.symbol_length,
+            symbol.wrapping_add(self.layout.symbol_length),
             2,
         )?;
         let length = u64::from(u16::from_ne_bytes([length[0], length[1]]));
-        if length > MAX_STRING {
-            return Err(Error::Invalid(format!(
-                "a HotSpot symbol of {length} bytes"
-            )));
-        }
-        let bytes = bytes_at(
+        let bytes = string_bytes(
             memory,
             "a HotSpot symbol",
-            symbol + self.layout.symbol_body,
-            length as usize,
+            symbol.wrapping_add(self.layout.symbol_body),
+            length,
         )?;
         Ok(text::modified_utf8(&bytes))
     }
@@ -307,7 +299,8 @@ impl HotSpot {
         let symbol = u64_at(
             memory,
             "a constant pool",
-            pool + self.layout.pool_size + 8 * index,
+            pool.wrapping_add(self.layout.pool_size)
+                .wrapping_add(8 * index),
         )?;
         self.symbol(memory, symbol)
     }
@@ -399,38 +392,23 @@ fn parameters(descriptor: &str) -> Option<String> {
 }
 
 impl Interpreter for HotSpot {
-    fn runtime(&self) -> &'static str {
-        "java"
-    }
-
-    fn version(&self) -> &str {
-        &self.version
-    }
-
-    fn walk(&self) -> &Walk {
-        &self.walk
-    }
-
-    fn eval_loop(&self) -> &[Range<u64>] {
-        // The interpreter's code is generated, in no file.
-        &[]
+    fn found(&self) -> &Found {
+        &self.found
     }
 
     fn saves_instruction_on_calls(&self) -> bool {
         true
     }
 
-    fn frame(&self, bytes: &[u8]) -> WalkedFrame {
-        let copy = &self.walk.copy;
-        let word = |at: usize| {
-            bytes
-                .get(at..at + 8)
-                .map_or(0, |b| u64::from_ne_bytes(b.try_into().unwrap()))
-        };
-        let slot = |offset: i32| word((offset - copy.from) as usize);
-        let (method, constant) = (slot(self.layout.method_slot), word(copy.bytes as usize));
+    fn frame(&self, record: &Record) -> WalkedFrame {
+        let copy = &self.found.walk.copy;
+        let slot = |offset: i32| record.word(offset.wrapping_sub(copy.from) as usize);
+        let (method, constant) = (
+            slot(self.layout.method_slot),
+            record.word(copy.bytes as usize),
+        );
         let bytecode = slot(self.layout.bytecode_slot);
-        let into = bytecode.wrapping_sub(constant + self.layout.const_size);
+        let into = bytecode.wrapping_sub(constant.wrapping_add(self.layout.const_size));
         if method == 0 || method % 8 != 0 || constant == 0 || into >= MAX_BYTECODE {
             return WalkedFrame::Native;
         }
@@ -448,31 +426,42 @@ impl Interpreter for HotSpot {
             let bytes = bytes_at(memory, "a HotSpot method", at, 2)?;
             Ok(u64::from(u16::from_ne_bytes([bytes[0], bytes[1]])))
         };
-        let constant = word(method + layout.method_const)?;
-        let pool = word(constant + layout.const_constants)?;
-        let holder = word(pool + layout.pool_holder)?;
+        let constant = word(method.wrapping_add(layout.method_const))?;
+        let pool = word(constant.wrapping_add(layout.const_constants))?;
+        let holder = word(pool.wrapping_add(layout.pool_holder))?;
         // A class's pool says the class is its holder.
-        if word(holder + layout.klass_constants)? != pool {
-            return Err(Error::Invalid(format!("no HotSpot method at {method:#x}")));
+        if word(holder.wrapping_add(layout.klass_constants))? != pool {
+            return Err(Error::Torn(format!("no HotSpot method at {method:#x}")));
         }
-        let class = self.symbol(memory, word(holder + layout.klass_name)?)?;
-        let name = self.pool_symbol(memory, pool, half(constant + layout.const_name)?)?;
+        let class = self.symbol(memory, word(holder.wrapping_add(layout.klass_name))?)?;
+        let name = self.pool_symbol(
+            memory,
+            pool,
+            half(constant.wrapping_add(layout.const_name))?,
+        )?;
         // Overloads share a name, and differ in their parameters.
-        let descriptor =
-            self.pool_symbol(memory, pool, half(constant + layout.const_signature)?)?;
+        let descriptor = self.pool_symbol(
+            memory,
+            pool,
+            half(constant.wrapping_add(layout.const_signature))?,
+        )?;
         let name = match parameters(&descriptor) {
             Some(parameters) => format!("{}.{name}({parameters})", class.replace('/', ".")),
             None => format!("{}.{name}{descriptor}", class.replace('/', ".")),
         };
-        let file = match half(pool + layout.pool_source_file)? {
+        let file = match half(pool.wrapping_add(layout.pool_source_file))? {
             0 => String::new(),
             index => self.pool_symbol(memory, pool, index)?,
         };
         // The bytecode follows the `ConstMethod`, and the line table, where
         // it has one, the bytecode.
-        let code = constant + layout.const_size;
-        let size = half(constant + layout.const_code_size)?;
-        let flags = u32_at(memory, "a HotSpot method", constant + layout.const_flags)?;
+        let code = constant.wrapping_add(layout.const_size);
+        let size = half(constant.wrapping_add(layout.const_code_size))?;
+        let flags = u32_at(
+            memory,
+            "a HotSpot method",
+            constant.wrapping_add(layout.const_flags),
+        )?;
         let mut lines = Vec::new();
         if flags & layout.has_line_table != 0 {
             // The table ends before the `ConstMethod` does, which tables
@@ -480,11 +469,12 @@ impl Interpreter for HotSpot {
             let words = u32_at(
                 memory,
                 "a HotSpot method",
-                constant + layout.const_method_size,
+                constant.wrapping_add(layout.const_method_size),
             )?;
-            let end = constant + 8 * u64::from(words);
-            let length = end.saturating_sub(code + size).min(MAX_LINE_TABLE);
-            let table = bytes_at(memory, "a HotSpot line table", code + size, length as usize)?;
+            let end = constant.wrapping_add(8 * u64::from(words));
+            let from = code.wrapping_add(size);
+            let length = end.saturating_sub(from).min(MAX_LINE_TABLE);
+            let table = bytes_at(memory, "a HotSpot line table", from, length as usize)?;
             let mut starts = line_table(&table).unwrap_or_default();
             // A class file can list its lines in any order.
             starts.sort_by_key(|&(index, _)| index);
@@ -495,8 +485,8 @@ impl Interpreter for HotSpot {
                 .map(|&(index, _)| u64::from(index))
                 .chain([size]);
             for (&(index, line), end) in starts.iter().zip(ends) {
-                let start = code + u64::from(index);
-                lines.push((start..code + end, line));
+                let start = code.wrapping_add(u64::from(index));
+                lines.push((start..code.wrapping_add(end), line));
             }
         }
         let first_line = lines.first().map_or(0, |(_, line)| *line);

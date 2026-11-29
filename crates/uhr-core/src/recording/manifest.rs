@@ -344,7 +344,7 @@ pub struct StackCoverage {
 
 /// How the frames of one runtime and version were read, over the samples of
 /// the processes that ran it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InterpreterCoverage {
     pub runtime: String,
     pub version: String,

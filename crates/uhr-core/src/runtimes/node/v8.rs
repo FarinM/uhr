@@ -11,17 +11,19 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ops::Range;
 
-use super::super::process::{bytes_at, identity_of, symbols, u32_at, u64_at};
+use tracing::debug;
+
+use super::super::process::{
+    Binary, MAX_STRING, binaries, bytes_at, identity_of, missing, u32_at, u64_at,
+};
 use super::super::text;
 use super::super::{
-    Awaits, Code, Copy, Error, Frames, Interpreter, Memory, PathStep, Process, Read, Runtime, Walk,
-    WalkedFrame,
+    Awaits, Code, Copy, Error, Found, Frames, Interpreter, Memory, PathStep, Process, Read, Record,
+    Runtime, Walk, WalkedFrame,
 };
-use crate::recording::Mapping;
 
-/// The longest name or file read, and the longest source read to find
-/// lines in, in characters, and the most lines of a script read.
-const MAX_NAME: usize = 4096;
+/// The longest source read to find lines in, in characters, and the most
+/// lines of a script read.
 const MAX_SOURCE: usize = 16 << 20;
 const MAX_LINES: usize = 1 << 24;
 
@@ -170,18 +172,18 @@ impl Layout {
             exact
                 .or_else(field)
                 .map(|range| range.start)
-                .ok_or_else(|| Error::Invalid(format!("V8 has no v8dbg_{name}")))
+                .ok_or_else(|| Error::Unreadable(format!("V8 has no v8dbg_{name}")))
         };
         let int = |name: &str| -> Result<i32, Error> {
             Ok(u32_at(memory, "a V8 constant", at(name)?)? as i32)
         };
         let offset = |name: &str| -> Result<u64, Error> {
             u64::try_from(int(name)?)
-                .map_err(|_| Error::Invalid(format!("V8's {name} is negative")))
+                .map_err(|_| Error::Unreadable(format!("V8's {name} is negative")))
         };
         let small = |name: &str| -> Result<u16, Error> { Ok(int(name)? as u16) };
         if int("TaggedSize")? != 8 || int("SystemPointerSize")? != 8 {
-            return Err(Error::Invalid(
+            return Err(Error::Unreadable(
                 "V8 compresses its pointers, which uhr can't read yet".into(),
             ));
         }
@@ -262,7 +264,7 @@ fn awaits(layout: &Layout, copied_from: i32) -> Awaits {
         ..PathStep::check(field(layout.map), 0xffff, u64::from(kind))
     };
     let state = is(layout.async_function_type);
-    let slot = field(layout.array_data + 8 * AWAIT_CONTEXT_SLOT);
+    let slot = field(layout.array_data.wrapping_add(8 * AWAIT_CONTEXT_SLOT));
     let pending = PathStep::check(
         field(PROMISE_FLAGS),
         PROMISE_STATUS_MASK << layout.smi_shift,
@@ -272,11 +274,11 @@ fn awaits(layout: &Layout, copied_from: i32) -> Awaits {
         // As `frame` tells one: its context, its function and that
         // function's `SharedFunctionInfo` are objects.
         frame: vec![
-            object(layout.fp_context - copied_from),
-            object(layout.fp_function - copied_from),
+            object(layout.fp_context.wrapping_sub(copied_from)),
+            object(layout.fp_function.wrapping_sub(copied_from)),
             object(-copied_from),
         ],
-        copy_code: (layout.fp_function - copied_from) as u32,
+        copy_code: layout.fp_function.wrapping_sub(copied_from) as u32,
         start: vec![PathStep::to(layout.fp_context), PathStep::to(slot)],
         state: vec![state],
         code: vec![PathStep::to(field(GENERATOR_FUNCTION))],
@@ -293,11 +295,9 @@ fn awaits(layout: &Layout, copied_from: i32) -> Awaits {
 }
 
 struct V8 {
-    version: String,
+    found: Found,
     layout: Layout,
     scopes: Scopes,
-    walk: Walk,
-    eval_loop: Vec<Range<u64>>,
     /// The lines of each script, by its address and that of its source,
     /// as V8 can free a script and put another at its address. `None` for
     /// one whose lines could not be read.
@@ -318,43 +318,41 @@ pub(super) fn find(
     node: &dyn Runtime,
     process: &dyn Process,
 ) -> Result<Option<Box<dyn Interpreter>>, Error> {
-    let file_name = |m: &Mapping| m.path.rsplit('/').next().unwrap_or(&m.path).to_owned();
-    let mut files: Vec<&Mapping> = Vec::new();
-    for mapping in process.mappings() {
-        if node.is_binary(&file_name(mapping)) && !files.iter().any(|m| m.path == mapping.path) {
-            files.push(mapping);
-        }
-    }
-    files.sort_by_key(|m| !file_name(m).starts_with("libnode"));
-    for mapping in files {
-        let symbols = symbols(process, mapping, |name| {
+    let files = binaries(node, process, |name| name.starts_with("libnode"));
+    for mapping in &files {
+        let symbols = Binary::read(process, mapping)?.symbols(|name| {
             name.starts_with("v8dbg_")
                 || name.starts_with("_ZN2v88internal7Version")
                 || name.starts_with("Builtins_Interpreter")
                 || (name.starts_with("Builtins_") && name.ends_with("Handler"))
         })?;
         if symbols.contains_key("v8dbg_off_fp_function") {
-            return Ok(Some(Box::new(V8::new(process.memory(), &symbols)?)));
+            let v8 = V8::new(node.name(), process.memory(), &symbols)?;
+            return Ok(Some(Box::new(v8)));
         }
     }
-    Ok(None)
+    missing(node, &files, "v8dbg_off_fp_function")
 }
 
 impl V8 {
-    fn new(memory: &dyn Memory, symbols: &HashMap<String, Range<u64>>) -> Result<Self, Error> {
+    fn new(
+        name: &'static str,
+        memory: &dyn Memory,
+        symbols: &HashMap<String, Range<u64>>,
+    ) -> Result<Self, Error> {
         let part = |name: &str| -> Result<u32, Error> {
             let symbol = format!("_ZN2v88internal7Version{name}_E");
             let at = symbols
                 .get(&symbol)
-                .ok_or_else(|| Error::Invalid("V8 does not say its version".into()))?;
+                .ok_or_else(|| Error::Unreadable("V8 does not say its version".into()))?;
             u32_at(memory, "V8's version", at.start)
         };
         let (major, minor) = (part("6major")?, part("6minor")?);
         let version = format!("{major}.{minor}.{}.{}", part("6build")?, part("6patch")?);
         let Some(scopes) = scopes(major) else {
             return Err(Error::Unsupported {
-                runtime: "node",
-                version: format!("V8 {version}"),
+                runtime: name,
+                build: format!("V8 {version}"),
             });
         };
         let layout = Layout::read(memory, symbols)?;
@@ -375,19 +373,22 @@ impl V8 {
                 // The `SharedFunctionInfo`, as the garbage collector can
                 // move the `JSFunction` before uhr reads it.
                 reads: vec![Read {
-                    word: (layout.fp_function - from) as u32,
-                    offset: (layout.function_shared - layout.heap_object_tag) as i32,
+                    word: layout.fp_function.wrapping_sub(from) as u32,
+                    offset: layout.function_shared.wrapping_sub(layout.heap_object_tag) as i32,
                 }],
             },
             frame_pointers: true,
             awaits: Some(awaits(&layout, from)),
         };
         Ok(Self {
-            version,
+            found: Found {
+                runtime: name,
+                version,
+                walk,
+                eval_loop,
+            },
             layout,
             scopes,
-            walk,
-            eval_loop,
             lines: RefCell::new(HashMap::new()),
             shared_bytes: Cell::new(None),
         })
@@ -405,12 +406,17 @@ impl V8 {
 
     /// Where the object `value` points to starts.
     fn start(&self, value: u64) -> u64 {
-        value - self.layout.heap_object_tag
+        value.wrapping_sub(self.layout.heap_object_tag)
+    }
+
+    /// Where the object `value` points to keeps what is at `offset` in it.
+    fn at(&self, value: u64, offset: u64) -> u64 {
+        self.start(value).wrapping_add(offset)
     }
 
     /// The tagged value of the field at `offset` of the object at `object`.
     fn field(&self, memory: &dyn Memory, object: u64, offset: u64) -> Result<u64, Error> {
-        u64_at(memory, "a V8 object's field", self.start(object) + offset)
+        u64_at(memory, "a V8 object's field", self.at(object, offset))
     }
 
     /// The instance type of the object `value` points to, `None` for no
@@ -423,7 +429,7 @@ impl V8 {
         if !self.is_object(map) {
             return Ok(None);
         }
-        let at = self.start(map) + self.layout.instance_type;
+        let at = self.at(map, self.layout.instance_type);
         let bytes = bytes_at(memory, "a V8 map's instance type", at, 2)?;
         Ok(Some(u16::from_ne_bytes([bytes[0], bytes[1]])))
     }
@@ -446,19 +452,19 @@ impl V8 {
             }
             taken += 1;
             if taken > MAX_PARTS {
-                return Err(Error::Invalid("a V8 string of too many parts".into()));
+                return Err(Error::Torn("a V8 string of too many parts".into()));
             }
             let Some(kind) = self.type_of(memory, part)? else {
-                return Err(Error::Invalid(format!("no V8 string at {part:#x}")));
+                return Err(Error::Torn(format!("no V8 string at {part:#x}")));
             };
             let layout = &self.layout;
             if kind >= layout.first_nonstring_type {
-                return Err(Error::Invalid(format!("no V8 string at {part:#x}")));
+                return Err(Error::Torn(format!("no V8 string at {part:#x}")));
             }
             let length = u32_at(
                 memory,
                 "a V8 string's length",
-                self.start(part) + layout.string_length,
+                self.at(part, layout.string_length),
             )? as usize;
             let take = take
                 .min(length.saturating_sub(skip))
@@ -466,8 +472,8 @@ impl V8 {
             let one_byte = kind & layout.encoding_mask == layout.one_byte_tag;
             let chars = match kind & layout.representation_mask {
                 tag if tag == layout.seq_tag => match one_byte {
-                    true => self.start(part) + layout.one_byte_chars,
-                    false => self.start(part) + layout.two_byte_chars,
+                    true => self.at(part, layout.one_byte_chars),
+                    false => self.at(part, layout.two_byte_chars),
                 },
                 // As Node keeps its own modules' source. Without pointer
                 // compression, the address of its characters follows its
@@ -475,7 +481,7 @@ impl V8 {
                 tag if tag == layout.external_tag && kind & layout.uncached == 0 => u64_at(
                     memory,
                     "a V8 external string",
-                    self.start(part) + layout.external_resource + 8,
+                    self.at(part, layout.external_resource).wrapping_add(8),
                 )?,
                 tag if tag == layout.cons_tag => {
                     let first = self.field(memory, part, layout.cons_first)?;
@@ -483,7 +489,7 @@ impl V8 {
                     let first_length = u32_at(
                         memory,
                         "a V8 string's length",
-                        self.start(first) + layout.string_length,
+                        self.at(first, layout.string_length),
                     )? as usize;
                     // The second after the first, which goes on top.
                     if skip + take > first_length {
@@ -507,13 +513,13 @@ impl V8 {
                     continue;
                 }
                 _ => {
-                    return Err(Error::Invalid(
+                    return Err(Error::Torn(
                         "a V8 string kept where only its embedder can read it".into(),
                     ));
                 }
             };
             let width = if one_byte { 1 } else { 2 };
-            let at = chars + (skip * width) as u64;
+            let at = chars.wrapping_add((skip * width) as u64);
             let bytes = bytes_at(memory, "a V8 string", at, take * width)?;
             match one_byte {
                 true => units.extend(bytes.iter().map(|&b| u16::from(b))),
@@ -530,7 +536,11 @@ impl V8 {
     }
 
     fn string(&self, memory: &dyn Memory, value: u64) -> Result<String, Error> {
-        Ok(text::utf16(self.units(memory, value, MAX_NAME)?))
+        Ok(text::utf16(self.units(
+            memory,
+            value,
+            MAX_STRING as usize,
+        )?))
     }
 
     /// The name a `ScopeInfo` gives its function, as V8's
@@ -539,10 +549,14 @@ impl V8 {
     fn scope(&self, memory: &dyn Memory, scope: u64) -> Result<(String, Option<u64>), Error> {
         let start = self.start(scope);
         let scopes = &self.scopes;
-        let word = |offset: u64| u64_at(memory, "a V8 scope", start + offset);
+        let word = |offset: u64| u64_at(memory, "a V8 scope", start.wrapping_add(offset));
         let flags = match scopes.smi_flags {
             true => self.smi(word(SCOPE_FLAGS)?).unwrap_or(0) as u32,
-            false => u32_at(memory, "a V8 scope's flags", start + SCOPE_FLAGS)?,
+            false => u32_at(
+                memory,
+                "a V8 scope's flags",
+                start.wrapping_add(SCOPE_FLAGS),
+            )?,
         };
         let (kind, is_empty) = (flags & 15, (flags >> 29) & 1 == 1);
         if is_empty {
@@ -555,7 +569,7 @@ impl V8 {
             .smi(word(SCOPE_CONTEXT_LOCALS)?)
             .and_then(|n| u64::try_from(n).ok())
             .filter(|&n| n < 1 << 20)
-            .ok_or_else(|| Error::Invalid(format!("no V8 scope at {scope:#x}")))?;
+            .ok_or_else(|| Error::Torn(format!("no V8 scope at {scope:#x}")))?;
         let mut at = SCOPE_PARTS;
         let mut position = None;
         if scopes.position_first {
@@ -608,7 +622,13 @@ impl V8 {
         let mut lines = self.lines.borrow_mut();
         let lines = lines
             .entry((script, source))
-            .or_insert_with(|| self.lines(memory, script).ok())
+            .or_insert_with(|| {
+                self.lines(memory, script)
+                    .inspect_err(
+                        |error| debug!(%error, script, "reading where a script's lines end"),
+                    )
+                    .ok()
+            })
             .as_ref()?;
         if position >= lines.read {
             return None;
@@ -633,7 +653,7 @@ impl V8 {
             let bytes = bytes_at(
                 memory,
                 "a V8 script's line ends",
-                self.start(ends) + layout.array_data,
+                self.at(ends, layout.array_data),
                 8 * length.min(MAX_LINES),
             )?;
             let ends: Vec<u32> = bytes
@@ -681,32 +701,15 @@ fn line_ends(units: &[u16]) -> Vec<u32> {
 }
 
 impl Interpreter for V8 {
-    fn runtime(&self) -> &'static str {
-        "node"
+    fn found(&self) -> &Found {
+        &self.found
     }
 
-    fn version(&self) -> &str {
-        &self.version
-    }
-
-    fn walk(&self) -> &Walk {
-        &self.walk
-    }
-
-    fn eval_loop(&self) -> &[Range<u64>] {
-        &self.eval_loop
-    }
-
-    fn frame(&self, bytes: &[u8]) -> WalkedFrame {
-        let copy = &self.walk.copy;
-        let word = |at: usize| {
-            bytes
-                .get(at..at + 8)
-                .map_or(0, |b| u64::from_ne_bytes(b.try_into().unwrap()))
-        };
-        let slot = |offset: i32| word((offset - copy.from) as usize);
+    fn frame(&self, record: &Record) -> WalkedFrame {
+        let copy = &self.found.walk.copy;
+        let slot = |offset: i32| record.word(offset.wrapping_sub(copy.from) as usize);
         let (context, function) = (slot(self.layout.fp_context), slot(self.layout.fp_function));
-        let shared = word(copy.bytes as usize);
+        let shared = record.word(copy.bytes as usize);
         // Other frames hold a marker of their type where JavaScript's hold
         // the context, which is no object's address.
         if !self.is_object(context) || !self.is_object(function) || !self.is_object(shared) {
@@ -719,23 +722,18 @@ impl Interpreter for V8 {
         }
     }
 
-    fn waiting(&self, bytes: &[u8]) -> Option<u64> {
-        let copy = &self.walk.copy;
-        let word = |at: usize| {
-            bytes
-                .get(at..at + 8)
-                .map_or(0, |b| u64::from_ne_bytes(b.try_into().unwrap()))
-        };
+    fn waiting(&self, record: &Record) -> Option<u64> {
+        let copy = &self.found.walk.copy;
         // The sampler writes only the function, so no context.
-        let function = word((self.layout.fp_function - copy.from) as usize);
-        let shared = word(copy.bytes as usize);
+        let function = record.word(self.layout.fp_function.wrapping_sub(copy.from) as usize);
+        let shared = record.word(copy.bytes as usize);
         (self.is_object(function) && self.is_object(shared)).then_some(shared)
     }
 
     fn code(&self, memory: &dyn Memory, shared: u64) -> Result<Code, Error> {
         let layout = &self.layout;
         if self.type_of(memory, shared)? != Some(layout.shared_type) {
-            return Err(Error::Invalid(format!("no V8 function at {shared:#x}")));
+            return Err(Error::Torn(format!("no V8 function at {shared:#x}")));
         }
         let name = self.field(memory, shared, layout.shared_name)?;
         let (name, position) = match self.type_of(memory, name)? {
@@ -793,7 +791,7 @@ impl V8 {
             return Ok(None);
         }
         let map = self.field(memory, shared, layout.map)?;
-        let at = self.start(map) + instance_words;
+        let at = self.at(map, instance_words);
         let words = bytes_at(memory, "a V8 map's instance size", at, 1)?[0];
         let bytes = usize::from(words) * 8;
         self.shared_bytes.set(Some(bytes));

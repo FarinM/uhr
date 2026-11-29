@@ -17,6 +17,7 @@ use tracing::debug;
 
 use super::super::Memory;
 use super::super::probe::Probe;
+use super::super::process::MAX_STRING;
 use super::super::text;
 
 /// Where a cell's first word says its type, which is a byte, as
@@ -27,9 +28,6 @@ pub(super) const CELL_TYPE_SHIFT: u32 = 40;
 /// A pointer's bits, under the flags JavaScriptCore keeps in a word with
 /// one.
 pub(super) const POINTER_BITS: u32 = 48;
-
-/// The most characters of a string uhr reads.
-pub(super) const MAX_STRING: u64 = 4096;
 
 /// How far into an object uhr looks for a field.
 const FIELDS: u64 = 0x100;
@@ -154,8 +152,29 @@ struct Async {
     frames: Frames,
 }
 
+/// Why a probe did not teach uhr where its build keeps what uhr reads.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub(super) enum Error {
+    /// The probe did not go on, or said other than what uhr asked it.
+    #[error("{0}")]
+    Probe(String),
+    /// Its memory could not be read there.
+    #[error("reading {0}")]
+    Read(&'static str),
+    /// What uhr looks for was in no place it could be, or in several.
+    #[error("{0}")]
+    Found(String),
+    /// What it holds is not as uhr knows JavaScriptCore to keep it.
+    #[error("{0}")]
+    Unexpected(String),
+}
+
+fn unexpected(what: &str) -> Error {
+    Error::Unexpected(what.to_owned())
+}
+
 /// Learns the layout from a probe that waits where it first does.
-pub(super) fn learn(probe: &mut dyn Probe) -> Result<Layout, String> {
+pub(super) fn learn(probe: &mut dyn Probe) -> Result<Layout, Error> {
     let module: Module = said(probe, "module")?;
     let memory = Reader::new(probe.memory());
     let inner = address(&module.frames.inner)?;
@@ -165,21 +184,21 @@ pub(super) fn learn(probe: &mut dyn Probe) -> Result<Layout, String> {
         .names
         .iter()
         .map(|(at, name)| Ok((address(at)?, name.as_str())))
-        .collect::<Result<Vec<_>, String>>()?;
+        .collect::<Result<Vec<_>, Error>>()?;
     let (name, string) = names_of(&memory, &functions, &names)?;
     let urls = urls(&memory, &functions, string, [&module.path, &module.url]);
     let stack = Stack::read(&*probe)?;
     let (slots, at) = frame(&stack, &functions, &module.frames)?;
     let module_kind = memory
         .cell_type(caller_executable(&memory, &stack, &functions, slots, at)?)
-        .ok_or("reading the type of an executable")?;
+        .ok_or(Error::Read("the type of an executable"))?;
 
     let (stack, at) = waits(probe, &functions, slots, "program")?;
     let memory = Reader::new(probe.memory());
     let executable = caller_executable(&memory, &stack, &functions, slots, at)?;
     let program_kind = memory
         .cell_type(executable)
-        .ok_or("reading the type of an executable")?;
+        .ok_or(Error::Read("the type of an executable"))?;
     // The name it gave code it ran from a string is that code's URL.
     let url = only("URL of a script", urls, |path| {
         string_at(&memory, executable, path, string).as_deref() == Some(PROGRAM_URL)
@@ -190,7 +209,7 @@ pub(super) fn learn(probe: &mut dyn Probe) -> Result<Layout, String> {
     let executable = caller_executable(&memory, &stack, &functions, slots, at)?;
     let eval_kind = memory
         .cell_type(executable)
-        .ok_or("reading the type of an executable")?;
+        .ok_or(Error::Read("the type of an executable"))?;
     let kinds = Kinds {
         function: functions.executable_type,
         program: program_kind,
@@ -200,9 +219,9 @@ pub(super) fn learn(probe: &mut dyn Probe) -> Result<Layout, String> {
     let mut types = [kinds.function, kinds.program, kinds.eval, kinds.module];
     types.sort_unstable();
     if types.windows(2).any(|pair| pair[0] == pair[1]) {
-        return Err(format!(
+        return Err(Error::Unexpected(format!(
             "two kinds of code had one type of executable: {kinds:?}"
-        ));
+        )));
     }
 
     let waiting = waiting(probe, &functions, slots, &module.promises)
@@ -232,34 +251,39 @@ fn waiting(
     functions: &Functions,
     slots: Slots,
     promises: &Promises,
-) -> Result<Waiting, String> {
-    probe.resume().map_err(|error| error.to_string())?;
+) -> Result<Waiting, Error> {
+    probe
+        .resume()
+        .map_err(|error| Error::Probe(error.to_string()))?;
     let resumed: Async = said(&*probe, "async")?;
     let stack = Stack::read(&*probe)?;
     let (found, at) = frame(&stack, functions, &resumed.frames)?;
     if found != slots {
-        return Err(format!("frames in async code had other slots: {found:x?}"));
+        return Err(Error::Unexpected(format!(
+            "frames in async code had other slots: {found:x?}"
+        )));
     }
     let memory = Reader::new(probe.memory());
     awaits(&memory, &stack, functions, slots, at, promises, &resumed)
 }
 
-fn said<T: DeserializeOwned>(probe: &dyn Probe, phase: &str) -> Result<T, String> {
+fn said<T: DeserializeOwned>(probe: &dyn Probe, phase: &str) -> Result<T, Error> {
     let said = probe.said();
-    let frames: Frames = serde_json::from_str(said).map_err(|error| error.to_string())?;
+    let frames: Frames =
+        serde_json::from_str(said).map_err(|error| Error::Probe(error.to_string()))?;
     if frames.phase != phase {
-        return Err(format!(
+        return Err(Error::Probe(format!(
             "it waited in {} code, not {phase} code",
             frames.phase
-        ));
+        )));
     }
-    serde_json::from_str(said).map_err(|error| format!("what it said: {error}"))
+    serde_json::from_str(said).map_err(|error| Error::Probe(format!("what it said: {error}")))
 }
 
-fn address(hex: &str) -> Result<u64, String> {
+fn address(hex: &str) -> Result<u64, Error> {
     hex.strip_prefix("0x")
         .and_then(|digits| u64::from_str_radix(digits, 16).ok())
-        .ok_or_else(|| format!("{hex} is no address"))
+        .ok_or_else(|| Error::Probe(format!("{hex} is no address")))
 }
 
 /// The one of `candidates` that `holds` holds for: `what` it is.
@@ -267,15 +291,15 @@ fn only<T: Copy + Debug>(
     what: &str,
     candidates: impl IntoIterator<Item = T>,
     holds: impl Fn(T) -> bool,
-) -> Result<T, String> {
+) -> Result<T, Error> {
     let found: Vec<T> = candidates.into_iter().filter(|&c| holds(c)).collect();
     match found[..] {
         [one] => Ok(one),
-        [] => Err(format!("found no {what}")),
-        _ => Err(format!(
+        [] => Err(Error::Found(format!("found no {what}"))),
+        _ => Err(Error::Found(format!(
             "found {} places {what} could be: {found:x?}",
             found.len()
-        )),
+        ))),
     }
 }
 
@@ -350,7 +374,7 @@ impl Functions {
     }
 }
 
-fn functions(memory: &Reader, inner: u64, outer: u64) -> Result<Functions, String> {
+fn functions(memory: &Reader, inner: u64, outer: u64) -> Result<Functions, Error> {
     let both = |fe: u64, ec: u64, ce: u64| -> Option<((u64, u64), (u64, u64))> {
         let of = |function: u64| -> Option<(u64, u64)> {
             let executable = memory.pointer(function + fe)?;
@@ -372,10 +396,10 @@ fn functions(memory: &Reader, inner: u64, outer: u64) -> Result<Functions, Strin
         candidates,
         |(fe, ec, ce)| both(fe, ec, ce).is_some(),
     )?;
-    let (inner, outer) = both(fe, ec, ce).ok_or("reading the functions it waits in")?;
+    let (inner, outer) = both(fe, ec, ce).ok_or(Error::Read("the functions it waits in"))?;
     let types = (memory.cell_type(inner.1), memory.cell_type(inner.0));
     let (Some(code_block_type), Some(executable_type)) = types else {
-        return Err("reading the types of a CodeBlock and an executable".into());
+        return Err(Error::Read("the types of a CodeBlock and an executable"));
     };
     Ok(Functions {
         function_executable: fe,
@@ -413,15 +437,15 @@ fn names_of(
     memory: &Reader,
     functions: &Functions,
     names: &[(u64, &str)],
-) -> Result<([u64; 2], Strings), String> {
+) -> Result<([u64; 2], Strings), Error> {
     let one_byte = |name: &str| name.chars().all(|c| (c as u32) < 0x80);
     let (narrow, wide): (Vec<_>, Vec<_>) = names.iter().partition(|(_, name)| one_byte(name));
-    let executables = |of: &[&(u64, &str)]| -> Result<Vec<(u64, String)>, String> {
+    let executables = |of: &[&(u64, &str)]| -> Result<Vec<(u64, String)>, Error> {
         of.iter()
             .map(|&&(function, name)| {
-                let executable = functions
-                    .executable(memory, function)
-                    .ok_or_else(|| format!("{name} has no executable where uhrInner's is"))?;
+                let executable = functions.executable(memory, function).ok_or_else(|| {
+                    Error::Unexpected(format!("{name} has no executable where uhrInner's is"))
+                })?;
                 Ok((executable, name.to_owned()))
             })
             .collect()
@@ -531,10 +555,10 @@ struct Stack {
 }
 
 impl Stack {
-    fn read(probe: &dyn Probe) -> Result<Self, String> {
+    fn read(probe: &dyn Probe) -> Result<Self, Error> {
         let range = probe
             .stack()
-            .map_err(|error| format!("finding its stack: {error}"))?;
+            .map_err(|error| Error::Probe(format!("finding its stack: {error}")))?;
         let mut stack = Self {
             words: HashMap::new(),
             by_value: HashMap::new(),
@@ -595,7 +619,7 @@ struct At {
 
 /// The slots of a frame, and the frame of the outer function, which called
 /// the inner with three arguments and was called with one, the same first.
-fn frame(stack: &Stack, functions: &Functions, frames: &Frames) -> Result<(Slots, At), String> {
+fn frame(stack: &Stack, functions: &Functions, frames: &Frames) -> Result<(Slots, At), Error> {
     let (inner, outer, marker) = (
         address(&frames.inner)?,
         address(&frames.outer)?,
@@ -668,12 +692,13 @@ fn caller_executable(
     functions: &Functions,
     slots: Slots,
     at: At,
-) -> Result<u64, String> {
-    let (_, code_block) = caller(memory, stack, functions, slots, at)
-        .ok_or("the code that called the function it waits in has no CodeBlock")?;
+) -> Result<u64, Error> {
+    let (_, code_block) = caller(memory, stack, functions, slots, at).ok_or_else(|| {
+        unexpected("the code that called the function it waits in has no CodeBlock")
+    })?;
     memory
         .pointer(code_block + functions.code_block_executable)
-        .ok_or_else(|| "reading the executable of the code that called it".to_owned())
+        .ok_or(Error::Read("the executable of the code that called it"))
 }
 
 /// The frame it waits in once in each phase after the first, with the
@@ -683,15 +708,17 @@ fn waits(
     functions: &Functions,
     slots: Slots,
     phase: &str,
-) -> Result<(Stack, At), String> {
-    probe.resume().map_err(|error| error.to_string())?;
+) -> Result<(Stack, At), Error> {
+    probe
+        .resume()
+        .map_err(|error| Error::Probe(error.to_string()))?;
     let frames: Frames = said(&*probe, phase)?;
     let stack = Stack::read(&*probe)?;
     let (found, at) = frame(&stack, functions, &frames)?;
     if found != slots {
-        return Err(format!(
+        return Err(Error::Unexpected(format!(
             "frames in {phase} code had other slots: {found:x?}"
-        ));
+        )));
     }
     Ok((stack, at))
 }
@@ -706,18 +733,21 @@ fn awaits(
     at: At,
     promises: &Promises,
     resumed: &Async,
-) -> Result<Waiting, String> {
-    let (frame, code_block) = caller(memory, stack, functions, slots, at)
-        .ok_or("the async function that called the one it waits in has no CodeBlock")?;
+) -> Result<Waiting, Error> {
+    let (frame, code_block) = caller(memory, stack, functions, slots, at).ok_or_else(|| {
+        unexpected("the async function that called the one it waits in has no CodeBlock")
+    })?;
     let arguments = stack
         .word(frame + slots.arguments)
-        .ok_or("reading its frame")? as u32;
+        .ok_or(Error::Read("its frame"))? as u32;
     let state = stack
         .word(frame + slots.first_argument)
         .filter(|_| arguments >= 2)
         .filter(|&state| is_pointer(state))
-        .ok_or("the async function it resumed has no state as its first argument")?;
-    let state_type = memory.cell_type(state).ok_or("reading its state")?;
+        .ok_or_else(|| {
+            unexpected("the async function it resumed has no state as its first argument")
+        })?;
+    let state_type = memory.cell_type(state).ok_or(Error::Read("its state"))?;
     let (awaited, awaiter) = (address(&resumed.awaited)?, address(&resumed.awaiter)?);
     let state_promise = only(
         "promise of an async function's result",
@@ -735,7 +765,7 @@ fn awaits(
                 == Some(code_block)
         },
     )?;
-    let promise_type = memory.cell_type(awaited).ok_or("reading a promise")?;
+    let promise_type = memory.cell_type(awaited).ok_or(Error::Read("a promise"))?;
     let waiter = |offset: u64| {
         memory.pointer(awaited + offset).is_some_and(|state| {
             memory.cell_type(state) == Some(state_type)
@@ -759,7 +789,7 @@ fn awaits(
     let groups: Vec<&Group> = promises.groups.values().collect();
     for promise in awaited_by.iter().chain([&pending, &fulfilled]) {
         if memory.cell_type(*promise) != Some(promise_type) {
-            return Err(format!("{promise:#x} is not a promise"));
+            return Err(Error::Unexpected(format!("{promise:#x} is not a promise")));
         }
     }
     let top = |promise: u64, offset: u64| {
@@ -808,9 +838,9 @@ fn awaits(
         .enumerate()
         .all(|(i, a)| all[i + 1..].iter().all(|b| a != b));
     if !distinct {
-        return Err(format!(
+        return Err(Error::Unexpected(format!(
             "the flags of promises in other states were alike: {all:x?}"
-        ));
+        )));
     }
     let context = |member: u64| {
         memory

@@ -5,15 +5,12 @@
 //! `globalL` is static, so only the program's debug info names it. The
 //! offsets are those of Lua 5.4's headers, which it does not publish.
 
-use std::ops::Range;
-
-use super::process::{bytes_at, symbols, u32_at, u64_at};
+use super::process::{Binary, bytes_at, file_name, string_bytes, u32_at, u64_at};
 use super::text;
 use super::{
-    Code, Copy, Error, Frames, Interpreter, Memory, Process, Read, Runtime, Step, Thread, Walk,
-    WalkedFrame,
+    Code, Copy, Error, Found, Frames, Interpreter, Memory, Process, Read, Record, Runtime, Step,
+    Thread, Walk, WalkedFrame,
 };
-use crate::recording::Mapping;
 
 pub(super) struct Lua;
 
@@ -52,6 +49,10 @@ const CALL_FRESH: u16 = 1 << 2;
 const VALUE_TYPE: i32 = 8;
 const LUA_CLOSURE: u64 = 6;
 
+/// The bits of a value's type that say what it is. The next says whether
+/// the garbage collector owns it.
+const TYPE_TAG: u8 = 0x3f;
+
 /// In an `LClosure` and its `Proto`.
 const CLOSURE_PROTO: u64 = 24;
 const PROTO_CODE_SIZE: u64 = 24;
@@ -76,29 +77,24 @@ const SHORT_LENGTH: u64 = 11;
 const LONG_LENGTH: u64 = 16;
 const STRING_CHARS: u64 = 24;
 
-const MAX_STRING: u64 = 4096;
 const MAX_CODE: u64 = 1 << 24;
 
 struct PucLua {
-    version: String,
-    walk: Walk,
-    eval_loop: Vec<Range<u64>>,
+    found: Found,
 }
 
 fn find(lua: &dyn Runtime, process: &dyn Process) -> Result<Option<Box<dyn Interpreter>>, Error> {
-    let file_name = |m: &Mapping| m.path.rsplit('/').next().unwrap_or(&m.path).to_owned();
     let Some(mapping) = process
         .mappings()
         .iter()
-        .find(|m| lua.is_binary(&file_name(m)))
+        .find(|m| lua.is_binary(file_name(m)))
     else {
         return Ok(None);
     };
-    let symbols = symbols(process, mapping, |name| {
-        matches!(name, "globalL" | "luaV_execute" | "lua_ident")
-    })?;
+    let symbols = Binary::read(process, mapping)?
+        .symbols(|name| matches!(name, "globalL" | "luaV_execute" | "lua_ident"))?;
     let (Some(state), Some(ident)) = (symbols.get("globalL"), symbols.get("lua_ident")) else {
-        return Err(Error::Invalid(format!(
+        return Err(Error::Unreadable(format!(
             "only debug info for {} names where Lua keeps its state",
             mapping.path
         )));
@@ -113,8 +109,8 @@ fn find(lua: &dyn Runtime, process: &dyn Process) -> Result<Option<Box<dyn Inter
         .to_owned();
     if !version.starts_with("5.4.") {
         return Err(Error::Unsupported {
-            runtime: "lua",
-            version,
+            runtime: lua.name(),
+            build: version,
         });
     }
     let walk = Walk {
@@ -144,80 +140,64 @@ fn find(lua: &dyn Runtime, process: &dyn Process) -> Result<Option<Box<dyn Inter
         awaits: None,
     };
     Ok(Some(Box::new(PucLua {
-        version,
-        walk,
-        eval_loop: symbols.get("luaV_execute").cloned().into_iter().collect(),
+        found: Found {
+            runtime: lua.name(),
+            version,
+            walk,
+            eval_loop: symbols.get("luaV_execute").cloned().into_iter().collect(),
+        },
     })))
 }
 
 impl PucLua {
     fn string(&self, memory: &dyn Memory, string: u64) -> Result<String, Error> {
-        let kind = bytes_at(memory, "a Lua string", string + STRING_TYPE, 1)?[0];
-        let length = match kind & 0x3f {
-            SHORT_STRING => {
-                u64::from(bytes_at(memory, "a Lua string", string + SHORT_LENGTH, 1)?[0])
-            }
-            _ => u64_at(memory, "a Lua string", string + LONG_LENGTH)?,
+        let kind = bytes_at(memory, "a Lua string", string.wrapping_add(STRING_TYPE), 1)?[0];
+        let length = match kind & TYPE_TAG {
+            SHORT_STRING => u64::from(
+                bytes_at(memory, "a Lua string", string.wrapping_add(SHORT_LENGTH), 1)?[0],
+            ),
+            _ => u64_at(memory, "a Lua string", string.wrapping_add(LONG_LENGTH))?,
         };
-        if length > MAX_STRING {
-            return Err(Error::Invalid(format!("a Lua string of {length} bytes")));
-        }
-        let bytes = bytes_at(
+        let bytes = string_bytes(
             memory,
             "a Lua string",
-            string + STRING_CHARS,
-            length as usize,
+            string.wrapping_add(STRING_CHARS),
+            length,
         )?;
         Ok(text::utf8(&bytes))
     }
 }
 
 impl Interpreter for PucLua {
-    fn runtime(&self) -> &'static str {
-        "lua"
-    }
-
-    fn version(&self) -> &str {
-        &self.version
-    }
-
-    fn walk(&self) -> &Walk {
-        &self.walk
-    }
-
-    fn eval_loop(&self) -> &[Range<u64>] {
-        &self.eval_loop
+    fn found(&self) -> &Found {
+        &self.found
     }
 
     fn saves_instruction_on_calls(&self) -> bool {
         true
     }
 
-    fn frame(&self, bytes: &[u8]) -> WalkedFrame {
-        let word = |at: usize| {
-            bytes
-                .get(at..at + 8)
-                .map_or(0, |b| u64::from_ne_bytes(b.try_into().unwrap()))
-        };
-        let status = bytes
-            .get(CALL_STATUS..CALL_STATUS + 2)
-            .map_or(0, |b| u16::from_ne_bytes([b[0], b[1]]));
-        let (closure, kind) = (word(CALL_COPY as usize), word(CALL_COPY as usize + 8));
-        if status & CALL_C != 0 || kind & 0x3f != LUA_CLOSURE || closure == 0 {
+    fn frame(&self, record: &Record) -> WalkedFrame {
+        let status = u16::from_ne_bytes(record.bytes(CALL_STATUS));
+        let (closure, kind) = (
+            record.word(CALL_COPY as usize),
+            record.word(CALL_COPY as usize + 8),
+        );
+        if status & CALL_C != 0 || kind & u64::from(TYPE_TAG) != LUA_CLOSURE || closure == 0 {
             return WalkedFrame::Native;
         }
         WalkedFrame::Code {
             code: closure,
             // The call points past the instruction it runs.
-            instruction: word(CALL_PC).saturating_sub(4),
+            instruction: record.word(CALL_PC).saturating_sub(4),
             entered: status & CALL_FRESH != 0,
         }
     }
 
     fn code(&self, memory: &dyn Memory, closure: u64) -> Result<Code, Error> {
-        let proto = u64_at(memory, "a Lua closure", closure + CLOSURE_PROTO)?;
-        let field = |offset: u64| u64_at(memory, "a Lua function", proto + offset);
-        let int = |offset: u64| u32_at(memory, "a Lua function", proto + offset);
+        let proto = u64_at(memory, "a Lua closure", closure.wrapping_add(CLOSURE_PROTO))?;
+        let field = |offset: u64| u64_at(memory, "a Lua function", proto.wrapping_add(offset));
+        let int = |offset: u64| u32_at(memory, "a Lua function", proto.wrapping_add(offset));
         let source = self.string(memory, field(PROTO_SOURCE)?)?;
         // A file's name follows an `@`.
         let file = source.strip_prefix('@').unwrap_or(&source).to_owned();
@@ -254,9 +234,9 @@ impl Interpreter for PucLua {
                     ABSOLUTE_LINE => line = absolute.next().map_or(line, i64::from),
                     delta => line += i64::from(delta),
                 }
-                let at = code + 4 * i as u64;
+                let at = code.wrapping_add(4 * i as u64);
                 if let Ok(line) = u32::try_from(line) {
-                    lines.push((at..at + 4, line));
+                    lines.push((at..at.wrapping_add(4), line));
                 }
             }
         }

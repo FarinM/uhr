@@ -17,8 +17,8 @@ use uhr_core::error::with_causes;
 use uhr_core::recording::Mapping;
 use uhr_core::runtimes::stacks::{Program, ReadCode, code_addresses};
 use uhr_core::runtimes::{
-    self, Child, Code, Frames, Interpreter, Memory, Probe, ProbeCommand, Prober, Process, States,
-    Step, Thread,
+    self, Child, Code, Frames, Interpreter, Memory, Probe, ProbeCommand, Prober, Process, Records,
+    Retry, States, Step, Thread,
 };
 use uhr_ebpf::{MAX_FRAME_CHECKS, MAX_NEXT, MAX_PATH, MAX_READS, MAX_WALKED_BYTES, ONE_LIST, walk};
 
@@ -60,6 +60,12 @@ pub(crate) struct Walked {
     pub(crate) record_bytes: usize,
     /// How many of the frames, the last, are of functions that waited.
     pub(crate) awaited: u32,
+}
+
+impl Walked {
+    fn records(&self) -> Records<'_> {
+        Records::new(&self.records, self.record_bytes, self.awaited as usize)
+    }
 }
 
 /// The interpreters found, and the code their frames ran.
@@ -302,8 +308,31 @@ impl Looking {
             return None;
         }
         match look(program, maps, found, frame_pointers) {
-            Ok(Looked::Found(walking)) => return Some(State::Walking(walking)),
-            Ok(Looked::Later) => {
+            Ok(Looked::Found(walking)) => {
+                found.unsupported.remove(&program);
+                return Some(State::Walking(walking));
+            }
+            Ok(Looked::Missing(reason)) => {
+                debug!(
+                    pid = program.pid,
+                    reason = with_causes(&reason),
+                    "not reading the frames of its runtime unless it maps more code"
+                );
+                found.unsupported.insert(program, reason);
+                // Only more code brings what is missing, which the programs
+                // don't always see mapped, so time is the last resort.
+                self.mapped = self.mapped.max(Some(walked.mapped));
+                self.wait_ns = MAX_WAIT_NS;
+                self.next_ns = monotonic_ns() + self.wait_ns;
+            }
+            Ok(Looked::Later(unread)) => {
+                // One that stays unread at the longest wait is not about to
+                // be read, so the recording says why for as long as it is.
+                if let Some(reason) = unread
+                    && self.wait_ns >= MAX_WAIT_NS
+                {
+                    found.unsupported.insert(program, reason);
+                }
                 self.mapped = self.mapped.max(Some(walked.mapped));
                 self.next_ns = monotonic_ns() + self.wait_ns;
                 self.wait_ns = (self.wait_ns * 2).min(MAX_WAIT_NS);
@@ -354,12 +383,7 @@ impl Walking {
                 debug!(pid, %error, "telling uhr's eBPF programs where its threads' states are");
             }
         }
-        let codes = code_addresses(
-            interpreter,
-            &walked.records,
-            walked.record_bytes,
-            walked.awaited as usize,
-        );
+        let codes = code_addresses(interpreter, walked.records());
         for address in codes {
             let at = found.code.entry((program, address)).or_default();
             let before = at.codes.last().map(|(_, code)| code);
@@ -444,10 +468,12 @@ fn pid_namespace_of(process: &str) -> Option<(u64, u64)> {
 /// What a look for a process's runtime found.
 enum Looked {
     Found(Walking),
-    /// None that uhr knows yet.
-    Later,
+    /// None that uhr knows yet, or one it could not read this time, and why.
+    Later(Option<Unsupported>),
     /// One whose frames uhr learns where it keeps.
     Soon,
+    /// One whose files so far lack what uhr finds its frames by.
+    Missing(Unsupported),
 }
 
 /// Looks for the runtime of `program`, and tells uhr's programs how to walk
@@ -468,22 +494,25 @@ fn look(
                 Some(Errno::NOENT | Errno::SRCH)
             ) =>
         {
-            return Ok(Looked::Later);
+            return Ok(Looked::Later(None));
         }
         Err(error) => {
             debug!(pid, %error, "opening the process to look for its runtime");
-            return Ok(Looked::Later);
+            return Ok(Looked::Later(None));
         }
     };
     let interpreter = match runtimes::interpreter(&process) {
         Ok(Some(interpreter)) => interpreter,
-        Ok(None) => return Ok(Looked::Later),
-        Err(runtimes::Error::Learning { .. }) => return Ok(Looked::Soon),
-        Err(error @ runtimes::Error::Read { .. }) => {
-            debug!(pid, %error, "looking for its runtime again later");
-            return Ok(Looked::Later);
-        }
-        Err(error) => return Err(error.into()),
+        Ok(None) => return Ok(Looked::Later(None)),
+        Err(error) => match error.retry() {
+            Retry::Soon => return Ok(Looked::Soon),
+            Retry::Later => {
+                debug!(pid, %error, "looking for its runtime again later");
+                return Ok(Looked::Later(Some(error.into())));
+            }
+            Retry::OnceItMapsMore => return Ok(Looked::Missing(error.into())),
+            Retry::Never => return Err(error.into()),
+        },
     };
     // The programs walk the frame pointers themselves only on x86-64.
     if interpreter.walk().frames == Frames::Native
@@ -760,10 +789,6 @@ impl LiveProcess {
 }
 
 impl Process for LiveProcess {
-    fn pid(&self) -> u32 {
-        self.pid
-    }
-
     fn mappings(&self) -> &[Mapping] {
         &self.mappings
     }
@@ -846,10 +871,6 @@ struct Probed {
 }
 
 impl Process for Probed {
-    fn pid(&self) -> u32 {
-        self.process.pid()
-    }
-
     fn mappings(&self) -> &[Mapping] {
         self.process.mappings()
     }

@@ -12,6 +12,8 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::fs;
 use std::ops::Range;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::panic;
 use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
@@ -19,15 +21,16 @@ use std::thread;
 
 use tracing::debug;
 
-use self::layout::{CELL_TYPE_SHIFT, Layout, MAX_STRING, POINTER_BITS, Waiting};
+use self::layout::{CELL_TYPE_SHIFT, Layout, POINTER_BITS, Waiting};
 use super::probe::{ProbeCommand, Prober};
 use super::process::{
-    bytes_at, debug_symbols, identity_of, mapped_build_id, section, u32_at, u64_at,
+    Binary, MAX_STRING, bytes_at, debug_symbols, file_name, identity_of, mapped_build_id, u32_at,
+    u64_at,
 };
 use super::text;
 use super::{
-    Awaits, Code, Copy, Error, Frames, Interpreter, Memory, PathStep, Process, Read, Runtime, Walk,
-    WalkedFrame,
+    Awaits, Code, Copy, Error, Found, Frames, Interpreter, Memory, PathStep, Process, Read, Record,
+    Runtime, Walk, WalkedFrame,
 };
 use crate::recording::Mapping;
 
@@ -75,7 +78,26 @@ enum Known {
     /// A probe of it runs.
     Learning,
     /// What uhr learned, or why it could not.
-    Learned(Result<Learned, String>),
+    Learned(Result<Learned, Unlearned>),
+}
+
+/// Why uhr learned nothing of a build by running it.
+#[derive(Debug, Clone, thiserror::Error)]
+enum Unlearned {
+    #[error("{what}: {error}")]
+    Setup { what: &'static str, error: String },
+    #[error("running it: {0}")]
+    Run(String),
+    #[error("it maps no file of Bun's")]
+    NoBinary,
+    #[error("{NO_BUILD_ID}")]
+    NoBuildId,
+    #[error("learning failed: {0}")]
+    Panicked(String),
+    #[error("its file holds another build than the one that runs")]
+    OtherBuild,
+    #[error(transparent)]
+    Layout(#[from] layout::Error),
 }
 
 fn builds() -> MutexGuard<'static, HashMap<Build, Known>> {
@@ -91,9 +113,8 @@ struct Learned {
 }
 
 struct JavaScriptCore {
+    found: Found,
     layout: Arc<Layout>,
-    walk: Walk,
-    eval_loop: Vec<Range<u64>>,
 }
 
 /// The interpreter of the build `process` runs, once uhr learned where it
@@ -132,12 +153,12 @@ fn find(process: &dyn Process) -> Result<Option<Box<dyn Interpreter>>, Error> {
                     let learning = panic::AssertUnwindSafe(|| learn(prober, program, user));
                     let learned = panic::catch_unwind(learning)
                         .unwrap_or_else(|panic| {
-                            Err(format!("learning failed: {}", message(&*panic)))
+                            Err(Unlearned::Panicked(message(&*panic).to_owned()))
                         })
                         .and_then(|(ran, learned)| {
-                            (ran == build_id).then_some(learned).ok_or_else(|| {
-                                "its file holds another build than the one that runs".to_owned()
-                            })
+                            (ran == build_id)
+                                .then_some(learned)
+                                .ok_or(Unlearned::OtherBuild)
                         });
                     builds().insert(theirs, Known::Learned(learned));
                 });
@@ -148,10 +169,10 @@ fn find(process: &dyn Process) -> Result<Option<Box<dyn Interpreter>>, Error> {
     let Learned {
         layout,
         interpreter,
-    } = learned.map_err(probe_error)?;
+    } = learned.map_err(|unlearned| probe_error(unlearned.to_string()))?;
     let eval_loop = interpreter
         .iter()
-        .map(|range| range.start + mapping.start..range.end + mapping.start)
+        .map(|range| range.start.wrapping_add(mapping.start)..range.end.wrapping_add(mapping.start))
         .collect();
     let walk = Walk {
         frames: Frames::Native,
@@ -169,9 +190,13 @@ fn find(process: &dyn Process) -> Result<Option<Box<dyn Interpreter>>, Error> {
             .map(|waiting| awaits(&layout, waiting)),
     };
     Ok(Some(Box::new(JavaScriptCore {
+        found: Found {
+            runtime: Bun.name(),
+            version: layout.version.clone(),
+            walk,
+            eval_loop,
+        },
         layout,
-        walk,
-        eval_loop,
     })))
 }
 
@@ -188,10 +213,9 @@ fn message(panic: &(dyn Any + Send)) -> &str {
 
 /// The mapping of the start of Bun's binary.
 fn binary(mappings: &[Mapping]) -> Option<&Mapping> {
-    let file_name = |m: &Mapping| m.path.rsplit('/').next().unwrap_or(&m.path).to_owned();
     mappings
         .iter()
-        .find(|m| Bun.is_binary(&file_name(m)) && m.file_offset == 0)
+        .find(|m| Bun.is_binary(file_name(m)) && m.file_offset == 0)
 }
 
 /// A binary's build id: on macOS the Mach-O UUID. Empty for one with none.
@@ -210,8 +234,11 @@ fn learn(
     prober: &dyn Prober,
     program: String,
     user: Option<(u32, u32)>,
-) -> Result<(Vec<u8>, Learned), String> {
-    let failed = |what: &str, error: std::io::Error| format!("{what}: {error}");
+) -> Result<(Vec<u8>, Learned), Unlearned> {
+    let failed = |what: &'static str, error: std::io::Error| Unlearned::Setup {
+        what,
+        error: error.to_string(),
+    };
     let mut builder = tempfile::Builder::new();
     builder.prefix("uhr-bun-probe-");
     // Where any user can reach, as uhr's own temporary directory may not
@@ -228,7 +255,6 @@ fn learn(
     fs::create_dir(&home).map_err(|error| failed("making its home", error))?;
     #[cfg(unix)]
     if let Some((uid, gid)) = user {
-        use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755))
             .and_then(|()| std::os::unix::fs::chown(&home, Some(uid), Some(gid)))
             .map_err(|error| failed("giving it its home", error))?;
@@ -249,13 +275,11 @@ fn learn(
     debug!(program = command.program, ?user, "running a probe of Bun");
     let mut probe = prober
         .probe(&command)
-        .map_err(|error| format!("running it: {error}"))?;
-    let ran = binary(probe.mappings())
-        .ok_or("it maps no file of Bun's")?
-        .clone();
+        .map_err(|error| Unlearned::Run(error.to_string()))?;
+    let ran = binary(probe.mappings()).ok_or(Unlearned::NoBinary)?.clone();
     let build_id = build_id_of(&*probe, &ran);
     if build_id.is_empty() {
-        return Err(NO_BUILD_ID.into());
+        return Err(Unlearned::NoBuildId);
     }
     let layout = layout::learn(&mut *probe)?;
     let interpreter = interpreter(&*probe, &ran, &build_id);
@@ -280,9 +304,15 @@ fn learn(
 /// as debug info; or else from the code of its first opcode to that of its
 /// last, by the table of them JavaScriptCore fills as it starts.
 fn interpreter(probe: &dyn Process, ran: &Mapping, build_id: &[u8]) -> Option<Range<u64>> {
-    let relative = |code: Range<u64>| code.start - ran.start..code.end - ran.start;
+    let relative =
+        |code: Range<u64>| code.start.wrapping_sub(ran.start)..code.end.wrapping_sub(ran.start);
+    let binary = Binary::read(probe, ran)
+        .inspect_err(|error| debug!(%error, "reading Bun's binary"))
+        .ok();
     let section = |name: &str| {
-        section(probe, ran, name)
+        binary
+            .as_ref()?
+            .section(name)
             .inspect_err(|error| debug!(%error, name, "reading a section of Bun's binary"))
             .ok()
             .flatten()
@@ -300,7 +330,7 @@ fn interpreter(probe: &dyn Process, ran: &Mapping, build_id: &[u8]) -> Option<Ra
         return Some(relative(start.start..end.start));
     }
     let table = section("__DATA,__jsc_opcodes")?;
-    let len = (table.end - table.start) as usize;
+    let len = table.end.saturating_sub(table.start) as usize;
     let words = bytes_at(probe.memory(), "the table of opcodes", table.start, len)
         .inspect_err(|error| debug!(%error, "reading the table of Bun's opcodes"))
         .ok()?;
@@ -341,7 +371,7 @@ fn opcodes(starts: &[u64], code: &[Range<u64>]) -> Option<Range<u64>> {
         .map(|pair| pair[1] - pair[0])
         .max()
         .unwrap_or(0);
-    Some(first..(last + longest).min(mapping.end))
+    Some(first..last.saturating_add(longest).min(mapping.end))
 }
 
 /// How the sampler finds the async functions that wait for one a thread
@@ -420,12 +450,12 @@ impl JavaScriptCore {
     fn string(&self, memory: &dyn Memory, string: u64) -> Result<String, Error> {
         let layout = &self.layout.string;
         let what = "a JavaScriptCore string";
-        let length = u64::from(u32_at(memory, what, string + layout.length)?);
+        let length = u64::from(u32_at(memory, what, string.wrapping_add(layout.length))?);
         if length > MAX_STRING {
-            return Err(Error::Invalid(format!("a string of {length} characters")));
+            return Err(Error::Torn(format!("a string of {length} characters")));
         }
-        let chars = u64_at(memory, what, string + layout.chars)?;
-        let flags = u32_at(memory, what, string + layout.flags)?;
+        let chars = u64_at(memory, what, string.wrapping_add(layout.chars))?;
+        let flags = u32_at(memory, what, string.wrapping_add(layout.flags))?;
         if flags & layout.one_byte != 0 {
             let bytes = bytes_at(memory, what, chars, length as usize)?;
             return Ok(text::chars(bytes.iter().map(|&b| u32::from(b))));
@@ -446,8 +476,12 @@ impl JavaScriptCore {
         from: u64,
         [first, second]: [u64; 2],
     ) -> Result<String, Error> {
-        let holder = u64_at(memory, "a JavaScriptCore object", from + first)?;
-        match u64_at(memory, "a JavaScriptCore object", holder + second)? {
+        let holder = u64_at(memory, "a JavaScriptCore object", from.wrapping_add(first))?;
+        match u64_at(
+            memory,
+            "a JavaScriptCore object",
+            holder.wrapping_add(second),
+        )? {
             0 => Ok(String::new()),
             string => self.string(memory, string),
         }
@@ -455,29 +489,12 @@ impl JavaScriptCore {
 }
 
 impl Interpreter for JavaScriptCore {
-    fn runtime(&self) -> &'static str {
-        "bun"
+    fn found(&self) -> &Found {
+        &self.found
     }
 
-    fn version(&self) -> &str {
-        &self.layout.version
-    }
-
-    fn walk(&self) -> &Walk {
-        &self.walk
-    }
-
-    fn eval_loop(&self) -> &[Range<u64>] {
-        &self.eval_loop
-    }
-
-    fn frame(&self, bytes: &[u8]) -> WalkedFrame {
-        let word = |at: usize| {
-            bytes
-                .get(at..at + 8)
-                .map_or(0, |b| u64::from_ne_bytes(b.try_into().unwrap()))
-        };
-        let (code_block, header) = (word(0), word(FRAME_COPY as usize));
+    fn frame(&self, record: &Record) -> WalkedFrame {
+        let (code_block, header) = (record.word(0), record.word(FRAME_COPY as usize));
         if code_block == 0 || (header >> CELL_TYPE_SHIFT) as u8 != self.layout.code_block_type {
             return WalkedFrame::Native;
         }
@@ -492,12 +509,12 @@ impl Interpreter for JavaScriptCore {
         let layout = &self.layout;
         let header = u64_at(memory, "a CodeBlock", code_block)?;
         if (header >> CELL_TYPE_SHIFT) as u8 != layout.code_block_type {
-            return Err(Error::Invalid(format!("no CodeBlock at {code_block:#x}")));
+            return Err(Error::Torn(format!("no CodeBlock at {code_block:#x}")));
         }
         let executable = u64_at(
             memory,
             "a CodeBlock",
-            code_block + layout.code_block_executable,
+            code_block.wrapping_add(layout.code_block_executable),
         )?;
         let kind = (u64_at(memory, "an executable", executable)? >> CELL_TYPE_SHIFT) as u8;
         let kinds = &layout.kinds;
@@ -506,7 +523,7 @@ impl Interpreter for JavaScriptCore {
             _ if kind == kinds.program => "<global>".to_owned(),
             _ if kind == kinds.eval => "<eval>".to_owned(),
             _ if kind == kinds.module => "<module>".to_owned(),
-            _ => return Err(Error::Invalid(format!("no executable at {executable:#x}"))),
+            _ => return Err(Error::Torn(format!("no executable at {executable:#x}"))),
         };
         let file = self.string_at(memory, executable, layout.url)?;
         // Bun runs what it compiled the script to, whose lines are not the
@@ -586,10 +603,6 @@ mod tests {
     struct Anonymous(Vec<Mapping>);
 
     impl Process for Anonymous {
-        fn pid(&self) -> u32 {
-            1
-        }
-
         fn mappings(&self) -> &[Mapping] {
             &self.0
         }

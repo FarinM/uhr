@@ -11,17 +11,19 @@ use std::collections::HashMap;
 use std::iter::Peekable;
 use std::ops::Range;
 
-use super::super::process::{bytes_at, identity_of, symbols, u32_at, u64_at};
+use super::super::process::{
+    Binary, MAX_STRING, binaries, bytes_at, identity_of, missing, u32_at, u64_at,
+};
 use super::super::text;
 use super::super::{
-    Code, Copy, Error, Frames, Interpreter, Memory, Process, Runtime, States, Step, Thread, Walk,
-    WalkedFrame,
+    Code, Copy, Error, Found, Frames, Interpreter, Memory, Process, Record, Runtime, States, Step,
+    Thread, Walk, WalkedFrame,
 };
-use crate::recording::Mapping;
 
-/// The longest name or file read, and the longest line table, in bytes.
-const MAX_STRING: u64 = 4096;
+/// The longest line table read, in bytes, and the most a code object holds
+/// before its instructions.
 const MAX_LINE_TABLE: u64 = 1 << 20;
+const MAX_CODE_HEADER: u64 = 1024;
 
 /// The bit of `PyThreadState._status` that 3.12 and later set while the
 /// thread runs in that state and holds the GIL.
@@ -230,7 +232,12 @@ const DEBUG_OFFSETS_314: DebugOffsets = DebugOffsets {
 
 /// Reads the layout of 3.13 or later from its `_Py_DebugOffsets`, at
 /// `runtime`.
-fn debug_layout(memory: &dyn Memory, runtime: u64, minor: u8) -> Result<Layout, Error> {
+fn debug_layout(
+    name: &'static str,
+    memory: &dyn Memory,
+    runtime: u64,
+    minor: u8,
+) -> Result<Layout, Error> {
     let (positions, tag_bits) = match minor {
         13 => (&DEBUG_OFFSETS_313, 0),
         // Frames hold their code as a `_PyStackRef`, tagged in its low bits.
@@ -238,15 +245,15 @@ fn debug_layout(memory: &dyn Memory, runtime: u64, minor: u8) -> Result<Layout, 
     };
     let bytes = bytes_at(memory, "CPython's debug offsets", runtime, positions.size)?;
     if &bytes[..8] != b"xdebugpy" {
-        return Err(Error::Invalid(
+        return Err(Error::Unreadable(
             "CPython's debug offsets are not where its runtime starts".into(),
         ));
     }
     let field = |at: usize| u64::from_ne_bytes(bytes[at..at + 8].try_into().unwrap());
     if field(16) != 0 {
         return Err(Error::Unsupported {
-            runtime: "python",
-            version: format!("3.{minor} without the GIL"),
+            runtime: name,
+            build: format!("3.{minor} without the GIL"),
         });
     }
     let offset = |at: usize| u32::try_from(field(at)).unwrap_or(u32::MAX);
@@ -257,7 +264,7 @@ fn debug_layout(memory: &dyn Memory, runtime: u64, minor: u8) -> Result<Layout, 
         && field(positions.string_state) == STRING_STATE
         && field(positions.string_length) == STRING_LENGTH;
     if !same {
-        return Err(Error::Invalid(format!(
+        return Err(Error::Unreadable(format!(
             "CPython 3.{minor}'s debug offsets are not laid out as uhr expects"
         )));
     }
@@ -291,16 +298,14 @@ fn debug_layout(memory: &dyn Memory, runtime: u64, minor: u8) -> Result<Layout, 
         },
         ascii_data,
         // `PyCompactUnicodeObject` adds the length and pointer of its UTF-8.
-        compact_data: ascii_data + 16,
+        compact_data: ascii_data.saturating_add(16),
     })
 }
 
 struct CPython {
-    version: String,
+    found: Found,
     layout: Layout,
-    walk: Walk,
     code_type: u64,
-    eval_loop: Vec<Range<u64>>,
 }
 
 /// The CPython in `process`: in a library it maps, which can embed it in
@@ -309,42 +314,36 @@ pub(super) fn find(
     python: &dyn Runtime,
     process: &dyn Process,
 ) -> Result<Option<Box<dyn Interpreter>>, Error> {
-    let file_name = |m: &Mapping| m.path.rsplit('/').next().unwrap_or(&m.path).to_owned();
-    let mut files: Vec<&Mapping> = Vec::new();
-    for mapping in process.mappings() {
-        let name = file_name(mapping);
-        if python.is_binary(&name) && !files.iter().any(|m| m.path == mapping.path) {
-            files.push(mapping);
-        }
-    }
-    files.sort_by_key(|m| {
-        let name = file_name(m);
-        !(name.starts_with("libpython") || name == "Python")
-    });
-    for mapping in files {
-        let symbols = symbols(process, mapping, |name| {
+    let library = |name: &str| name.starts_with("libpython") || name == "Python";
+    let files = binaries(python, process, library);
+    for mapping in &files {
+        let symbols = Binary::read(process, mapping)?.symbols(|name| {
             matches!(
                 name,
                 "_PyRuntime" | "Py_Version" | "PyCode_Type" | "_PyEval_EvalFrameDefault"
             ) || name.starts_with("_TAIL_CALL_")
         })?;
         if symbols.contains_key("_PyRuntime") {
-            let cpython = CPython::new(process.memory(), &symbols)?;
+            let cpython = CPython::new(python.name(), process.memory(), &symbols)?;
             return Ok(Some(Box::new(cpython)));
         }
     }
-    Ok(None)
+    missing(python, &files, "_PyRuntime")
 }
 
 impl CPython {
-    fn new(memory: &dyn Memory, symbols: &HashMap<String, Range<u64>>) -> Result<Self, Error> {
+    fn new(
+        name: &'static str,
+        memory: &dyn Memory,
+        symbols: &HashMap<String, Range<u64>>,
+    ) -> Result<Self, Error> {
         let at = |name: &str| symbols.get(name).map(|range| range.start);
         let runtime = at("_PyRuntime").expect("found by its runtime");
         // 3.11 and later say their version here.
         let Some(version) = at("Py_Version") else {
             return Err(Error::Unsupported {
-                runtime: "python",
-                version: "before 3.11".into(),
+                runtime: name,
+                build: "before 3.11".into(),
             });
         };
         let hex = u64_at(memory, "CPython's version", version)?;
@@ -353,16 +352,16 @@ impl CPython {
         let layout = match (major, minor) {
             (3, 11) => python311(),
             (3, 12) => python312(),
-            (3, 13 | 14) => debug_layout(memory, runtime, minor)?,
+            (3, 13 | 14) => debug_layout(name, memory, runtime, minor)?,
             _ => {
                 return Err(Error::Unsupported {
-                    runtime: "python",
-                    version,
+                    runtime: name,
+                    build: version,
                 });
             }
         };
         let code_type = at("PyCode_Type")
-            .ok_or_else(|| Error::Invalid("CPython has no PyCode_Type symbol".into()))?;
+            .ok_or_else(|| Error::Unreadable("CPython has no PyCode_Type symbol".into()))?;
         // Builds that dispatch by tail calls run the program's bytecode in
         // a function per instruction, called from the eval loop.
         let mut eval_loop: Vec<Range<u64>> = symbols
@@ -375,11 +374,14 @@ impl CPython {
             .collect();
         eval_loop.sort_by_key(|range| range.start);
         Ok(Self {
-            version,
-            walk: walk(&layout, runtime),
+            found: Found {
+                runtime: name,
+                version,
+                walk: walk(&layout, runtime),
+                eval_loop,
+            },
             layout,
             code_type,
-            eval_loop,
         })
     }
 
@@ -390,12 +392,12 @@ impl CPython {
         what: &'static str,
         address: u64,
     ) -> Result<String, Error> {
-        let state = u32_at(memory, what, address + STRING_STATE)?;
-        let length = u64_at(memory, what, address + STRING_LENGTH)?;
+        let state = u32_at(memory, what, address.wrapping_add(STRING_STATE))?;
+        let length = u64_at(memory, what, address.wrapping_add(STRING_LENGTH))?;
         let (kind, compact, ascii) = ((state >> 2) & 7, (state >> 5) & 1, (state >> 6) & 1);
         let width = u64::from(kind);
         if compact == 0 || !matches!(width, 1 | 2 | 4) || length > MAX_STRING {
-            return Err(Error::Invalid(format!(
+            return Err(Error::Torn(format!(
                 "no string uhr can read at {address:#x}"
             )));
         }
@@ -406,7 +408,7 @@ impl CPython {
         let bytes = bytes_at(
             memory,
             what,
-            address + u64::from(data),
+            address.wrapping_add(u64::from(data)),
             (length * width) as usize,
         )?;
         let chars = bytes.chunks_exact(width as usize).map(|c| match c {
@@ -425,14 +427,14 @@ impl CPython {
 fn walk(layout: &Layout, runtime: u64) -> Walk {
     let frame = &layout.frame;
     let flag = match frame.entry {
-        Entry::Flag(at) => at + 1,
+        Entry::Flag(at) => at.saturating_add(1),
         Entry::Owner(_) => 0,
     };
     let end = [
-        frame.code + 8,
-        frame.previous + 8,
-        frame.instruction + 8,
-        frame.owner + 1,
+        frame.code.saturating_add(8),
+        frame.previous.saturating_add(8),
+        frame.instruction.saturating_add(8),
+        frame.owner.saturating_add(1),
         flag,
     ];
     Walk {
@@ -460,31 +462,14 @@ fn walk(layout: &Layout, runtime: u64) -> Walk {
 }
 
 impl Interpreter for CPython {
-    fn runtime(&self) -> &'static str {
-        "python"
+    fn found(&self) -> &Found {
+        &self.found
     }
 
-    fn version(&self) -> &str {
-        &self.version
-    }
-
-    fn walk(&self) -> &Walk {
-        &self.walk
-    }
-
-    fn eval_loop(&self) -> &[Range<u64>] {
-        &self.eval_loop
-    }
-
-    fn frame(&self, bytes: &[u8]) -> WalkedFrame {
+    fn frame(&self, record: &Record) -> WalkedFrame {
         let frame = &self.layout.frame;
-        let word = |at: u32| {
-            let at = at as usize;
-            bytes
-                .get(at..at + 8)
-                .map_or(0, |b| u64::from_ne_bytes(b.try_into().unwrap()))
-        };
-        let byte = |at: u32| bytes.get(at as usize).copied().unwrap_or(0);
+        let word = |at: u32| record.word(at as usize);
+        let byte = |at: u32| record.byte(at as usize);
         let entered = match frame.entry {
             // A local of the eval loop's call, on the native stack.
             Entry::Owner(first) if byte(frame.owner) >= first => {
@@ -502,19 +487,33 @@ impl Interpreter for CPython {
 
     fn code(&self, memory: &dyn Memory, address: u64) -> Result<Code, Error> {
         let code = &self.layout.code;
-        let field = |offset: u32| address + u64::from(offset);
-        if u64_at(memory, "a code object's type", address + OB_TYPE)? != self.code_type {
-            return Err(Error::Invalid(format!("no code object at {address:#x}")));
+        let field = |offset: u32| address.wrapping_add(u64::from(offset));
+        if u64_at(
+            memory,
+            "a code object's type",
+            address.wrapping_add(OB_TYPE),
+        )? != self.code_type
+        {
+            return Err(Error::Torn(format!("no code object at {address:#x}")));
         }
         let name = u64_at(memory, "a code object's name", field(code.qualname))?;
         let file = u64_at(memory, "a code object's file", field(code.filename))?;
         let first_line = u32_at(memory, "a code object's first line", field(code.first_line))?;
         let table = u64_at(memory, "a code object's line table", field(code.line_table))?;
-        let size = u64_at(memory, "a line table's size", table + BYTES_SIZE)?;
+        let size = u64_at(
+            memory,
+            "a line table's size",
+            table.wrapping_add(BYTES_SIZE),
+        )?;
         if size > MAX_LINE_TABLE {
-            return Err(Error::Invalid(format!("a line table of {size} bytes")));
+            return Err(Error::Torn(format!("a line table of {size} bytes")));
         }
-        let table = bytes_at(memory, "a line table", table + BYTES_DATA, size as usize)?;
+        let table = bytes_at(
+            memory,
+            "a line table",
+            table.wrapping_add(BYTES_DATA),
+            size as usize,
+        )?;
         Ok(Code {
             name: self.string(memory, "a code object's name", name)?,
             file: self.string(memory, "a code object's file", file)?,
@@ -533,14 +532,25 @@ impl Interpreter for CPython {
     /// kept that of the one before, so there its name and file tell it.
     fn identity(&self, memory: &dyn Memory, address: u64) -> Result<Option<u64>, Error> {
         let code = &self.layout.code;
-        let len = u64::from(code.instructions).saturating_sub(OB_TYPE);
-        let header = bytes_at(memory, "a code object", address + OB_TYPE, len as usize)?;
+        let len = u64::from(code.instructions)
+            .saturating_sub(OB_TYPE)
+            .min(MAX_CODE_HEADER);
+        let header = bytes_at(
+            memory,
+            "a code object",
+            address.wrapping_add(OB_TYPE),
+            len as usize,
+        )?;
         if code.numbered {
             return Ok(Some(identity_of(header)));
         }
+        // 0, at which no string is, for one the header does not reach.
         let pointer = |offset: u32| {
-            let at = (u64::from(offset) - OB_TYPE) as usize;
-            u64::from_ne_bytes(header[at..at + 8].try_into().expect("eight bytes"))
+            let at = u64::from(offset).wrapping_sub(OB_TYPE) as usize;
+            let word = at.checked_add(8).and_then(|end| header.get(at..end));
+            word.map_or(0, |word| {
+                u64::from_ne_bytes(word.try_into().expect("eight bytes"))
+            })
         };
         let name = self.string(memory, "a code object's name", pointer(code.qualname))?;
         let file = self.string(memory, "a code object's file", pointer(code.filename))?;
@@ -573,7 +583,7 @@ fn lines(table: &[u8], start: u64, first_line: u32) -> Vec<(Range<u64>, u32)> {
     let mut bytes = table.iter().copied().peekable();
     while let Some(first) = bytes.next() {
         let kind = (first >> 3) & 15;
-        let end = at + 2 * (u64::from(first & 7) + 1);
+        let end = at.wrapping_add(2 * (u64::from(first & 7) + 1));
         let delta = match kind {
             // No line.
             15 => None,
@@ -641,11 +651,14 @@ mod tests {
     #[test]
     fn keeps_names_with_no_characters_apart() {
         let python = CPython {
-            version: "3.12.3".into(),
-            walk: walk(&python312(), 0),
+            found: Found {
+                runtime: "python",
+                version: "3.12.3".into(),
+                walk: walk(&python312(), 0),
+                eval_loop: Vec::new(),
+            },
             layout: python312(),
             code_type: 0,
-            eval_loop: Vec::new(),
         };
         // A compact string of 2-byte characters at 0x1000, as 3.12 keeps
         // `mod-\xff\\.py` decoded with surrogateescape.

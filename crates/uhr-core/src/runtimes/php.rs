@@ -4,15 +4,16 @@
 //!
 //! The offsets are those of PHP 8.3's headers, which it does not publish.
 
-use std::ops::Range;
+use samply_symbols::object::Architecture;
 
-use super::process::{bytes_at, symbols, u32_at, u64_at};
+use super::process::{
+    Binary, binaries, bytes_at, file_name, missing, string_bytes, u32_at, u64_at,
+};
 use super::text;
 use super::{
-    Code, Copy, Error, Frames, Interpreter, Memory, Process, Read, Runtime, Step, Thread, Walk,
-    WalkedFrame,
+    Code, Copy, Error, Found, Frames, Interpreter, Memory, Process, Read, Record, Runtime, Step,
+    Thread, Walk, WalkedFrame,
 };
-use crate::recording::Mapping;
 
 pub(super) struct Php;
 
@@ -31,9 +32,7 @@ impl Runtime for Php {
     }
 }
 
-/// The longest name or file read, and the most instructions of one
-/// function.
-const MAX_STRING: u64 = 4096;
+/// The most instructions read of one function.
 const MAX_OPS: u64 = 1 << 20;
 
 /// In `zend_executor_globals`, the innermost frame.
@@ -71,35 +70,33 @@ const STRING_LENGTH: u64 = 16;
 const STRING_CHARS: u64 = 24;
 
 struct ZendEngine {
-    version: String,
-    walk: Walk,
-    eval_loop: Vec<Range<u64>>,
+    found: Found,
 }
 
 fn find(php: &dyn Runtime, process: &dyn Process) -> Result<Option<Box<dyn Interpreter>>, Error> {
-    let file_name = |m: &Mapping| m.path.rsplit('/').next().unwrap_or(&m.path).to_owned();
-    let mut files: Vec<&Mapping> = Vec::new();
-    for mapping in process.mappings() {
-        if php.is_binary(&file_name(mapping)) && !files.iter().any(|m| m.path == mapping.path) {
-            files.push(mapping);
-        }
-    }
-    for mapping in files {
-        let symbols = symbols(process, mapping, |name| {
-            matches!(name, "executor_globals" | "execute_ex" | "php_version_id")
-        })?;
+    let files = binaries(php, process, |_| false);
+    for mapping in &files {
+        let binary = Binary::read(process, mapping)?;
+        let symbols = binary
+            .symbols(|name| matches!(name, "executor_globals" | "execute_ex" | "php_version_id"))?;
         let Some(globals) = symbols.get("executor_globals") else {
             continue;
         };
+        let architecture = binary.architecture()?;
         let version = symbols
             .get("php_version_id")
-            .and_then(|id| version(process.memory(), id.start))
-            .or_else(|| file_name(mapping).strip_prefix("php").map(str::to_owned))
-            .unwrap_or_default();
+            .and_then(|id| version(process.memory(), architecture, id.start))
+            .or_else(|| named_version(file_name(mapping)).map(str::to_owned))
+            .ok_or_else(|| {
+                Error::Unreadable(format!(
+                    "uhr can't tell which version of PHP {} is",
+                    mapping.path
+                ))
+            })?;
         if !version.starts_with("8.3") {
             return Err(Error::Unsupported {
-                runtime: "php",
-                version,
+                runtime: php.name(),
+                build: version,
             });
         }
         let walk = Walk {
@@ -123,75 +120,104 @@ fn find(php: &dyn Runtime, process: &dyn Process) -> Result<Option<Box<dyn Inter
             awaits: None,
         };
         return Ok(Some(Box::new(ZendEngine {
-            version,
-            walk,
-            eval_loop: symbols.get("execute_ex").cloned().into_iter().collect(),
+            found: Found {
+                runtime: php.name(),
+                version,
+                walk,
+                eval_loop: symbols.get("execute_ex").cloned().into_iter().collect(),
+            },
         })));
     }
-    Ok(None)
+    missing(php, &files, "executor_globals")
 }
 
-/// The version `php_version_id` returns, as x86-64 code: an optional
-/// `endbr64`, then `mov eax, <id>` and `ret`, with the id as in 80306 for
-/// 8.3.6.
-fn version(memory: &dyn Memory, function: u64) -> Option<String> {
-    let code = bytes_at(memory, "php_version_id", function, 10).ok()?;
-    let code = code
-        .strip_prefix(&[0xf3, 0x0f, 0x1e, 0xfa])
-        .unwrap_or(&code);
-    let (&[0xb8], rest) = code.split_at(1) else {
-        return None;
+/// The version a file of PHP has in its name, as `8.3` in `php8.3`: all
+/// that says it where the code of `php_version_id` is not as uhr reads it.
+fn named_version(file: &str) -> Option<&str> {
+    let version = file.strip_prefix("php")?;
+    version
+        .starts_with(|c: char| c.is_ascii_digit())
+        .then_some(version)
+}
+
+/// The version `php_version_id` returns, from its code, which only returns
+/// the id, as in 80306 for 8.3.6. PHP keeps the number nowhere else.
+fn version(memory: &dyn Memory, architecture: Architecture, function: u64) -> Option<String> {
+    let code = bytes_at(memory, "php_version_id", function, 24).ok()?;
+    let id = match architecture {
+        // An optional `endbr64`, then `mov eax, <id>` and `ret`, in a frame
+        // of its own where built without optimization: after `push rbp`
+        // and `mov rbp, rsp`, and with `pop rbp` before the `ret`.
+        Architecture::X86_64 => {
+            let code = code
+                .strip_prefix(&[0xf3, 0x0f, 0x1e, 0xfa])
+                .unwrap_or(&code);
+            let code = code.strip_prefix(&[0x55, 0x48, 0x89, 0xe5]).unwrap_or(code);
+            let (id, rest) = code.strip_prefix(&[0xb8])?.split_first_chunk()?;
+            let rest = rest.strip_prefix(&[0x5d]).unwrap_or(rest);
+            (rest.first() == Some(&0xc3)).then_some(u32::from_le_bytes(*id))?
+        }
+        // An optional `bti c`, then `mov w0, <low half>`, `movk w0,
+        // <high half>, lsl 16` for an id of more than 16 bits, and `ret`.
+        // Where even a function that calls none signs its return address,
+        // `paciasp` or `pacibsp` comes first, and it returns with `autiasp`
+        // or `autibsp` and `ret`, or with `retaa` or `retab`.
+        Architecture::Aarch64 => {
+            let mut words = code
+                .as_chunks()
+                .0
+                .iter()
+                .map(|&word| u32::from_le_bytes(word))
+                .peekable();
+            words.next_if(|word| matches!(word, 0xd503_245f | 0xd503_233f | 0xd503_237f));
+            let half = |word: u32, to_w0: u32| {
+                (word & 0xffe0_001f == to_w0).then_some((word >> 5) & 0xffff)
+            };
+            let low = half(words.next()?, 0x5280_0000)?;
+            let high = words.next_if(|&word| half(word, 0x72a0_0000).is_some());
+            let high = high.and_then(|word| half(word, 0x72a0_0000)).unwrap_or(0);
+            words.next_if(|word| matches!(word, 0xd503_23bf | 0xd503_23ff));
+            let returns = matches!(words.next()?, 0xd65f_03c0 | 0xd65f_0bff | 0xd65f_0fff);
+            returns.then_some(high << 16 | low)?
+        }
+        _ => return None,
     };
-    let id = u32::from_le_bytes(rest.get(..4)?.try_into().ok()?);
-    (rest.get(4) == Some(&0xc3)).then(|| format!("{}.{}.{}", id / 10000, id / 100 % 100, id % 100))
+    Some(format!("{}.{}.{}", id / 10000, id / 100 % 100, id % 100))
 }
 
 impl ZendEngine {
     fn string(&self, memory: &dyn Memory, string: u64) -> Result<String, Error> {
-        let length = u64_at(memory, "a PHP string's length", string + STRING_LENGTH)?;
-        if length > MAX_STRING {
-            return Err(Error::Invalid(format!("a PHP string of {length} bytes")));
-        }
-        let bytes = bytes_at(
+        let length = u64_at(
+            memory,
+            "a PHP string's length",
+            string.wrapping_add(STRING_LENGTH),
+        )?;
+        let bytes = string_bytes(
             memory,
             "a PHP string",
-            string + STRING_CHARS,
-            length as usize,
+            string.wrapping_add(STRING_CHARS),
+            length,
         )?;
         Ok(text::utf8(&bytes))
     }
 }
 
 impl Interpreter for ZendEngine {
-    fn runtime(&self) -> &'static str {
-        "php"
-    }
-
-    fn version(&self) -> &str {
-        &self.version
-    }
-
-    fn walk(&self) -> &Walk {
-        &self.walk
-    }
-
-    fn eval_loop(&self) -> &[Range<u64>] {
-        &self.eval_loop
+    fn found(&self) -> &Found {
+        &self.found
     }
 
     fn saves_instruction_on_calls(&self) -> bool {
         true
     }
 
-    fn frame(&self, bytes: &[u8]) -> WalkedFrame {
-        let word = |at: usize| {
-            bytes
-                .get(at..at + 8)
-                .map_or(0, |b| u64::from_ne_bytes(b.try_into().unwrap()))
-        };
-        let (opline, function) = (word(FRAME_OPLINE), word(FRAME_FUNCTION as usize));
-        let call_info = word(FRAME_CALL_INFO) as u32;
-        let kind = word(FRAME_COPY as usize) & 0xff;
+    fn frame(&self, record: &Record) -> WalkedFrame {
+        let (opline, function) = (
+            record.word(FRAME_OPLINE),
+            record.word(FRAME_FUNCTION as usize),
+        );
+        let call_info = record.word(FRAME_CALL_INFO) as u32;
+        let kind = record.word(FRAME_COPY as usize) & 0xff;
         // A function of C runs as the native code it is.
         if function == 0 || kind == INTERNAL_FUNCTION {
             return WalkedFrame::Native;
@@ -204,7 +230,7 @@ impl Interpreter for ZendEngine {
     }
 
     fn code(&self, memory: &dyn Memory, function: u64) -> Result<Code, Error> {
-        let field = |offset: u64| u64_at(memory, "a PHP function", function + offset);
+        let field = |offset: u64| u64_at(memory, "a PHP function", function.wrapping_add(offset));
         let name = match field(FUNCTION_NAME)? {
             // A file's own code.
             0 => "{main}".to_owned(),
@@ -213,13 +239,21 @@ impl Interpreter for ZendEngine {
         let name = match field(FUNCTION_SCOPE)? {
             0 => name,
             class => {
-                let class = u64_at(memory, "a PHP class", class + CLASS_NAME)?;
+                let class = u64_at(memory, "a PHP class", class.wrapping_add(CLASS_NAME))?;
                 format!("{}::{name}", self.string(memory, class)?)
             }
         };
         let file = self.string(memory, field(FUNCTION_FILE)?)?;
-        let first_line = u32_at(memory, "a PHP function", function + FUNCTION_FIRST_LINE)?;
-        let ops = u64::from(u32_at(memory, "a PHP function", function + FUNCTION_OPS)?);
+        let first_line = u32_at(
+            memory,
+            "a PHP function",
+            function.wrapping_add(FUNCTION_FIRST_LINE),
+        )?;
+        let ops = u64::from(u32_at(
+            memory,
+            "a PHP function",
+            function.wrapping_add(FUNCTION_OPS),
+        )?);
         let mut lines = Vec::new();
         if ops <= MAX_OPS {
             let opcodes = field(FUNCTION_OPCODES)?;
@@ -232,8 +266,8 @@ impl Interpreter for ZendEngine {
             let ops = code.as_chunks::<{ OP_SIZE as usize }>().0;
             for (i, op) in ops.iter().enumerate() {
                 let line = u32::from_ne_bytes(op[OP_LINE..OP_LINE + 4].try_into().unwrap());
-                let at = opcodes + OP_SIZE * i as u64;
-                lines.push((at..at + OP_SIZE, line));
+                let at = opcodes.wrapping_add(OP_SIZE * i as u64);
+                lines.push((at..at.wrapping_add(OP_SIZE), line));
             }
         }
         Ok(Code {
@@ -264,11 +298,54 @@ mod tests {
 
     #[test]
     fn reads_the_version_its_function_returns() {
-        let with_branch_target = Bytes(vec![
-            0xf3, 0x0f, 0x1e, 0xfa, 0xb8, 0xb2, 0x39, 0x01, 0x00, 0xc3,
-        ]);
-        assert_eq!(version(&with_branch_target, 0).as_deref(), Some("8.3.6"));
-        let other = Bytes(vec![0x55, 0x48, 0x89, 0xe5, 0xb8, 0, 0, 0, 0, 0xc3]);
-        assert_eq!(version(&other, 0), None);
+        let padded = |code: &[u8]| {
+            let mut code = code.to_vec();
+            code.resize(24, 0x90);
+            Bytes(code)
+        };
+        let x86 = |code: &[u8]| version(&padded(code), Architecture::X86_64, 0);
+        let with_branch_target = [0xf3, 0x0f, 0x1e, 0xfa, 0xb8, 0xb2, 0x39, 0x01, 0x00, 0xc3];
+        assert_eq!(x86(&with_branch_target).as_deref(), Some("8.3.6"));
+        let in_a_frame = [
+            0x55, 0x48, 0x89, 0xe5, 0xb8, 0xb2, 0x39, 0x01, 0x00, 0x5d, 0xc3,
+        ];
+        assert_eq!(x86(&in_a_frame).as_deref(), Some("8.3.6"));
+        // Code that does more than return a number.
+        assert_eq!(x86(&[0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x10]), None);
+
+        let arm = |words: &[u32]| {
+            let code: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+            version(&padded(&code), Architecture::Aarch64, 0)
+        };
+        let (low, high, ret) = (0x5287_3640, 0x72a0_0020, 0xd65f_03c0);
+        assert_eq!(arm(&[low, high, ret]).as_deref(), Some("8.3.6"));
+        assert_eq!(
+            arm(&[0xd503_245f, low, high, ret]).as_deref(),
+            Some("8.3.6")
+        );
+        // Each way a function that signs its return address returns.
+        let (sign, check, ret_checked) = (0xd503_233f, 0xd503_23bf, 0xd65f_0bff);
+        assert_eq!(
+            arm(&[sign, low, high, check, ret]).as_deref(),
+            Some("8.3.6")
+        );
+        assert_eq!(
+            arm(&[sign, low, high, ret_checked]).as_deref(),
+            Some("8.3.6")
+        );
+        // The low half alone is 14770.
+        assert_eq!(arm(&[low, ret]).as_deref(), Some("1.47.70"));
+        assert_eq!(arm(&[low, high, 0x9100_0000]), None);
+        // The same bytes are no such code for another kind of machine.
+        let riscv = version(&padded(&with_branch_target), Architecture::Riscv64, 0);
+        assert_eq!(riscv, None);
+    }
+
+    #[test]
+    fn takes_the_version_a_file_is_named_with() {
+        assert_eq!(named_version("php8.3"), Some("8.3"));
+        assert_eq!(named_version("php"), None);
+        assert_eq!(named_version("php-cgi"), None);
+        assert_eq!(named_version("libphp8.3.so"), None);
     }
 }

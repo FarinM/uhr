@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use tracing::debug;
 
 use super::walker::Status;
-use super::{Code, Frames, Interpreter, Memory, WalkedFrame};
+use super::{Code, Frames, Interpreter, Memory, Records, WalkedFrame};
 use crate::recording::{
     Frame, Interner, Interpreted, InterpretedCode, InterpreterCoverage, Origin,
 };
@@ -34,12 +34,8 @@ pub struct Walk<'a> {
     /// How the walk went. `None` where there was none, as before uhr found
     /// the interpreter.
     pub status: Option<Status>,
-    /// Each frame's record, of `record_bytes`: its address, its copy, then
-    /// its reads. The last `awaited` are of functions that waited for the
-    /// outermost of the program's frames, on no stack.
-    pub records: &'a [u8],
-    pub record_bytes: usize,
-    pub awaited: usize,
+    /// The frames it found.
+    pub records: Records<'a>,
     /// The code at an address, read from the process's memory. `None` where
     /// it could not be read.
     pub code: &'a dyn Fn(u64) -> Option<&'a Code>,
@@ -58,23 +54,12 @@ pub struct Interpreters {
     /// Rows of `code`, by program and address: one for each code read
     /// there, as a process can free code and put other code at its address.
     rows: HashMap<(Program, u64), Vec<u32>>,
-    walks: BTreeMap<(&'static str, String), Walks>,
+    walks: Walks,
 }
 
-/// How the frames of one runtime and version were read.
-#[derive(Debug, Default)]
-struct Walks {
-    processes: BTreeSet<u32>,
-    samples: u64,
-    before_found: u64,
-    no_thread: u64,
-    unsearched: u64,
-    failed: u64,
-    cut: u64,
-    frames: u64,
-    unread_frames: u64,
-    unmatched: u64,
-}
+/// How the walks of each runtime and version went, and the processes that
+/// ran it, which the coverage only counts.
+type Walks = BTreeMap<(&'static str, String), (BTreeSet<u32>, InterpreterCoverage)>;
 
 impl Interpreters {
     /// Puts the frames `walk` found into `stack`, leaf first, whose native
@@ -87,188 +72,229 @@ impl Interpreters {
         ends: &[Option<u64>],
         walk: &Walk,
     ) {
-        let program = walk.program;
-        let mut counts = Walks {
-            samples: 1,
-            ..Walks::default()
-        };
+        let counts = counts(&mut self.walks, walk.program, walk.of);
+        counts.samples += 1;
         match walk.status {
-            None => counts.before_found = 1,
-            Some(Status::NoThread) => counts.no_thread = 1,
-            Some(Status::Unsearched) => counts.unsearched = 1,
-            Some(Status::Failed) => counts.failed = 1,
-            Some(Status::Cut) => counts.cut = 1,
+            None => counts.before_found += 1,
+            Some(Status::NoThread) => counts.no_thread += 1,
+            Some(Status::Unsearched) => counts.unsearched += 1,
+            Some(Status::Failed) => counts.failed += 1,
+            Some(Status::Cut) => counts.cut += 1,
             Some(Status::Done) => {}
         }
-        let walked = walk.records.len() / walk.record_bytes.max(1);
-        if let (Some(interpreter), true) = (walk.walked, walked > 0) {
-            // The last are of functions that waited, on no stack.
-            let on_stack = walked.saturating_sub(walk.awaited);
-            let records = walk
-                .records
-                .chunks_exact(walk.record_bytes)
-                .enumerate()
-                .map(|(at, record)| {
-                    let (address, frame) = record.split_at(8);
-                    let address = u64::from_ne_bytes(address.try_into().expect("eight bytes"));
-                    let frame = match interpreter.waiting(frame) {
-                        _ if at < on_stack => interpreter.frame(frame),
-                        Some(code) => WalkedFrame::Code {
-                            code,
-                            instruction: 0,
-                            entered: false,
-                        },
-                        None => WalkedFrame::Native,
-                    };
-                    (address, frame)
-                });
-            let runs = |frame: &Frame| {
-                let address = frame
-                    .address
-                    .saturating_sub(u64::from(frame.return_address));
-                let ranges = interpreter.eval_loop();
-                let after = ranges.partition_point(|range| range.start <= address);
-                frame.origin == Origin::Binary
-                    && after
-                        .checked_sub(1)
-                        .is_some_and(|i| ranges[i].contains(&address))
-            };
-            let mut interpreted = |code: u64, instruction: u64, counts: &mut Walks| {
-                let read = (walk.code)(code);
-                let row = self.row(program, interpreter, code, read);
-                let frame = Frame {
-                    origin: Origin::Interpreted,
-                    address: instruction,
-                    mapping: None,
-                    file_offset: None,
-                    return_address: false,
-                    interpreted: Some(Interpreted {
-                        code: row,
-                        line: read.and_then(|code| code.line(instruction)),
-                    }),
-                };
-                counts.frames += 1;
-                counts.unread_frames += u64::from(read.is_none());
-                (frames.intern(frame), read.is_some())
-            };
-            // Where the innermost frame of the program holds only where it
-            // last called, its instruction is not known. On the native
-            // stack, other code above it may have been called without it
-            // saving where it is.
-            let mut innermost = interpreter.saves_instruction_on_calls();
-            if interpreter.walk().frames == Frames::Native {
-                let mut placed = HashMap::new();
-                let mut awaiting = Vec::new();
-                for (at, (address, frame)) in records.enumerate() {
-                    let WalkedFrame::Code {
-                        code, instruction, ..
-                    } = frame
-                    else {
-                        continue;
-                    };
-                    let instruction = if innermost { 0 } else { instruction };
-                    innermost = false;
-                    let (id, read) = interpreted(code, instruction, &mut counts);
-                    // A frame whose code can't be read may be no frame of
-                    // the runtime's at all.
-                    if read && at < on_stack {
-                        placed.insert(address, id);
-                    } else if read {
-                        awaiting.push(id);
-                    }
-                }
-                // Code the runtime compiled is in no file.
-                let native: Vec<Native> = stack
-                    .iter()
-                    .zip(ends)
-                    .map(|(id, end)| {
-                        let frame = &frames[*id as usize];
-                        Native {
-                            id: *id,
-                            eval: frame.origin == Origin::Unresolved || runs(frame),
-                            end: *end,
-                        }
-                    })
-                    .collect();
-                *stack = place_native(&native, &placed, &awaiting);
-            } else {
-                let mut groups = vec![Group::default()];
-                for (address, frame) in records {
-                    // A call the runtime made from a frame saved where it
-                    // was.
-                    let saved = !std::mem::take(&mut innermost);
-                    let entry = match frame {
-                        WalkedFrame::Code {
-                            code,
-                            instruction,
-                            entered,
-                        } => {
-                            let instruction = if saved { instruction } else { 0 };
-                            let (id, _) = interpreted(code, instruction, &mut counts);
-                            groups.last_mut().expect("never empty").frames.push(id);
-                            entered.then_some(None)
-                        }
-                        WalkedFrame::Entry { native } => Some(native.then_some(address)),
-                        WalkedFrame::Native => None,
-                    };
-                    if let Some(entry) = entry {
-                        groups.last_mut().expect("never empty").entry = entry;
-                        groups.push(Group::default());
-                    }
-                }
-                let native: Vec<Native> = stack
-                    .iter()
-                    .zip(ends)
-                    .map(|(id, end)| Native {
-                        id: *id,
-                        eval: runs(&frames[*id as usize]),
-                        end: *end,
-                    })
-                    .collect();
-                let user = stack
-                    .iter()
-                    .position(|id| frames[*id as usize].origin != Origin::Kernel)
-                    .unwrap_or(stack.len());
-                // A frame-pointer walk that runs into code without frames ends
-                // at an address in no mapping.
-                let lost_outer = walk.cut_short
-                    || stack.last().is_some_and(|id| {
-                        let frame = &frames[*id as usize];
-                        frame.origin == Origin::Unresolved && frame.mapping.is_none()
-                    });
-                let from_inner = lost_outer || walk.status == Some(Status::Cut);
-                let (merged, unmatched) =
-                    place(&native, user, groups, from_inner, walk.frame_pointers);
-                counts.unmatched = u64::from(unmatched);
-                *stack = merged;
-            }
-        }
-        let walks = self
-            .walks
-            .entry((walk.of.runtime(), walk.of.version().to_owned()))
-            .or_default();
-        walks.processes.insert(program.pid);
-        walks.samples += counts.samples;
-        walks.before_found += counts.before_found;
-        walks.no_thread += counts.no_thread;
-        walks.unsearched += counts.unsearched;
-        walks.failed += counts.failed;
-        walks.cut += counts.cut;
-        walks.frames += counts.frames;
-        walks.unread_frames += counts.unread_frames;
-        walks.unmatched += counts.unmatched;
+        let Some(interpreter) = walk.walked.filter(|_| !walk.records.is_empty()) else {
+            return;
+        };
+        let mut placing = Placing {
+            code: &mut self.code,
+            rows: &mut self.rows,
+            counts,
+            frames,
+            walk,
+            interpreter,
+        };
+        *stack = match interpreter.walk().frames {
+            Frames::Native => placing.on_the_native_stack(stack, ends),
+            Frames::Memory { .. } => placing.in_memory(stack, ends),
+        };
     }
 
-    /// The row of `code` for the code `read` at `address` in `program`,
-    /// or for code that could not be read there.
-    fn row(
-        &mut self,
-        program: Program,
-        interpreter: &dyn Interpreter,
-        address: u64,
-        read: Option<&Code>,
-    ) -> u32 {
-        let table = &mut self.code;
+    /// Counts `samples` of `program` taken before uhr found its interpreter,
+    /// `of`, which have none of its frames.
+    pub fn add_before_found(&mut self, program: Program, of: &dyn Interpreter, samples: u64) {
+        if samples == 0 {
+            return;
+        }
+        let counts = counts(&mut self.walks, program, of);
+        counts.samples += samples;
+        counts.before_found += samples;
+    }
+
+    /// How the walks of each runtime and version went, for a stream's
+    /// coverage.
+    pub fn coverage(&self) -> Vec<InterpreterCoverage> {
+        self.walks
+            .values()
+            .map(|(processes, counts)| InterpreterCoverage {
+                processes: processes.len() as u64,
+                ..counts.clone()
+            })
+            .collect()
+    }
+}
+
+/// The counts of the runtime and version of `of`, which `program` ran.
+fn counts<'a>(
+    walks: &'a mut Walks,
+    program: Program,
+    of: &dyn Interpreter,
+) -> &'a mut InterpreterCoverage {
+    let (processes, counts) = walks
+        .entry((of.runtime(), of.version().to_owned()))
+        .or_insert_with(|| {
+            let counts = InterpreterCoverage {
+                runtime: of.runtime().to_owned(),
+                version: of.version().to_owned(),
+                ..InterpreterCoverage::default()
+            };
+            (BTreeSet::new(), counts)
+        });
+    processes.insert(program.pid);
+    counts
+}
+
+/// The frames of one walk on their way into its sample's stack.
+struct Placing<'a, 'w> {
+    /// The recording's `interpreted_code`, and its rows by program and
+    /// address.
+    code: &'a mut Vec<InterpretedCode>,
+    rows: &'a mut HashMap<(Program, u64), Vec<u32>>,
+    counts: &'a mut InterpreterCoverage,
+    frames: &'a mut Interner<Frame>,
+    walk: &'a Walk<'w>,
+    interpreter: &'w dyn Interpreter,
+}
+
+impl Placing<'_, '_> {
+    /// For a runtime that keeps its frames on the native stack: each takes
+    /// the place of the native frame it is.
+    fn on_the_native_stack(&mut self, stack: &[u32], ends: &[Option<u64>]) -> Vec<u32> {
+        // The innermost frame of the program may hold only where it last
+        // called, and other code above it may have been called without it
+        // saving where it is.
+        let mut innermost = self.interpreter.saves_instruction_on_calls();
+        let mut placed = HashMap::new();
+        let mut awaiting = Vec::new();
+        for record in self.walk.records.iter() {
+            let WalkedFrame::Code {
+                code, instruction, ..
+            } = record.frame(self.interpreter)
+            else {
+                continue;
+            };
+            let instruction = if innermost { 0 } else { instruction };
+            innermost = false;
+            let (id, read) = self.interpreted(code, instruction);
+            // A frame whose code can't be read may be no frame of the
+            // runtime's at all.
+            if read && !record.awaited {
+                placed.insert(record.address, id);
+            } else if read {
+                awaiting.push(id);
+            }
+        }
+        // Code the runtime compiled is in no file.
+        let native: Vec<Native> = stack
+            .iter()
+            .zip(ends)
+            .map(|(id, end)| {
+                let frame = &self.frames[*id as usize];
+                Native {
+                    id: *id,
+                    eval: frame.origin == Origin::Unresolved || self.runs(frame),
+                    end: *end,
+                }
+            })
+            .collect();
+        place_native(&native, &placed, &awaiting)
+    }
+
+    /// For a runtime that keeps its frames in its memory: those of each
+    /// call native code made into the interpreter go just above that call.
+    fn in_memory(&mut self, stack: &[u32], ends: &[Option<u64>]) -> Vec<u32> {
+        // Where the innermost frame of the program holds only where it
+        // last called, its instruction is not known.
+        let mut innermost = self.interpreter.saves_instruction_on_calls();
+        let mut groups = vec![Group::default()];
+        for record in self.walk.records.iter() {
+            // A call the runtime made from a frame saved where it was.
+            let saved = !std::mem::take(&mut innermost);
+            let entry = match record.frame(self.interpreter) {
+                WalkedFrame::Code {
+                    code,
+                    instruction,
+                    entered,
+                } => {
+                    let instruction = if saved { instruction } else { 0 };
+                    let (id, _) = self.interpreted(code, instruction);
+                    groups.last_mut().expect("never empty").frames.push(id);
+                    entered.then_some(None)
+                }
+                WalkedFrame::Entry { native } => Some(native.then_some(record.address)),
+                WalkedFrame::Native => None,
+            };
+            if let Some(entry) = entry {
+                groups.last_mut().expect("never empty").entry = entry;
+                groups.push(Group::default());
+            }
+        }
+        let native: Vec<Native> = stack
+            .iter()
+            .zip(ends)
+            .map(|(id, end)| Native {
+                id: *id,
+                eval: self.runs(&self.frames[*id as usize]),
+                end: *end,
+            })
+            .collect();
+        let user = stack
+            .iter()
+            .position(|id| self.frames[*id as usize].origin != Origin::Kernel)
+            .unwrap_or(stack.len());
+        // A frame-pointer walk that runs into code without frames ends at
+        // an address in no mapping.
+        let lost_outer = self.walk.cut_short
+            || stack.last().is_some_and(|id| {
+                let frame = &self.frames[*id as usize];
+                frame.origin == Origin::Unresolved && frame.mapping.is_none()
+            });
+        let matching = Matching {
+            from_inner: lost_outer || self.walk.status == Some(Status::Cut),
+            frame_pointers: self.walk.frame_pointers,
+        };
+        let placed = place(&native, user, groups, matching);
+        self.counts.unmatched += u64::from(placed.unmatched);
+        placed.stack
+    }
+
+    /// Whether a native frame runs the interpreter's eval loop.
+    fn runs(&self, frame: &Frame) -> bool {
+        let address = frame
+            .address
+            .saturating_sub(u64::from(frame.return_address));
+        let ranges = self.interpreter.eval_loop();
+        let after = ranges.partition_point(|range| range.start <= address);
+        frame.origin == Origin::Binary
+            && after
+                .checked_sub(1)
+                .is_some_and(|i| ranges[i].contains(&address))
+    }
+
+    /// The frame of the program's code at `code` that runs `instruction`,
+    /// and whether uhr read that code.
+    fn interpreted(&mut self, code: u64, instruction: u64) -> (u32, bool) {
+        let read = (self.walk.code)(code);
+        let frame = Frame {
+            origin: Origin::Interpreted,
+            address: instruction,
+            mapping: None,
+            file_offset: None,
+            return_address: false,
+            interpreted: Some(Interpreted {
+                code: self.row(code, read),
+                line: read.and_then(|code| code.line(instruction)),
+            }),
+        };
+        self.counts.frames += 1;
+        self.counts.unread_frames += u64::from(read.is_none());
+        (self.frames.intern(frame), read.is_some())
+    }
+
+    /// The row of `interpreted_code` for the code `read` at `address`, or
+    /// for code that could not be read there.
+    fn row(&mut self, address: u64, read: Option<&Code>) -> u32 {
+        let program = self.walk.program;
+        let table = &mut *self.code;
         let rows = self.rows.entry((program, address)).or_default();
         let is_read = |row: &InterpretedCode| match read {
             Some(code) => {
@@ -284,7 +310,7 @@ impl Interpreters {
         }
         table.push(InterpretedCode {
             pid: program.pid,
-            runtime: interpreter.runtime().to_owned(),
+            runtime: self.interpreter.runtime().to_owned(),
             address,
             name: read.map(|code| code.name.clone()),
             file: read.map(|code| code.file.clone()),
@@ -295,65 +321,16 @@ impl Interpreters {
         rows.push(row);
         row
     }
-
-    /// Counts `samples` of `program` taken before uhr found its interpreter,
-    /// `of`, which have none of its frames.
-    pub fn add_before_found(&mut self, program: Program, of: &dyn Interpreter, samples: u64) {
-        if samples == 0 {
-            return;
-        }
-        let walks = self
-            .walks
-            .entry((of.runtime(), of.version().to_owned()))
-            .or_default();
-        walks.processes.insert(program.pid);
-        walks.samples += samples;
-        walks.before_found += samples;
-    }
-
-    /// How the walks of each runtime and version went, for a stream's
-    /// coverage.
-    pub fn coverage(&self) -> Vec<InterpreterCoverage> {
-        self.walks
-            .iter()
-            .map(|((runtime, version), walks)| InterpreterCoverage {
-                runtime: (*runtime).to_owned(),
-                version: version.clone(),
-                processes: walks.processes.len() as u64,
-                samples: walks.samples,
-                before_found: walks.before_found,
-                no_thread: walks.no_thread,
-                unsearched: walks.unsearched,
-                failed: walks.failed,
-                cut: walks.cut,
-                frames: walks.frames,
-                unread_frames: walks.unread_frames,
-                unmatched: walks.unmatched,
-            })
-            .collect()
-    }
 }
 
-/// The code the frames a walk found run, each once, of `interpreter`, from
-/// its records of `record_bytes`, the last `awaited` of functions that
-/// waited: what to read while the process still has it.
-pub fn code_addresses(
-    interpreter: &dyn Interpreter,
-    records: &[u8],
-    record_bytes: usize,
-    awaited: usize,
-) -> Vec<u64> {
-    let on_stack = (records.len() / record_bytes.max(1)).saturating_sub(awaited);
+/// The code the frames a walk found run, each once, of `interpreter`: what
+/// to read while the process still has it.
+pub fn code_addresses(interpreter: &dyn Interpreter, records: Records) -> Vec<u64> {
     let mut addresses: Vec<u64> = records
-        .chunks_exact(record_bytes.max(1))
-        .enumerate()
-        .filter_map(move |(at, record)| {
-            let frame = record.get(8..)?;
-            match interpreter.frame(frame) {
-                _ if at >= on_stack => interpreter.waiting(frame),
-                WalkedFrame::Code { code, .. } => Some(code),
-                _ => None,
-            }
+        .iter()
+        .filter_map(|record| match record.frame(interpreter) {
+            WalkedFrame::Code { code, .. } => Some(code),
+            _ => None,
         })
         .collect();
     // A function that calls itself has its code in many frames.
@@ -426,6 +403,25 @@ struct Group {
     entry: Option<u64>,
 }
 
+/// What `place` knows of the native stack it puts groups into.
+#[derive(Debug, Clone, Copy)]
+struct Matching {
+    /// The stack or the walk lost its outer end, so groups are matched to
+    /// the runs of eval-loop frames from the inner end.
+    from_inner: bool,
+    /// The stack's ends come from walking frame pointers.
+    frame_pointers: bool,
+}
+
+/// A native stack with groups of interpreter frames put into it.
+#[derive(Debug, PartialEq, Eq)]
+struct Placed {
+    stack: Vec<u32>,
+    /// Whether a group had no run of eval-loop frames to go above, so that
+    /// where it went is a guess.
+    unmatched: bool,
+}
+
 /// Puts groups of interpreter frames into a native stack, both leaf first,
 /// each just above its call's eval-loop frame, as the code that ran there.
 ///
@@ -441,15 +437,12 @@ struct Group {
 /// Otherwise groups are matched to the runs of eval-loop frames from the
 /// outer end, which a whole frame-pointer stack keeps: the ones without a
 /// run go just above the user leaf, at `user`. A stack or walk that lost
-/// its outer end is matched `from_inner` instead. Also says whether a group
-/// had no run, so that where it went is a guess.
-fn place(
-    native: &[Native],
-    user: usize,
-    mut groups: Vec<Group>,
-    from_inner: bool,
-    frame_pointers: bool,
-) -> (Vec<u32>, bool) {
+/// its outer end is matched `from_inner` instead.
+fn place(native: &[Native], user: usize, mut groups: Vec<Group>, matching: Matching) -> Placed {
+    let Matching {
+        from_inner,
+        frame_pointers,
+    } = matching;
     // What follows the outermost call's start is no call.
     while groups.last().is_some_and(|group| group.frames.is_empty()) {
         groups.pop();
@@ -524,7 +517,10 @@ fn place(
         merged.push(frame.id);
     }
     merged.extend(at.flat_map(|(_, frames)| frames));
-    (merged, unmatched)
+    Placed {
+        stack: merged,
+        unmatched,
+    }
 }
 
 /// Puts the frames of a runtime that keeps them on the native stack into
@@ -561,6 +557,12 @@ fn place_native(native: &[Native], walked: &HashMap<u64, u32>, awaiting: &[u32])
 mod tests {
     use super::*;
 
+    /// A stack that kept its outer end, with ends from unwind tables.
+    const WHOLE: Matching = Matching {
+        from_inner: false,
+        frame_pointers: false,
+    };
+
     #[test]
     fn puts_interpreter_frames_above_the_calls_into_the_interpreter() {
         // Native frames 0..10, interpreter frames 100 and up.
@@ -589,8 +591,11 @@ mod tests {
         // Every call shows, the leaf in the eval loop.
         let whole = frames(&[(eval0, true), (c3, false), (eval1, true), (main, false)]);
         assert_eq!(
-            place(&whole, 0, groups(), false, false),
-            (vec![100, eval0, c3, 101, 102, eval1, main], false)
+            place(&whole, 0, groups(), WHOLE),
+            Placed {
+                stack: vec![100, eval0, c3, 101, 102, eval1, main],
+                unmatched: false
+            }
         );
         // The leaf set up no frame, so its caller, the inner eval loop,
         // does not show.
@@ -602,8 +607,11 @@ mod tests {
             (main, false),
         ]);
         assert_eq!(
-            place(&lost, 0, groups(), false, false),
-            (vec![leaf, 100, c1, c2, 101, 102, eval1, main], true)
+            place(&lost, 0, groups(), WHOLE),
+            Placed {
+                stack: vec![leaf, 100, c1, c2, 101, 102, eval1, main],
+                unmatched: true
+            }
         );
         // Under kernel frames.
         let kernel = frames(&[
@@ -615,7 +623,7 @@ mod tests {
             (main, false),
         ]);
         assert_eq!(
-            place(&kernel, 2, groups(), false, false).0,
+            place(&kernel, 2, groups(), WHOLE).stack,
             [7, 8, leaf, 100, c1, 101, 102, eval1, main]
         );
         // A walk cut short, or a native stack that lost its outer end.
@@ -634,13 +642,35 @@ mod tests {
             },
         ];
         assert_eq!(
-            place(&whole, 0, cut, true, false),
-            (vec![100, eval0, c3, 101, eval1, main, 102], true)
+            place(
+                &whole,
+                0,
+                cut,
+                Matching {
+                    from_inner: true,
+                    ..WHOLE
+                }
+            ),
+            Placed {
+                stack: vec![100, eval0, c3, 101, eval1, main, 102],
+                unmatched: true
+            }
         );
         let truncated = frames(&[(eval0, true), (c1, false), (c2, false)]);
         assert_eq!(
-            place(&truncated, 0, groups(), true, false),
-            (vec![100, eval0, c1, c2, 101, 102], true)
+            place(
+                &truncated,
+                0,
+                groups(),
+                Matching {
+                    from_inner: true,
+                    ..WHOLE
+                }
+            ),
+            Placed {
+                stack: vec![100, eval0, c1, c2, 101, 102],
+                unmatched: true
+            }
         );
         // An inner call that has run none of its frames yet.
         let empty = vec![
@@ -652,8 +682,11 @@ mod tests {
             Group::default(),
         ];
         assert_eq!(
-            place(&whole, 0, empty, false, false),
-            (vec![eval0, c3, 101, eval1, main], false)
+            place(&whole, 0, empty, WHOLE),
+            Placed {
+                stack: vec![eval0, c3, 101, eval1, main],
+                unmatched: false
+            }
         );
     }
 
@@ -723,8 +756,19 @@ mod tests {
             Group::default(),
         ];
         assert_eq!(
-            place(&whole, 0, groups, false, true),
-            (vec![0, 100, 1, 2, 101, 102, 3, 4], false)
+            place(
+                &whole,
+                0,
+                groups,
+                Matching {
+                    frame_pointers: true,
+                    ..WHOLE
+                }
+            ),
+            Placed {
+                stack: vec![0, 100, 1, 2, 101, 102, 3, 4],
+                unmatched: false
+            }
         );
         // The eval loop inlined into the function that called it, as 3.14
         // has it in gen_iternext: the call started in that one's frame.
@@ -742,11 +786,11 @@ mod tests {
             Group::default(),
         ];
         assert_eq!(
-            place(&inlined, 0, groups, false, false),
-            (
-                vec![op, 100, 101, gen_iternext, sum, 102, call, main],
-                false
-            )
+            place(&inlined, 0, groups, WHOLE),
+            Placed {
+                stack: vec![op, 100, 101, gen_iternext, sum, 102, call, main],
+                unmatched: false
+            }
         );
         // Python called qsort, which called Python. The leaf set up no
         // frame, so the inner eval loop's frame is lost, and code without
@@ -764,8 +808,19 @@ mod tests {
             Group::default(),
         ];
         assert_eq!(
-            place(&lost, 0, groups, false, true),
-            (vec![leaf, 100, msort, qsort, ffi, 101, 102], false)
+            place(
+                &lost,
+                0,
+                groups,
+                Matching {
+                    frame_pointers: true,
+                    ..WHOLE
+                }
+            ),
+            Placed {
+                stack: vec![leaf, 100, msort, qsort, ffi, 101, 102],
+                unmatched: false
+            }
         );
         // The walk stopped before the outer call's start: it goes above the
         // next eval loop's frames out, not past the stack's end.
@@ -784,8 +839,19 @@ mod tests {
             },
         ];
         assert_eq!(
-            place(&cut, 0, groups, true, true),
-            (vec![100, eval0, qsort, 101, 102, eval1, start], false)
+            place(
+                &cut,
+                0,
+                groups,
+                Matching {
+                    from_inner: true,
+                    frame_pointers: true
+                }
+            ),
+            Placed {
+                stack: vec![100, eval0, qsort, 101, 102, eval1, start],
+                unmatched: false
+            }
         );
     }
 }

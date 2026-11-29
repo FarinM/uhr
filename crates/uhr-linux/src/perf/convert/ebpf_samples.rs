@@ -8,8 +8,8 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 use uhr_core::recording::{FaultSample, Mode, Sample, StackCoverage, Waker, Wakeup};
-use uhr_core::runtimes::stacks;
 use uhr_core::runtimes::walker::Status;
+use uhr_core::runtimes::{self, stacks};
 use uhr_ebpf::{Frame, Records, SampleError, SampleHeader, event, mode, walk};
 
 use super::super::unwind::UserCopy;
@@ -411,9 +411,11 @@ impl State {
             walked: at,
             of,
             status,
-            records: records.records,
-            record_bytes: records.record_bytes,
-            awaited: header.awaited as usize,
+            records: runtimes::Records::new(
+                records.records,
+                records.record_bytes,
+                header.awaited as usize,
+            ),
             code: &code,
             cut_short,
             frame_pointers: header.frame_ends != 0,

@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 pub use probe::{Child, Probe, ProbeCommand, Prober};
 pub use process::{Memory, Process};
+pub use records::{Record, Records};
 
 mod bun;
 mod jvm;
@@ -20,6 +21,7 @@ mod php;
 mod probe;
 mod process;
 mod python;
+mod records;
 mod ruby;
 pub mod stacks;
 mod text;
@@ -37,7 +39,8 @@ pub trait Runtime: Sync {
         None
     }
     /// The runtime's interpreter in a process, whose frames uhr can read.
-    /// `None` if the process does not run it.
+    /// `None` if the process maps no file of the runtime's. An error for
+    /// one it does run and uhr can't read, which says when to look again.
     fn interpreter(&self, _process: &dyn Process) -> Result<Option<Box<dyn Interpreter>>, Error> {
         Ok(None)
     }
@@ -50,23 +53,25 @@ pub trait Runtime: Sync {
 /// A runtime's interpreter found in one process: how uhr's sampler walks
 /// its frames, and how to name them.
 pub trait Interpreter: Send {
-    fn runtime(&self) -> &'static str;
-    fn version(&self) -> &str;
-    /// Where the sampled thread's frames are, in numbers.
-    fn walk(&self) -> &Walk;
-    /// The native code that runs the program's frames, sorted. For frames
-    /// in the runtime's memory, a stack holds one run of it each time
-    /// native code called into the interpreter, and the frames that call
-    /// ran go just above the run. For frames on the native stack, a frame
-    /// of the program takes the place of the native frame it is, if that
-    /// runs this code or code the runtime compiled, which no file holds.
-    fn eval_loop(&self) -> &[Range<u64>];
-    /// What the bytes the sampler copied of a frame, then its reads, say.
-    fn frame(&self, bytes: &[u8]) -> WalkedFrame;
+    fn found(&self) -> &Found;
+    fn runtime(&self) -> &'static str {
+        self.found().runtime
+    }
+    fn version(&self) -> &str {
+        &self.found().version
+    }
+    fn walk(&self) -> &Walk {
+        &self.found().walk
+    }
+    fn eval_loop(&self) -> &[Range<u64>] {
+        &self.found().eval_loop
+    }
+    /// What the sampler's record of a frame on a stack says it is.
+    fn frame(&self, record: &Record) -> WalkedFrame;
     /// The code of a function that waited, from what the sampler writes
     /// for one: a frame's copy with only its code, then its reads.
-    fn waiting(&self, bytes: &[u8]) -> Option<u64> {
-        match self.frame(bytes) {
+    fn waiting(&self, record: &Record) -> Option<u64> {
+        match self.frame(record) {
             WalkedFrame::Code { code, .. } => Some(code),
             _ => None,
         }
@@ -87,6 +92,23 @@ pub trait Interpreter: Send {
     fn identity(&self, _memory: &dyn Memory, _address: u64) -> Result<Option<u64>, Error> {
         Ok(None)
     }
+}
+
+/// What uhr found of an interpreter in a process, whatever its runtime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Found {
+    /// As `Runtime::name` of its runtime.
+    pub runtime: &'static str,
+    pub version: String,
+    /// Where the sampled thread's frames are, in numbers.
+    pub walk: Walk,
+    /// The native code that runs the program's frames, sorted. For frames
+    /// in the runtime's memory, a stack holds one run of it each time
+    /// native code called into the interpreter, and the frames that call
+    /// ran go just above the run. For frames on the native stack, a frame
+    /// of the program takes the place of the native frame it is, if that
+    /// runs this code or code the runtime compiled, which no file holds.
+    pub eval_loop: Vec<Range<u64>>,
 }
 
 /// How uhr's sampler finds and copies an interpreter's frames, in numbers:
@@ -303,8 +325,8 @@ impl States {
             while state != 0 && found.len() < limit {
                 let active = match self.active {
                     Some((at, mask)) => {
-                        let status =
-                            process::u32_at(memory, "a thread's status", state + u64::from(at))?;
+                        let at = state.wrapping_add(u64::from(at));
+                        let status = process::u32_at(memory, "a thread's status", at)?;
                         status & mask != 0
                     }
                     None => false,
@@ -385,23 +407,74 @@ pub enum Error {
         #[source]
         source: io::Error,
     },
-    #[error("{runtime} {version} is not a version uhr can read the frames of")]
+    /// `build` is the runtime's version, or what else of how it was built
+    /// uhr does not read, as `3.13 without the GIL`.
+    #[error("{runtime} {build} is not a version uhr can read the frames of")]
     Unsupported {
         runtime: &'static str,
-        version: String,
+        build: String,
     },
     /// uhr is learning where the runtime keeps what it reads, which it
     /// does while the process runs: look again soon.
     #[error("still learning where {runtime} keeps its frames")]
     Learning { runtime: &'static str },
+    /// The runtime has not written what uhr finds its frames by yet.
+    #[error("{runtime} has not set its {what} yet")]
+    NotReady {
+        runtime: &'static str,
+        what: &'static str,
+    },
+    /// A file of the runtime is mapped, but none names what uhr finds its
+    /// frames by. One the process maps later may.
+    #[error("{path} names no {symbol}, by which uhr finds the frames of {runtime}")]
+    Missing {
+        runtime: &'static str,
+        path: String,
+        symbol: &'static str,
+    },
     #[error("learning where {runtime} keeps its frames, by running {program}: {reason}")]
     Probe {
         runtime: &'static str,
         program: String,
         reason: String,
     },
+    /// Why uhr reads no frames of the runtime as the process runs it.
     #[error("{0}")]
-    Invalid(String),
+    Unreadable(String),
+    /// What uhr read is not what it looked for there: the runtime freed or
+    /// changed it meanwhile, or keeps it as uhr does not read it. Another
+    /// read can find it whole.
+    #[error("{0}")]
+    Torn(String),
+}
+
+/// When to look for a process's interpreter again, after an error. In the
+/// order of how soon that can help.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Retry {
+    /// While uhr learns of the runtime.
+    Soon,
+    /// The process may have been starting, or changing what was read.
+    Later,
+    /// Once the process maps more code, which may hold what was missing.
+    OnceItMapsMore,
+    /// The reason holds for as long as the process runs this program.
+    Never,
+}
+
+impl Error {
+    pub fn retry(&self) -> Retry {
+        match self {
+            Error::Learning { .. } => Retry::Soon,
+            Error::Read { .. } | Error::NotReady { .. } => Retry::Later,
+            Error::Missing { .. } => Retry::OnceItMapsMore,
+            Error::File { .. }
+            | Error::Unsupported { .. }
+            | Error::Probe { .. }
+            | Error::Unreadable(_)
+            | Error::Torn(_) => Retry::Never,
+        }
+    }
 }
 
 /// Learns what uhr can of the runtime `program` is before uhr starts it,
@@ -429,14 +502,24 @@ fn resolve(program: &str) -> Option<PathBuf> {
         .and_then(|path| fs::canonicalize(path).ok())
 }
 
-/// The interpreter of the first runtime found in `process`.
+/// The interpreter of the first runtime found in `process`. A runtime that
+/// can't be read does not hide another the process runs too: its error is
+/// returned only if none is found, and of several, the one that says to
+/// look again soonest.
 pub fn interpreter(process: &dyn Process) -> Result<Option<Box<dyn Interpreter>>, Error> {
+    let mut unread: Option<Error> = None;
     for runtime in RUNTIMES {
-        if let Some(interpreter) = runtime.interpreter(process)? {
-            return Ok(Some(interpreter));
+        match runtime.interpreter(process) {
+            Ok(Some(interpreter)) => return Ok(Some(interpreter)),
+            Ok(None) => {}
+            Err(error) => {
+                if unread.as_ref().is_none_or(|e| error.retry() < e.retry()) {
+                    unread = Some(error);
+                }
+            }
         }
     }
-    Ok(None)
+    unread.map_or(Ok(None), Err)
 }
 
 /// How a runtime names the code it compiles in a perf map when its
@@ -465,7 +548,7 @@ pub enum Setting {
     },
 }
 
-pub static RUNTIMES: [&dyn Runtime; 7] = [
+pub static RUNTIMES: &[&dyn Runtime] = &[
     &python::Python,
     &node::Node,
     &bun::Bun,
@@ -585,6 +668,7 @@ fn has(present: &[String], alternatives: &[&str]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::recording::Mapping;
 
     fn with(variables: &[(&str, &str)]) -> (Vec<(&'static str, String)>, Vec<String>) {
         environment_of(variables, true)
@@ -698,6 +782,67 @@ mod tests {
         let (set, on) = environment_of(&[("PYTHONPERFSUPPORT", "1")], false);
         assert!(set.is_empty());
         assert_eq!(on, ["python"]);
+    }
+
+    /// A process that maps this test's own program under other names.
+    struct Renamed(Vec<Mapping>);
+
+    impl Renamed {
+        fn mapping(paths: &[&str]) -> Self {
+            let mapping = |path: &&str| Mapping {
+                pid: Some(1),
+                start: 0x40_0000,
+                end: 0x40_1000,
+                file_offset: 0,
+                path: (*path).to_owned(),
+                build_id: None,
+                time_ns: None,
+            };
+            Self(paths.iter().map(mapping).collect())
+        }
+    }
+
+    impl Memory for Renamed {
+        fn read(&self, _address: u64, _into: &mut [u8]) -> io::Result<()> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    impl Process for Renamed {
+        fn mappings(&self) -> &[Mapping] {
+            &self.0
+        }
+        fn file(&self, _mapping: &Mapping) -> io::Result<Vec<u8>> {
+            fs::read(env::current_exe()?)
+        }
+        fn memory(&self) -> &dyn Memory {
+            self
+        }
+    }
+
+    #[test]
+    fn says_what_a_runtimes_file_lacks_and_when_to_look_again() {
+        assert!(interpreter(&Renamed::mapping(&[])).unwrap().is_none());
+        assert!(
+            interpreter(&Renamed::mapping(&["/bin/sh"]))
+                .unwrap()
+                .is_none()
+        );
+
+        let error = interpreter(&Renamed::mapping(&["/opt/php"])).err().unwrap();
+        assert_eq!(
+            error.to_string(),
+            "/opt/php names no executor_globals, by which uhr finds the frames of php"
+        );
+        assert_eq!(error.retry(), Retry::OnceItMapsMore);
+
+        // Of two that can't be read, the one that is worth another look.
+        let both = Renamed::mapping(&["/opt/lua5.4", "/opt/php"]);
+        let error = interpreter(&both).err().unwrap();
+        assert!(
+            matches!(error, Error::Missing { runtime: "php", .. }),
+            "{error}"
+        );
     }
 
     #[test]

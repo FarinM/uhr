@@ -6,17 +6,17 @@
 
 use std::collections::HashMap;
 
-use super::{Awaits, Frames, Memory, PathStep, States, Step, Thread, Walk};
+use super::{Awaits, Frames, Memory, PathStep, Records, States, Step, Thread, Walk};
 
 /// The most frames a walk copies, as uhr's eBPF programs.
-pub const MAX_FRAMES: usize = 127;
+const MAX_FRAMES: usize = 127;
 
 /// The most thread states searched for a thread's, as uhr's eBPF programs.
-pub const MAX_STATES: usize = 256;
+const MAX_STATES: usize = 256;
 
 /// The most functions followed that wait for the one a thread runs, as
 /// uhr's eBPF programs.
-pub const MAX_AWAITED: usize = 32;
+const MAX_AWAITED: usize = 32;
 
 /// How a walk went.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,12 +39,12 @@ pub enum Status {
 pub struct Walked {
     pub status: Status,
     /// Each frame's record: its address, then its copy and its reads.
-    pub records: Vec<u8>,
+    records: Vec<u8>,
     /// The bytes of each record.
-    pub record_bytes: usize,
+    record_bytes: usize,
     /// How many of the last records are of functions that waited for the
     /// outermost of the program's frames, on no stack.
-    pub awaited: usize,
+    awaited: usize,
 }
 
 impl Walked {
@@ -61,8 +61,8 @@ impl Walked {
         }
     }
 
-    pub fn frames(&self) -> usize {
-        self.records.len() / self.record_bytes
+    pub fn records(&self) -> Records<'_> {
+        Records::new(&self.records, self.record_bytes, self.awaited)
     }
 }
 
@@ -501,10 +501,10 @@ mod tests {
         memory.word(0x4008, 0);
         let walked = Walker::default().memory(&states_walk(), &memory, 42, None);
         assert_eq!(walked.status, Status::Cut);
-        assert_eq!(walked.frames(), MAX_FRAMES);
+        assert_eq!(walked.records().len(), MAX_FRAMES);
         memory.word(0x4000, 0x9000);
         let walked = Walker::default().memory(&states_walk(), &memory, 42, None);
-        assert_eq!((walked.status, walked.frames()), (Status::Failed, 1));
+        assert_eq!((walked.status, walked.records().len()), (Status::Failed, 1));
     }
 
     #[test]

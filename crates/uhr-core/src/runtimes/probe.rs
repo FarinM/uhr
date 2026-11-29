@@ -6,6 +6,8 @@
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::ops::Range;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{ChildStdin, Command, Stdio};
 use std::sync::mpsc;
@@ -75,7 +77,6 @@ impl Child {
         // As root, std drops the other groups too.
         #[cfg(unix)]
         if let Some((uid, gid)) = command.user {
-            use std::os::unix::process::CommandExt;
             run.uid(uid).gid(gid);
         }
         let mut child = run.spawn()?;
