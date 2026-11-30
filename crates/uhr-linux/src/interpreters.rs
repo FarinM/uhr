@@ -3,6 +3,7 @@
 //! frames run while the processes still have it.
 
 use std::collections::HashMap;
+use std::error::Error;
 use std::fs::{self, File};
 use std::io;
 use std::ops::Range;
@@ -188,12 +189,6 @@ impl Finder {
 enum State {
     Looking(Looking),
     Walking(Walking),
-    /// Walked from `since_ns` until its program ended. Its memory is not
-    /// kept open: a target can start more processes than uhr may hold
-    /// files.
-    Ended {
-        since_ns: u64,
-    },
     /// A runtime uhr cannot read.
     Done,
 }
@@ -211,9 +206,37 @@ struct Looking {
 /// A program whose frames uhr's eBPF programs walk, since `since_ns`.
 struct Walking {
     since_ns: u64,
-    memory: FileMemory,
     /// When uhr last told the programs where threads' states are.
     threads_ns: Option<u64>,
+}
+
+/// The memory of each program whose frames are walked, by pid. Each is a
+/// file held open, and a target can start more processes than uhr may hold
+/// files, so those of programs that ended are closed.
+#[derive(Default)]
+struct Memories {
+    open: HashMap<u32, FileMemory>,
+    /// How many to hold before looking for those to close: twice what the
+    /// last look left, so that looking costs little for each one held.
+    reclaim_at: usize,
+}
+
+/// The fewest memories held before uhr looks for those to close.
+const RECLAIM_AT: usize = 64;
+
+impl Memories {
+    fn hold(&mut self, pid: u32, memory: FileMemory) {
+        if self.open.len() >= self.reclaim_at.max(RECLAIM_AT) {
+            self.reclaim();
+        }
+        self.open.insert(pid, memory);
+    }
+
+    /// Closes the memory of each program that ended.
+    fn reclaim(&mut self) {
+        self.open.retain(|_, memory| !memory.ended());
+        self.reclaim_at = 2 * self.open.len();
+    }
 }
 
 const LOOKING: State = State::Looking(Looking {
@@ -240,6 +263,7 @@ fn find(receiver: Receiver<Walked>, mut maps: Maps, frame_pointers: bool) -> Int
     let mut found = Interpreters::default();
     // By pid: the program it runs, and how far uhr is with it.
     let mut states: HashMap<u32, (u32, State)> = HashMap::new();
+    let mut memories = Memories::default();
     for walked in receiver {
         let pid = walked.pid;
         let (exec, state) = states.entry(pid).or_insert((walked.exec, LOOKING));
@@ -250,9 +274,7 @@ fn find(receiver: Receiver<Walked>, mut maps: Maps, frame_pointers: bool) -> Int
         let execed = match state {
             // Where uhr can't tell how many times it exec'd, the programs
             // forget a process's walk when it execs.
-            State::Walking(Walking { since_ns, .. }) | State::Ended { since_ns }
-                if walked.exec == 0 =>
-            {
+            State::Walking(Walking { since_ns, .. }) if walked.exec == 0 => {
                 walked.status == walk::NONE && walked.time_ns > *since_ns
             }
             _ => walked.exec > *exec,
@@ -260,33 +282,31 @@ fn find(receiver: Receiver<Walked>, mut maps: Maps, frame_pointers: bool) -> Int
         if execed {
             *exec = walked.exec;
             *state = LOOKING;
+            memories.open.remove(&pid);
         }
         let program = Program { pid, exec: *exec };
-        let next = match state {
+        match state {
             State::Looking(looking) => {
-                looking.again(program, &walked, &mut maps, &mut found, frame_pointers)
-            }
-            State::Walking(walking) => {
-                walking.read(program, &walked, &mut maps, &mut found);
-                None
-            }
-            State::Ended { .. } | State::Done => None,
-        };
-        let Some(next) = next else {
-            continue;
-        };
-        let opened = matches!(next, State::Walking(_));
-        *state = next;
-        if opened {
-            for (_, state) in states.values_mut() {
-                if let State::Walking(walking) = state
-                    && walking.memory.ended()
-                {
-                    *state = State::Ended {
-                        since_ns: walking.since_ns,
-                    };
+                let next = looking.again(
+                    program,
+                    &walked,
+                    &mut maps,
+                    &mut found,
+                    &mut memories,
+                    frame_pointers,
+                );
+                if let Some(next) = next {
+                    *state = next;
                 }
             }
+            // Samples can come after the program ended and its memory was
+            // closed.
+            State::Walking(walking) => {
+                if let Some(memory) = memories.open.get(&pid) {
+                    walking.read(program, &walked, memory, &mut maps, &mut found);
+                }
+            }
+            State::Done => {}
         }
     }
     found
@@ -301,13 +321,14 @@ impl Looking {
         walked: &Walked,
         maps: &mut Maps,
         found: &mut Interpreters,
+        memories: &mut Memories,
         frame_pointers: bool,
     ) -> Option<State> {
         let mapped_more = self.mapped.is_none_or(|had| walked.mapped > had);
         if !mapped_more && monotonic_ns() < self.next_ns {
             return None;
         }
-        match look(program, maps, found, frame_pointers) {
+        match look(program, maps, found, memories, frame_pointers) {
             Ok(Looked::Found(walking)) => {
                 found.unsupported.remove(&program);
                 return Some(State::Walking(walking));
@@ -363,6 +384,7 @@ impl Walking {
         &mut self,
         program: Program,
         walked: &Walked,
+        memory: &FileMemory,
         maps: &mut Maps,
         found: &mut Interpreters,
     ) {
@@ -379,7 +401,7 @@ impl Walking {
             } = &interpreter.walk().frames
         {
             self.threads_ns = Some(monotonic_ns());
-            if let Err(error) = tell_threads(pid, states, &self.memory, &mut maps.threads) {
+            if let Err(error) = tell_threads(pid, states, memory, &mut maps.threads) {
                 debug!(pid, %error, "telling uhr's eBPF programs where its threads' states are");
             }
         }
@@ -387,7 +409,7 @@ impl Walking {
         for address in codes {
             let at = found.code.entry((program, address)).or_default();
             let before = at.codes.last().map(|(_, code)| code);
-            let again = ReadCode::again(interpreter, &self.memory, pid, address, before);
+            let again = ReadCode::again(interpreter, memory, pid, address, before);
             let now_ns = monotonic_ns();
             if let Some(code) = again {
                 at.add(code, now_ns);
@@ -476,43 +498,94 @@ enum Looked {
     Missing(Unsupported),
 }
 
+/// Why a look found no interpreter in a process.
+#[derive(Debug, thiserror::Error)]
+enum NotOpened {
+    #[error("opening the process")]
+    Process(#[source] io::Error),
+    #[error(transparent)]
+    Runtime(runtimes::Error),
+}
+
+/// A process and the interpreter it runs.
+struct Opened {
+    process: LiveProcess,
+    interpreter: Box<dyn Interpreter>,
+}
+
+/// Opens the process `pid` and finds the interpreter it runs, if any, which
+/// reads the files it maps.
+fn open(pid: u32) -> Result<Option<Opened>, NotOpened> {
+    let process = LiveProcess::open(pid).map_err(NotOpened::Process)?;
+    let interpreter = runtimes::interpreter(&process).map_err(NotOpened::Runtime)?;
+    Ok(interpreter.map(|interpreter| Opened {
+        process,
+        interpreter,
+    }))
+}
+
+/// Whether an error, or one that caused it, is the host letting uhr open no
+/// more files.
+fn out_of_files(error: &(dyn Error + 'static)) -> bool {
+    let mut cause = Some(error);
+    while let Some(error) = cause {
+        let refused = error
+            .downcast_ref::<io::Error>()
+            .and_then(Errno::from_io_error);
+        if matches!(refused, Some(Errno::MFILE | Errno::NFILE)) {
+            return true;
+        }
+        cause = error.source();
+    }
+    false
+}
+
 /// Looks for the runtime of `program`, and tells uhr's programs how to walk
 /// its frames. An error for one it cannot read.
 fn look(
     program: Program,
     maps: &mut Maps,
     found: &mut Interpreters,
+    memories: &mut Memories,
     frame_pointers: bool,
 ) -> Result<Looked, Unsupported> {
     let pid = program.pid;
-    let process = match LiveProcess::open(pid) {
-        Ok(process) => process,
-        // Gone, or not started yet.
-        Err(error)
-            if matches!(
-                Errno::from_io_error(&error),
-                Some(Errno::NOENT | Errno::SRCH)
-            ) =>
-        {
-            return Ok(Looked::Later(None));
-        }
-        Err(error) => {
-            debug!(pid, %error, "opening the process to look for its runtime");
-            return Ok(Looked::Later(None));
-        }
-    };
-    let interpreter = match runtimes::interpreter(&process) {
-        Ok(Some(interpreter)) => interpreter,
+    let mut opened = open(pid);
+    if opened.as_ref().is_err_and(|error| out_of_files(error)) {
+        // Programs that ended may hold some of the files uhr may open.
+        memories.reclaim();
+        opened = open(pid);
+    }
+    let Opened {
+        process,
+        interpreter,
+    } = match opened {
+        Ok(Some(opened)) => opened,
         Ok(None) => return Ok(Looked::Later(None)),
-        Err(error) => match error.retry() {
-            Retry::Soon => return Ok(Looked::Soon),
-            Retry::Later => {
-                debug!(pid, %error, "looking for its runtime again later");
-                return Ok(Looked::Later(Some(error.into())));
+        Err(NotOpened::Process(error)) => {
+            // Gone, or not started yet, needs no word.
+            let gone = Errno::from_io_error(&error);
+            if !matches!(gone, Some(Errno::NOENT | Errno::SRCH)) {
+                debug!(pid, %error, "opening the process to look for its runtime");
             }
-            Retry::OnceItMapsMore => return Ok(Looked::Missing(error.into())),
-            Retry::Never => return Err(error.into()),
-        },
+            return Ok(Looked::Later(None));
+        }
+        Err(NotOpened::Runtime(error)) => {
+            // Files to open come back as the programs that hold them end.
+            let retry = match out_of_files(&error) {
+                true => Retry::Later,
+                false => error.retry(),
+            };
+            match retry {
+                Retry::Soon => return Ok(Looked::Soon),
+                Retry::Later => {
+                    debug!(pid, %error, "looking for its runtime again later");
+                    return Ok(Looked::Later(Some(error.into())));
+                }
+                Retry::OnceItMapsMore => return Ok(Looked::Missing(error.into())),
+                Retry::Never => return Err(error.into()),
+            }
+        }
     };
     // The programs walk the frame pointers themselves only on x86-64.
     if interpreter.walk().frames == Frames::Native
@@ -553,9 +626,9 @@ fn look(
         .entry(program)
         .or_default()
         .push((since_ns, interpreter));
+    memories.hold(pid, process.memory);
     Ok(Looked::Found(Walking {
         since_ns,
-        memory: process.memory,
         threads_ns: None,
     }))
 }
@@ -933,6 +1006,42 @@ fn mappings(pid: u32, maps: &[u8]) -> Vec<Mapping> {
 mod tests {
     use super::*;
     use std::process::Command;
+
+    /// The memory of a process, which it has exited by the time it is
+    /// returned if `ended`, with the process if it still runs.
+    fn memory_of_a_process(ended: bool) -> (FileMemory, Option<std::process::Child>) {
+        let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+        let memory = FileMemory(File::open(format!("/proc/{}/mem", child.id())).unwrap());
+        if !ended {
+            return (memory, Some(child));
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        (memory, None)
+    }
+
+    #[test]
+    fn closes_the_memory_of_programs_that_ended_as_it_holds_more() {
+        let mut memories = Memories::default();
+        let (memory, mut running) = memory_of_a_process(false);
+        memories.hold(1, memory);
+        for pid in 2..=RECLAIM_AT as u32 {
+            memories.hold(pid, memory_of_a_process(true).0);
+        }
+        assert_eq!(memories.open.len(), RECLAIM_AT);
+        // One more than it holds without a look for those that ended.
+        memories.hold(0, memory_of_a_process(true).0);
+        let held: Vec<&u32> = memories.open.keys().collect();
+        assert_eq!(held.len(), 2, "{held:?}");
+        assert!(memories.open.contains_key(&1));
+
+        memories.reclaim();
+        assert_eq!(memories.open.len(), 1);
+        running.as_mut().unwrap().kill().unwrap();
+        running.unwrap().wait().unwrap();
+        memories.reclaim();
+        assert!(memories.open.is_empty());
+    }
 
     #[test]
     fn tells_when_the_program_whose_memory_it_holds_ended() {
