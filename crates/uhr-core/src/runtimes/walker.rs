@@ -71,8 +71,9 @@ fn record_bytes(walk: &Walk) -> usize {
     8 + walk.copy.bytes as usize + 8 * walk.copy.reads.len()
 }
 
-/// Walks the frames of the threads of one process, keeping the state each
-/// thread was found to run in, so that a walk need not search for it again.
+/// Walks the frames of the threads of one process, keeping the state the
+/// runtime marked each thread as running in, so that a walk need not
+/// search for it again.
 #[derive(Debug, Default)]
 pub struct Walker {
     states: HashMap<u64, u64>,
@@ -139,11 +140,14 @@ impl Walker {
         };
         let has_frames =
             |state: u64| follow(memory, state, signed(&states.frame)).is_some_and(|f| f != 0);
-        // A state can be freed and its memory reused, or its thread run in
-        // another since, so the one kept is checked.
+        // A state is kept only where the runtime marks the one running, and
+        // is checked: it can be freed, or its thread run in another since.
+        // Without a mark every walk searches, as a thread that enters
+        // another interpreter, as CPython 3.11's subinterpreters, keeps its
+        // frames in the one it left.
         if let Some(&state) = self.states.get(&thread)
             && id(state) == Ok(thread)
-            && (active(state) || (states.active.is_none() && has_frames(state)))
+            && active(state)
         {
             return Ok(state);
         }
@@ -485,6 +489,36 @@ mod tests {
             let status = walker.memory(&states_walk(), &memory, thread, None).status;
             assert_eq!(status, Status::NoThread, "{thread}");
         }
+    }
+
+    #[test]
+    fn searches_again_where_the_runtime_marks_no_state_as_running() {
+        let mut memory = Fake::default();
+        // One interpreter, where the thread's state has a frame.
+        memory.word(0x1000, 0x2000);
+        memory.word(0x2008, 0);
+        memory.word(0x2010, 0x3000);
+        memory.word(0x3000, 0);
+        memory.word(0x3008, 42);
+        memory.word(0x3018, 0x4000);
+        memory.word(0x4000, 0);
+        memory.word(0x4008, 0);
+        let mut walker = Walker::default();
+        let walked = walker.memory(&states_walk(), &memory, 42, None);
+        assert_eq!(records(&walked)[0].0, 0x4000);
+
+        // The thread enters another interpreter, listed first. Its state
+        // in the one it left keeps its frame.
+        memory.word(0x1000, 0x2100);
+        memory.word(0x2108, 0x2000);
+        memory.word(0x2110, 0x3200);
+        memory.word(0x3200, 0);
+        memory.word(0x3208, 42);
+        memory.word(0x3218, 0x4200);
+        memory.word(0x4200, 0);
+        memory.word(0x4208, 0);
+        let walked = walker.memory(&states_walk(), &memory, 42, None);
+        assert_eq!(records(&walked)[0].0, 0x4200);
     }
 
     #[test]
