@@ -320,12 +320,14 @@ struct Loaded {
     symbols: Option<Symbols>,
 }
 
-/// The recording the tools read last. A model asks many questions of one
-/// recording, and reading it is most of what a question takes. It stays in
-/// memory as long as the server runs, so only one is kept.
+/// Recordings kept in memory, least-recently-used first. Holding two lets a
+/// model compare a before/after pair without reloading on every question while
+/// bounding memory while the server runs.
+const MAX_CACHED: usize = 2;
+
 #[derive(Default)]
 struct Cache {
-    last: Mutex<Option<(Files, Arc<Loaded>)>>,
+    entries: Mutex<Vec<(Files, Arc<Loaded>)>>,
 }
 
 /// A recording's directory and what was in it: `uhr symbolize` adds files
@@ -358,25 +360,35 @@ impl Cache {
     fn load(&self, dir: &Path) -> Result<Arc<Loaded>, ToolError> {
         // Held while reading, so that calls a client makes at once of one
         // recording read it once. What it guards is whole even after a
-        // panic: it is only ever replaced.
-        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        // panic: entries are only replaced or removed.
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         // A directory that cannot be listed is for reading it to refuse.
         let files = Files::of(dir).ok();
-        if let (Some(files), Some((read, loaded))) = (&files, &*last)
-            && files == read
+        if let Some(files) = &files
+            && let Some(pos) = entries.iter().position(|(read, _)| read == files)
         {
-            return Ok(loaded.clone());
+            let entry = entries.remove(pos);
+            let loaded = entry.1.clone();
+            entries.push(entry);
+            return Ok(loaded);
         }
-        // Check the manifest before dropping the cached recording so a typo or
-        // unreadable path does not evict a valid cache entry.
+        // Check the manifest before evicting any cached recording so a typo or
+        // unreadable path does not drop a valid cache entry.
         recording::read_manifest(dir)?;
-        // Dropped first, so that reading the next needs no room for both.
-        *last = None;
+        if let Some(files) = &files {
+            entries.retain(|(read, _)| read.dir != files.dir);
+        }
+        // Evict before reading so peak memory stays within MAX_CACHED.
+        while entries.len() >= MAX_CACHED {
+            entries.remove(0);
+        }
         let recording = Recording::read(dir)?;
         let symbols = Symbols::read(dir, &recording)?;
         let files = Files::of(dir).ok();
         let loaded = Arc::new(Loaded { recording, symbols });
-        *last = files.map(|files| (files, loaded.clone()));
+        if let Some(files) = files {
+            entries.push((files, loaded.clone()));
+        }
         Ok(loaded)
     }
 }
@@ -541,4 +553,70 @@ pub fn serve() -> Result<(), Error> {
         service.waiting().await.map_err(Error::Serve)?;
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uhr_core::recording::{KernelSymbols, Manifest, Platform, Target};
+
+    fn write_recording(dir: &Path) {
+        let manifest = Manifest::new(
+            Platform {
+                os: "linux".into(),
+                arch: "x86_64".into(),
+            },
+            Target {
+                command: vec!["app".into()],
+                launched: true,
+                runtime_support: Some(Vec::new()),
+                exit: None,
+            },
+            KernelSymbols::Saved,
+        );
+        Recording::new(manifest).write(dir).unwrap();
+    }
+
+    #[test]
+    fn caches_two_recordings_and_evicts_least_recently_used() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("a");
+        let b = tmp.path().join("b");
+        let c = tmp.path().join("c");
+        write_recording(&a);
+        write_recording(&b);
+        write_recording(&c);
+
+        let cache = Cache::default();
+        let loaded_a = cache.load(&a).unwrap();
+        let loaded_b = cache.load(&b).unwrap();
+
+        // Alternating between two recordings hits the cache without reloading.
+        assert!(Arc::ptr_eq(&loaded_a, &cache.load(&a).unwrap()));
+        assert!(Arc::ptr_eq(&loaded_b, &cache.load(&b).unwrap()));
+
+        // A missing recording does not evict valid cache entries.
+        assert!(cache.load(&tmp.path().join("missing")).is_err());
+        assert!(Arc::ptr_eq(&loaded_a, &cache.load(&a).unwrap()));
+
+        // `a` was just accessed, so loading `c` evicts `b` and keeps `a`.
+        let loaded_c = cache.load(&c).unwrap();
+        assert!(Arc::ptr_eq(&loaded_a, &cache.load(&a).unwrap()));
+        assert!(Arc::ptr_eq(&loaded_c, &cache.load(&c).unwrap()));
+        assert!(!Arc::ptr_eq(&loaded_b, &cache.load(&b).unwrap()));
+    }
+
+    #[test]
+    fn reloads_when_recording_files_change_without_duplicating_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("a");
+        write_recording(&a);
+
+        let cache = Cache::default();
+        let first = cache.load(&a).unwrap();
+        fs::write(a.join("extra.tmp"), b"x").unwrap();
+        let second = cache.load(&a).unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(cache.entries.lock().unwrap().len(), 1);
+    }
 }
