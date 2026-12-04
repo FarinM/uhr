@@ -7,8 +7,14 @@ use std::ptr;
 
 /// Whether a process has the pid, whether or not uhr may signal it.
 pub(crate) fn exists(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if pid <= 0 {
+        return false;
+    }
     // SAFETY: signal 0 checks the pid and sends nothing.
-    let sent = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    let sent = unsafe { libc::kill(pid, 0) };
     sent == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
@@ -164,6 +170,8 @@ mod tests {
     fn knows_its_own_process() {
         let pid = std::process::id();
         assert!(exists(pid));
+        assert!(!exists(0));
+        assert!(!exists(u32::MAX));
         assert!(name(pid).is_some());
         assert!(path(pid).is_some_and(|path| path.starts_with('/')));
         assert_eq!(parent(pid), Some(std::os::unix::process::parent_id()));

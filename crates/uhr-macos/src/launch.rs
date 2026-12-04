@@ -15,6 +15,7 @@ use std::mem::{self, MaybeUninit};
 use std::os::macos::fs::MetadataExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use mach2::bootstrap::bootstrap_port;
 use mach2::kern_return::kern_return_t;
@@ -22,9 +23,9 @@ use mach2::mach_port::{mach_port_allocate, mach_port_deallocate, mach_port_inser
 use mach2::message::{
     MACH_MSG_PORT_DESCRIPTOR, MACH_MSG_TYPE_MAKE_SEND, MACH_MSG_TYPE_MOVE_SEND_ONCE,
     MACH_MSG_TYPE_PORT_SEND, MACH_MSG_TYPE_PORT_SEND_ONCE, MACH_MSGH_BITS, MACH_MSGH_BITS_COMPLEX,
-    MACH_MSGH_BITS_REMOTE_MASK, MACH_RCV_MSG, MACH_RCV_TIMED_OUT, MACH_RCV_TIMEOUT,
-    MACH_RCV_TOO_LARGE, MACH_SEND_MSG, MACH_SEND_TIMEOUT, mach_msg, mach_msg_body_t,
-    mach_msg_destroy, mach_msg_header_t, mach_msg_port_descriptor_t,
+    MACH_MSGH_BITS_REMOTE_MASK, MACH_RCV_INTERRUPTED, MACH_RCV_MSG, MACH_RCV_TIMED_OUT,
+    MACH_RCV_TIMEOUT, MACH_RCV_TOO_LARGE, MACH_SEND_MSG, MACH_SEND_TIMEOUT, mach_msg,
+    mach_msg_body_t, mach_msg_destroy, mach_msg_header_t, mach_msg_port_descriptor_t,
 };
 use mach2::port::{MACH_PORT_NULL, MACH_PORT_RIGHT_RECEIVE, mach_port_t};
 use mach2::traps::mach_task_self;
@@ -125,9 +126,22 @@ impl Service {
     }
 
     /// The next hello that came, if one did, waiting at most `timeout_ms`.
-    /// A message that is not a hello is thrown away.
+    /// A message that is not a hello is thrown away. Returns `Ok(None)` if
+    /// interrupted by a signal so callers can check interrupts promptly.
     pub(crate) fn receive(&self, timeout_ms: u32) -> Result<Option<Hello>, Failed> {
+        let deadline =
+            (timeout_ms > 0).then(|| Instant::now() + Duration::from_millis(u64::from(timeout_ms)));
         loop {
+            let wait_ms = match deadline {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Ok(None);
+                    }
+                    remaining.as_millis().min(u128::from(u32::MAX)) as u32
+                }
+                None => 0,
+            };
             let mut received = MaybeUninit::<Received>::zeroed();
             let header = received.as_mut_ptr().cast::<mach_msg_header_t>();
             // SAFETY: the buffer has room for `size_of::<Received>()` bytes.
@@ -138,12 +152,12 @@ impl Service {
                     0,
                     mem::size_of::<Received>() as u32,
                     self.port,
-                    timeout_ms,
+                    wait_ms,
                     MACH_PORT_NULL,
                 )
             };
             match code {
-                MACH_RCV_TIMED_OUT => return Ok(None),
+                MACH_RCV_TIMED_OUT | MACH_RCV_INTERRUPTED => return Ok(None),
                 // Without MACH_RCV_LARGE the kernel throws it away.
                 MACH_RCV_TOO_LARGE => continue,
                 code => check("mach_msg", code)?,
@@ -212,8 +226,9 @@ impl Hello {
             && u32::from(task.type_) == MACH_MSG_PORT_DESCRIPTOR
             && u32::from(task.disposition) == MACH_MSG_TYPE_PORT_SEND;
         if !hello {
-            // SAFETY: a message the kernel wrote, whose rights are uhr's.
-            unsafe { mach_msg_destroy(&mut message.header) };
+            // SAFETY: pass a pointer with provenance over all of `received`,
+            // which mach_msg_destroy walks for port descriptors.
+            unsafe { mach_msg_destroy((&raw mut received).cast::<mach_msg_header_t>()) };
             return None;
         }
         let waiting = Waiting(header.msgh_remote_port);
@@ -297,10 +312,18 @@ pub(crate) fn probe_environment(
     dir: &Path,
 ) -> Result<Vec<(OsString, OsString)>, Error> {
     let library = dir.join("uhr-preload.dylib");
-    fs::write(&library, LIBRARY).map_err(|source| Error::Library {
+    let error = |source| Error::Library {
         path: library.clone(),
         source,
-    })?;
+    };
+    if library.as_os_str().as_encoded_bytes().contains(&b':') {
+        return Err(error(io::Error::other(
+            "the path has a colon, which DYLD_INSERT_LIBRARIES cannot hold",
+        )));
+    }
+    fs::write(&library, LIBRARY).map_err(error)?;
+    // Readable by a non-root probe even when uhr runs as root with a tight umask.
+    fs::set_permissions(&library, fs::Permissions::from_mode(0o644)).map_err(error)?;
     Ok(vec![
         (INSERT.into(), library.into_os_string()),
         (SERVICE.into(), service.name().into()),
@@ -314,7 +337,30 @@ pub(crate) fn probe_environment(
 fn library() -> Result<PathBuf, Error> {
     let mut hasher = DefaultHasher::new();
     LIBRARY.hash(&mut hasher);
-    let path = env::temp_dir().join(format!("uhr-preload-{:016x}.dylib", hasher.finish()));
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    // Keep the library in an owner-only-writable directory so another local
+    // user cannot swap it when TMPDIR falls back to /tmp (e.g. under sudo).
+    let dir = env::temp_dir().join(format!("uhr-{uid}"));
+    let dir_error = |source| Error::Library {
+        path: dir.clone(),
+        source,
+    };
+    match fs::create_dir(&dir) {
+        Ok(()) => {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).map_err(dir_error)?
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(dir_error(e)),
+    }
+    let meta = fs::symlink_metadata(&dir).map_err(dir_error)?;
+    if !meta.is_dir() || meta.st_uid() != uid || (meta.permissions().mode() & 0o022) != 0 {
+        return Err(dir_error(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "preload directory is not owned by the current user or is writable by others",
+        )));
+    }
+    let path = dir.join(format!("uhr-preload-{:016x}.dylib", hasher.finish()));
     let error = |source| Error::Library {
         path: path.clone(),
         source,
@@ -331,7 +377,12 @@ fn library() -> Result<PathBuf, Error> {
     // Renamed into place, so no process ever loads half of it.
     let partial = path.with_extension(format!("{:016x}.partial", random()));
     fs::write(&partial, LIBRARY).map_err(error)?;
-    fs::rename(&partial, &path).map_err(error)?;
+    if let Err(e) = fs::set_permissions(&partial, fs::Permissions::from_mode(0o644))
+        .and_then(|()| fs::rename(&partial, &path))
+    {
+        let _ = fs::remove_file(&partial);
+        return Err(error(e));
+    }
     Ok(path)
 }
 

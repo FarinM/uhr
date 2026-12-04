@@ -120,7 +120,10 @@ impl Task {
         check("pid_for_task", unsafe {
             pid_for_task(self.port.name(), &mut pid)
         })?;
-        Ok(pid as u32)
+        u32::try_from(pid).ok().filter(|&p| p > 0).ok_or(Failed {
+            call: "pid_for_task",
+            code: mach2::kern_return::KERN_INVALID_ARGUMENT,
+        })
     }
 
     pub(crate) fn threads(&self) -> Result<Vec<Port>, Failed> {
@@ -129,6 +132,9 @@ impl Task {
         // SAFETY: both are valid to write.
         let code = unsafe { task_threads(self.port.name(), &mut list, &mut count) };
         check("task_threads", code)?;
+        if count == 0 || list.is_null() {
+            return Ok(Vec::new());
+        }
         // SAFETY: the kernel gave `count` ports at `list`, which uhr owns,
         // as it does the array.
         let threads = unsafe { slice::from_raw_parts(list, count as usize) }
@@ -167,18 +173,46 @@ impl Task {
     /// The process's memory at `address`, mapped copy-on-write into uhr's
     /// space rather than copied, for large reads.
     pub(crate) fn map(&self, address: u64, len: u64) -> Result<Mapped, Failed> {
+        if len == 0 {
+            return Ok(Mapped {
+                address: 0,
+                size: 0,
+                offset: 0,
+                len: 0,
+            });
+        }
+        let invalid = || Failed {
+            call: "mach_vm_read",
+            code: mach2::kern_return::KERN_INVALID_ADDRESS,
+        };
         let page = page_size();
         let start = address - address % page;
-        let size = (address + len).next_multiple_of(page) - start;
+        let end = address
+            .checked_add(len)
+            .and_then(|end| end.checked_next_multiple_of(page))
+            .ok_or_else(invalid)?;
+        let size = end - start;
+        if size > u64::from(u32::MAX) {
+            return Err(invalid());
+        }
         let mut data = 0;
         let mut count: mach_msg_type_number_t = 0;
         // SAFETY: both are valid to write.
         let code = unsafe { mach_vm_read(self.port.name(), start, size, &mut data, &mut count) };
         check("mach_vm_read", code)?;
+        let offset = address - start;
+        let needed = offset.checked_add(len).ok_or_else(invalid)?;
+        if data == 0 || u64::from(count) < needed {
+            if data != 0 && count > 0 {
+                // SAFETY: the kernel mapped `count` bytes at `data`.
+                unsafe { mach_vm_deallocate(mach_task_self(), data as u64, u64::from(count)) };
+            }
+            return Err(invalid());
+        }
         Ok(Mapped {
             address: data as u64,
             size: u64::from(count),
-            offset: (address - start) as usize,
+            offset: offset as usize,
             len: len as usize,
         })
     }
@@ -233,16 +267,21 @@ pub(crate) struct Mapped {
 impl Deref for Mapped {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
-        // SAFETY: mach_vm_read mapped `size` bytes at `address`, which hold
-        // `offset + len`, until this is dropped.
+        if self.len == 0 {
+            return &[];
+        }
+        // SAFETY: mach_vm_read mapped at least `offset + len` bytes at non-null
+        // `address` until this is dropped.
         unsafe { slice::from_raw_parts((self.address as *const u8).add(self.offset), self.len) }
     }
 }
 
 impl Drop for Mapped {
     fn drop(&mut self) {
-        // SAFETY: the mapping is uhr's, and nothing borrows it any more.
-        unsafe { mach_vm_deallocate(mach_task_self(), self.address, self.size) };
+        if self.size > 0 && self.address != 0 {
+            // SAFETY: the mapping is uhr's, and nothing borrows it any more.
+            unsafe { mach_vm_deallocate(mach_task_self(), self.address, self.size) };
+        }
     }
 }
 

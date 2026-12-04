@@ -57,8 +57,11 @@ static void uhr_hello(void) {
             mach_msg_header_t header;
             char room[256];
         } answer;
-        mach_msg(&answer.header, MACH_RCV_MSG, 0, sizeof answer, reply, MACH_MSG_TIMEOUT_NONE,
-                 MACH_PORT_NULL);
+        kern_return_t rcv;
+        do {
+            rcv = mach_msg(&answer.header, MACH_RCV_MSG, 0, sizeof answer, reply,
+                           MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL);
+        } while (rcv == MACH_RCV_INTERRUPTED);
     }
     mach_port_mod_refs(mach_task_self(), reply, MACH_PORT_RIGHT_RECEIVE, -1);
     mach_port_deallocate(mach_task_self(), uhr);

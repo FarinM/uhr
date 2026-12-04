@@ -2,7 +2,9 @@
 //! load commands at its start, and how it was signed.
 
 use samply_symbols::object::macho::{self, LC_CODE_SIGNATURE, MachHeader64};
-use samply_symbols::object::read::macho::{FatArch, MachHeader, MachOFatFile32, Segment};
+use samply_symbols::object::read::macho::{
+    FatArch, MachHeader, MachOFatFile32, MachOFatFile64, Segment,
+};
 use samply_symbols::object::{Endianness, FileKind};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,6 +156,14 @@ pub(crate) fn signing(file: &[u8]) -> Option<Signing> {
                 .find(|arch| arch.cputype() == HOST_CPU_TYPE)?;
             arch.data(file).ok()?
         }
+        FileKind::MachOFat64 => {
+            let fat = MachOFatFile64::parse(file).ok()?;
+            let arch = fat
+                .arches()
+                .iter()
+                .find(|arch| arch.cputype() == HOST_CPU_TYPE)?;
+            arch.data(file).ok()?
+        }
         _ => return None,
     };
     let header = MachHeader64::<Endianness>::parse(slice, 0).ok()?;
@@ -170,7 +180,7 @@ pub(crate) fn signing(file: &[u8]) -> Option<Signing> {
         if command.cmd() == LC_CODE_SIGNATURE {
             let linkedit: &macho::LinkeditDataCommand<Endianness> = command.data().ok()?;
             let start = linkedit.dataoff.get(endian) as usize;
-            let end = start + linkedit.datasize.get(endian) as usize;
+            let end = start.checked_add(linkedit.datasize.get(endian) as usize)?;
             read_signature(slice.get(start..end)?, &mut signing);
         }
     }
@@ -209,20 +219,36 @@ fn read_signature(blob: &[u8], signing: &mut Signing) {
             Some(CSMAGIC_EMBEDDED_ENTITLEMENTS) => {
                 let len = u32_at(sub, 4).unwrap_or(0) as usize;
                 let plist = sub.get(8..len.max(8)).unwrap_or_default();
-                let has = |key: &str| {
-                    plist
-                        .windows(key.len())
-                        .any(|window| window == key.as_bytes())
-                };
-                signing.allows_dyld_variables |=
-                    has("com.apple.security.cs.allow-dyld-environment-variables");
+                signing.allows_dyld_variables |= has_true_entitlement(
+                    plist,
+                    "com.apple.security.cs.allow-dyld-environment-variables",
+                );
                 signing.loads_any_library |=
-                    has("com.apple.security.cs.disable-library-validation");
-                signing.debugger |= has("com.apple.security.cs.debugger");
+                    has_true_entitlement(plist, "com.apple.security.cs.disable-library-validation");
+                signing.debugger |= has_true_entitlement(plist, "com.apple.security.cs.debugger");
             }
             _ => {}
         }
     }
+}
+
+fn has_true_entitlement(plist: &[u8], key: &str) -> bool {
+    let Ok(text) = std::str::from_utf8(plist) else {
+        return false;
+    };
+    let tag = format!("<key>{key}</key>");
+    let mut rest = text;
+    while let Some(at) = rest.find(&tag) {
+        let after = rest[at + tag.len()..].trim_start();
+        if let Some(tail) = after.strip_prefix("<true") {
+            let tail = tail.trim_start();
+            if tail.starts_with("/>") || tail.starts_with("></true>") {
+                return true;
+            }
+        }
+        rest = &rest[at + tag.len()..];
+    }
+    false
 }
 
 #[cfg(test)]
@@ -301,6 +327,29 @@ mod tests {
     fn a_restricted_program_ignores_them() {
         let mut signing = Signing::default();
         read_signature(&blob(&[(0, code_directory(CS_RESTRICT))]), &mut signing);
+        assert!(!signing.takes_inserted_libraries());
+    }
+
+    #[test]
+    fn false_entitlements_are_not_treated_as_enabled() {
+        let plist = concat!(
+            "<key>com.apple.security.cs.allow-dyld-environment-variables</key>\n<false/>\n",
+            "<key>com.apple.security.cs.disable-library-validation</key><true/>\n",
+            "<key>com.apple.security.cs.debugger</key> <false/>",
+        );
+        let mut ent = Vec::new();
+        ent.extend(CSMAGIC_EMBEDDED_ENTITLEMENTS.to_be_bytes());
+        ent.extend(((plist.len() + 8) as u32).to_be_bytes());
+        ent.extend(plist.as_bytes());
+
+        let mut signing = Signing::default();
+        read_signature(
+            &blob(&[(0, code_directory(CS_RUNTIME)), (5, ent)]),
+            &mut signing,
+        );
+        assert!(!signing.allows_dyld_variables);
+        assert!(signing.loads_any_library);
+        assert!(!signing.debugger);
         assert!(!signing.takes_inserted_libraries());
     }
 }

@@ -222,7 +222,7 @@ struct RecordArgs {
     sampler: Option<SamplerArg>,
     /// Record this running process, and the threads and processes it
     /// starts, rather than a command. It is not signalled
-    #[arg(long, conflicts_with = "command")]
+    #[arg(long, conflicts_with = "command", value_parser = clap::value_parser!(u32).range(1..))]
     pid: Option<u32>,
     /// With --pid, stop after this long, such as 10s or 500ms, rather
     /// than at Ctrl-C or when the process exits
