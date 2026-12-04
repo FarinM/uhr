@@ -274,7 +274,13 @@ impl Programs {
     pub(crate) fn end(&mut self) {
         if self.ended.is_none() {
             let now = monotonic_ns();
-            self.ended = Some(self.run(capture::STOPPED).map(|()| now));
+            let stopped = self.run(capture::STOPPED).map(|()| now);
+            if stopped.is_ok()
+                && let Some(counter) = &mut self.counter
+            {
+                counter.snapshot_unfinished(&mut self.ebpf);
+            }
+            self.ended = Some(stopped);
         }
     }
 

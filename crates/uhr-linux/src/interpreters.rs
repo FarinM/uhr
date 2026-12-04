@@ -151,8 +151,8 @@ fn interpreter_of(
 /// Runs while the programs sample, on a thread of its own, as finding a
 /// runtime reads its files.
 pub(crate) struct Finder {
-    sender: Sender<Walked>,
-    thread: JoinHandle<Interpreters>,
+    sender: Option<Sender<Walked>>,
+    thread: Option<JoinHandle<Interpreters>>,
 }
 
 /// uhr's programs' maps of how to walk each process's frames, and of the
@@ -169,19 +169,33 @@ impl Finder {
     pub(crate) fn start(maps: Maps, frame_pointers: bool) -> Self {
         let (sender, receiver) = mpsc::channel();
         let thread = thread::spawn(move || find(receiver, maps, frame_pointers));
-        Self { sender, thread }
+        Self {
+            sender: Some(sender),
+            thread: Some(thread),
+        }
     }
 
     pub(crate) fn sender(&self) -> Sender<Walked> {
-        self.sender.clone()
+        self.sender.as_ref().expect("sender before finish").clone()
     }
 
     /// Once every sender is gone.
-    pub(crate) fn finish(self) -> Interpreters {
-        drop(self.sender);
+    pub(crate) fn finish(mut self) -> Interpreters {
+        self.sender.take();
         self.thread
+            .take()
+            .expect("thread before finish")
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+}
+
+impl Drop for Finder {
+    fn drop(&mut self) {
+        self.sender.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 

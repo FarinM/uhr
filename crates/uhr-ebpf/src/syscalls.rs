@@ -63,13 +63,19 @@ pub fn sys_enter(ctx: RawTracePointContext) -> i32 {
     let nr: i64 = ctx.arg(1);
     // A skipped call leaves the thread's entry as its last call's return
     // left it, so its own return counts nothing.
-    if !running() || SKIPPED.get(nr as u32) == Some(&SKIP) || !active(tgid) {
+    if !running() || nr < 0 || SKIPPED.get(nr as u32) == Some(&SKIP) || !active(tgid) {
         return 0;
     }
     let ns = unsafe { bpf_ktime_get_ns() };
     match STARTS.get_ptr_mut(tid) {
         // Only this thread writes these, and `task_rename` the name.
         Some(slot) => unsafe {
+            if (*slot).tgid != tgid {
+                ptr::write_volatile(
+                    &raw mut (*slot).name,
+                    named(bpf_get_current_comm().unwrap_or_default()),
+                );
+            }
             (*slot).ns = ns;
             (*slot).tgid = tgid;
             (*slot).nr = nr as u32;

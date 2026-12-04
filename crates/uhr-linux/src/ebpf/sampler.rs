@@ -148,8 +148,8 @@ impl Sampler {
         let Ok(online) = online_cpus() else {
             return;
         };
-        let (down, up) = (cpu_steps(ebpf, "WENT_DOWN"), cpu_steps(ebpf, "CAME_UP"));
         let now = monotonic_ns();
+        let (down, up) = (cpu_steps(ebpf, "WENT_DOWN"), cpu_steps(ebpf, "CAME_UP"));
         let opened: Vec<(u32, u64)> = self
             .events
             .iter()
@@ -176,11 +176,12 @@ impl Sampler {
                 fault_period,
                 ..
             } = self.sampling;
+            let opened = monotonic_ns();
             let Ok(of_cpu) = Events::open(ebpf, cpu, period_ns, fault_period) else {
                 self.unsampled_cpus.insert(cpu);
                 continue;
             };
-            self.events.insert(cpu, (of_cpu, now));
+            self.events.insert(cpu, (of_cpu, opened));
             self.unsampled_cpus.remove(&cpu);
             if let Some(went) = self.down_since.remove(&cpu) {
                 self.restarted_cpus.insert(cpu);
@@ -332,6 +333,9 @@ impl Reader {
 impl Drop for Reader {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 

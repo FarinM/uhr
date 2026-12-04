@@ -221,6 +221,15 @@ impl Reader {
     }
 }
 
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.end();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// Adds what the reader read to `recording` as a stream of its own, or says
 /// why there is none. `glibc_names` if uhr had glibc name the memory it
 /// maps.

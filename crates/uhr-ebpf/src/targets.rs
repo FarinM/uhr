@@ -100,7 +100,9 @@ pub fn sched_process_exit(_ctx: TracePointContext) -> u32 {
     if unsafe { TARGETS.get(tgid) }.is_none() {
         return 0;
     }
-    syscalls::forget(tid);
+    if running() {
+        syscalls::forget(tid);
+    }
     let task = unsafe { bpf_get_current_task() } as *const u8;
     let signal = task.wrapping_add(TASK_SIGNAL.load() as usize);
     let Ok(signal) = (unsafe { bpf_probe_read_kernel(signal.cast::<u64>()) }) else {
@@ -127,7 +129,9 @@ pub fn sched_process_free(ctx: TracePointContext) -> u32 {
         return 0;
     };
     // Each thread's task is freed, the main thread's last.
-    syscalls::forget(pid as u32);
+    if running() {
+        syscalls::forget(pid as u32);
+    }
     let _ = TARGETS.remove(pid as u32);
     walk::forget(pid as u32);
     mappings::forget(pid as u32);

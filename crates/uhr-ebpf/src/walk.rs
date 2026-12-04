@@ -253,8 +253,12 @@ pub(crate) fn frames(walk: Option<&Walk>, state: u64, to: *mut u8) -> (u32, u32,
     // Where an array of frames ends, which a walk by pointers never reaches.
     let end = match walk.step {
         step::STRIDE => {
-            let start = read(state.wrapping_add(u64::from(walk.end_start))).unwrap_or(0);
-            let count = read(state.wrapping_add(u64::from(walk.end_count))).unwrap_or(0);
+            let Some(start) = read(state.wrapping_add(u64::from(walk.end_start))) else {
+                return (walk::FAILED, 0, 0);
+            };
+            let Some(count) = read(state.wrapping_add(u64::from(walk.end_count))) else {
+                return (walk::FAILED, 0, 0);
+            };
             start.wrapping_add(count.wrapping_mul(u64::from(walk.end_scale)))
         }
         _ => u64::MAX,

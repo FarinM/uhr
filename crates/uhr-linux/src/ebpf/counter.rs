@@ -8,7 +8,7 @@ use aya::Ebpf;
 use syscalls::Sysno;
 use tracing::{debug, warn};
 use uhr_core::recording::SyscallCalls;
-use uhr_ebpf::{BUCKETS, CALL_INTERVAL_SHIFT, CallKey, Calls, SKIP};
+use uhr_ebpf::{BUCKETS, CALL_INTERVAL_SHIFT, CallKey, Calls, SKIP, Start};
 
 use super::maps::{call_starts, calls, skipped_syscalls, sum, thread_names};
 use super::programs::{Attached, Program, SYSCALLS, attach, detach};
@@ -22,6 +22,9 @@ pub(super) struct Counter {
     /// interval they were taken up to, exclusive.
     calls: BTreeMap<CallKey, SyscallCalls>,
     drained_to: u32,
+    /// Unfinished syscalls snapshotted at `Programs::end`, while the threads
+    /// are still alive before they exit.
+    unfinished: Option<Vec<(u32, Start)>>,
 }
 
 impl Counter {
@@ -36,6 +39,7 @@ impl Counter {
             attached,
             calls: BTreeMap::new(),
             drained_to: 0,
+            unfinished: None,
         })
     }
 
@@ -71,9 +75,17 @@ impl Counter {
         Ok(())
     }
 
+    /// Captures alive in-flight syscalls when the capture stops early so a
+    /// target that exits right after still reports `unfinished_ns`.
+    pub(super) fn snapshot_unfinished(&mut self, ebpf: &mut Ebpf) {
+        if let Ok(starts) = alive_unfinished(ebpf) {
+            self.unfinished = Some(starts);
+        }
+    }
+
     /// What it counted until `now`, when the capture ended, once detached.
     pub(super) fn read(self, ebpf: &mut Ebpf, now: u64) -> Result<Counted, Error> {
-        counted(ebpf, now, self.calls)
+        counted(ebpf, now, self.calls, self.unfinished)
     }
 }
 
@@ -122,11 +134,30 @@ fn add(rows: &mut BTreeMap<CallKey, SyscallCalls>, key: CallKey, calls: &Calls) 
     }
 }
 
+/// Live threads currently inside a syscall other than exit/exit_group.
+fn alive_unfinished(ebpf: &mut Ebpf) -> Result<Vec<(u32, Start)>, Error> {
+    let ends = [Sysno::exit, Sysno::exit_group].map(|s| s as u32);
+    let starts = call_starts(ebpf)?;
+    let mut unfinished = Vec::new();
+    for entry in starts.iter() {
+        let (tid, start) = entry.map_err(|e| starts.error(e))?;
+        // A thread that exits lets go of its entry, but where the programs
+        // see only its task freed, it can be there until then.
+        let alive = Path::new(&format!("/proc/{}/task/{tid}", start.tgid)).exists();
+        if start.ns == 0 || !alive || ends.contains(&start.nr) {
+            continue;
+        }
+        unfinished.push((tid, start));
+    }
+    Ok(unfinished)
+}
+
 /// `rows` holds the calls taken out of `CALLS` during the capture.
 fn counted(
     ebpf: &mut Ebpf,
     now: u64,
     mut rows: BTreeMap<CallKey, SyscallCalls>,
+    unfinished: Option<Vec<(u32, Start)>>,
 ) -> Result<Counted, Error> {
     let names = thread_names(ebpf)?;
     let names =
@@ -143,16 +174,11 @@ fn counted(
         let (key, calls) = entry.map_err(|e| left.error(e))?;
         add(&mut rows, key, &calls);
     }
-    let starts = call_starts(ebpf)?;
-    for entry in starts.iter() {
-        let (tid, start) = entry.map_err(|e| starts.error(e))?;
-        // A thread that exits lets go of its entry, but where the programs
-        // see only its task freed, it can be there until then.
-        let ends = [Sysno::exit, Sysno::exit_group].map(|s| s as u32);
-        let alive = Path::new(&format!("/proc/{}/task/{tid}", start.tgid)).exists();
-        if start.ns == 0 || !alive || ends.contains(&start.nr) {
-            continue;
-        }
+    let unfinished = match unfinished {
+        Some(unfinished) => unfinished,
+        None => alive_unfinished(ebpf)?,
+    };
+    for (tid, start) in unfinished {
         let key = CallKey {
             tgid: start.tgid,
             tid,
