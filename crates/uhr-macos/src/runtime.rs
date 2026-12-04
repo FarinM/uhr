@@ -110,11 +110,21 @@ impl Probed {
             launch::probe_environment(&service, &command.files).map_err(io::Error::other)?;
         let mut child = Child::spawn(command, &added)?;
         let hello = loop {
-            let remaining = child.remaining().as_millis() as u32;
-            match service.receive(remaining).map_err(io::Error::other)? {
+            let remaining = child.remaining();
+            if remaining.is_zero() {
+                return Err(io::Error::other("it sent uhr no task port"));
+            }
+            let wait_ms = remaining.as_millis().min(10) as u32;
+            match service.receive(wait_ms).map_err(io::Error::other)? {
                 Some(hello) if hello.pid == child.id() => break hello,
                 Some(_) => {}
-                None => return Err(io::Error::other("it sent uhr no task port")),
+                None => {
+                    if let Some(status) = child.exited()? {
+                        return Err(io::Error::other(format!(
+                            "it exited with {status} before sending uhr its task port"
+                        )));
+                    }
+                }
             }
         };
         // It waits for the answer before it runs its own code.
@@ -260,10 +270,16 @@ impl Runtime {
                     "reading the frames of its runtime"
                 );
                 interpreters.add_before_found(self.program, &*interpreter, samples);
+                let main_path = process::path(pid);
+                let mapped = main_path
+                    .as_deref()
+                    .and_then(|path| mappings.iter().find(|m| m.path == path))
+                    .unwrap_or(first)
+                    .start;
                 self.state = State::Walking {
                     interpreter,
                     walker: Walker::default(),
-                    mapped: first.start,
+                    mapped,
                 };
             }
             Ok(None) => {}

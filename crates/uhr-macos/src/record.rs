@@ -231,13 +231,16 @@ fn open(pid: u32) -> Result<Task> {
     if !process::exists(pid) {
         return Err(Error::NoProcess(pid));
     }
-    Task::for_pid(pid).map_err(|_| {
+    Task::for_pid(pid).map_err(|failed| {
+        if !process::exists(pid) {
+            return Error::NoProcess(pid);
+        }
         // SAFETY: geteuid has no preconditions.
         let root = unsafe { libc::geteuid() } == 0;
         if root {
             Error::Blocked {
                 detail: format!(
-                    "macOS refused uhr the task port of process {pid}: System Integrity \
+                    "macOS refused uhr the task port of process {pid} ({failed}): System Integrity \
                      Protection protects it, or it is signed for the hardened runtime without \
                      the com.apple.security.get-task-allow entitlement"
                 ),
@@ -253,7 +256,7 @@ fn open(pid: u32) -> Result<Task> {
                     "macOS gives the task port of another process, which uhr reads it through, \
                      only to root or to a program signed with the \
                      com.apple.security.cs.debugger entitlement, so uhr cannot attach to \
-                     process {pid}"
+                     process {pid} ({failed})"
                 ),
                 fix: Some(format!(
                     "Run `sudo uhr record --pid {pid}`, or launch the program with `uhr record \
@@ -293,18 +296,22 @@ fn launch(
     let mut sampler = Sampler::new(options);
     sampler.add(hello.task, hello.pid, Some(hello.waiting), Start::Launched);
     let mut stopped_ns = None;
+    let mut service_broken = false;
     let mut ticks = Ticks::new(options.frequency_hz);
     loop {
         // From processes the target started, and processes that exec'd.
-        loop {
-            match service.receive(0) {
-                Ok(Some(hello)) => {
-                    sampler.add(hello.task, hello.pid, Some(hello.waiting), Start::During)
-                }
-                Ok(None) => break,
-                Err(error) => {
-                    warn!(%error, "receiving hellos: processes the target starts from now on are not recorded");
-                    break;
+        if !service_broken {
+            loop {
+                match service.receive(0) {
+                    Ok(Some(hello)) => {
+                        sampler.add(hello.task, hello.pid, Some(hello.waiting), Start::During)
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        warn!(%error, "receiving hellos: processes the target starts from now on are not recorded");
+                        service_broken = true;
+                        break;
+                    }
                 }
             }
         }
@@ -316,7 +323,42 @@ fn launch(
             stopped_ns = interrupts.first_ns();
             break;
         }
-        ticks.wait();
+        // Wait on the Mach service port until the next tick so newly forked or
+        // exec'd children are answered immediately instead of stalling for a
+        // full sampling period.
+        while Instant::now() < ticks.next {
+            if interrupts.count() > 0 || target.exited()? {
+                break;
+            }
+            let remaining = ticks.next.saturating_duration_since(Instant::now());
+            if service_broken {
+                thread::sleep(remaining.min(WAIT_POLL));
+                continue;
+            }
+            let wait_ms = remaining.as_millis().min(WAIT_POLL.as_millis()) as u32;
+            if wait_ms == 0 {
+                thread::sleep(remaining);
+                break;
+            }
+            match service.receive(wait_ms) {
+                Ok(Some(hello)) => {
+                    sampler.add(hello.task, hello.pid, Some(hello.waiting), Start::During);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    warn!(%error, "receiving hellos: processes the target starts from now on are not recorded");
+                    service_broken = true;
+                }
+            }
+        }
+        if target.exited()? {
+            break;
+        }
+        if interrupts.count() > 0 {
+            stopped_ns = interrupts.first_ns();
+            break;
+        }
+        ticks.advance();
     }
     // Processes that start from now on, and hellos not yet taken, go on
     // unrecorded.
@@ -452,7 +494,27 @@ fn attach(
             stopped_ns = Some(monotonic_ns());
             break;
         }
-        ticks.wait();
+        let limit = duration.map(|d| started + d);
+        while Instant::now() < ticks.next {
+            if interrupts.count() > 0 {
+                break;
+            }
+            let now = Instant::now();
+            if limit.is_some_and(|end| now >= end) {
+                break;
+            }
+            let until = limit.map_or(ticks.next, |end| ticks.next.min(end));
+            thread::sleep(until.saturating_duration_since(now).min(WAIT_POLL));
+        }
+        if interrupts.count() > 0 {
+            stopped_ns = interrupts.first_ns();
+            break;
+        }
+        if duration.is_some_and(|d| started.elapsed() >= d) {
+            stopped_ns = Some(monotonic_ns());
+            break;
+        }
+        ticks.advance();
     }
     let exited = sampler.processes.is_empty();
     let mut captured = sampler.finish(stopped_ns, ticks);
@@ -487,17 +549,19 @@ impl Ticks {
         }
     }
 
-    fn wait(&mut self) {
+    fn advance(&mut self) {
         let now = Instant::now();
-        if self.next > now {
-            thread::sleep(self.next - now);
-        } else {
-            let behind = (now - self.next).as_nanos() / self.period.as_nanos();
+        if now >= self.next {
+            let overdue = (now - self.next).as_nanos();
+            let period = self.period.as_nanos();
+            let behind = overdue / period;
+            let remainder = (overdue % period) as u64;
             self.missed += behind as u64;
-            self.next += self.period * behind as u32;
+            self.next = now + self.period - Duration::from_nanos(remainder);
+        } else {
+            self.next += self.period;
         }
         self.taken += 1;
-        self.next += self.period;
     }
 }
 
@@ -688,6 +752,8 @@ impl Process {
             let image = self.images.remove(&address).expect("listed");
             self.unwinder.remove(&image);
             for code in image.code() {
+                self.syscalls
+                    .retain(|&pc, _| pc < code.start || pc >= code.end);
                 if self
                     .code
                     .get(&code.start)
@@ -698,6 +764,7 @@ impl Process {
             }
         }
         let mut added = false;
+        let mut complete = true;
         for (address, path) in listed.images {
             if self.images.contains_key(&address) {
                 continue;
@@ -708,6 +775,7 @@ impl Process {
                 Ok(image) => image,
                 Err(error) => {
                     warn!(pid = self.pid, address, %error, "reading an image's header");
+                    complete = false;
                     continue;
                 }
             };
@@ -727,7 +795,9 @@ impl Process {
             }
             self.images.insert(address, image);
         }
-        self.timestamp = Some(listed.timestamp);
+        if complete {
+            self.timestamp = Some(listed.timestamp);
+        }
         if added {
             self.look_for_runtime(tables);
         }
@@ -788,7 +858,11 @@ impl Process {
             self.threads.insert(name, followed);
         }
         let followed = self.threads.len() + self.unnumbered.len();
-        if !first && lost.is_empty() && process::thread_count(self.pid) == Some(followed) {
+        if !first
+            && lost.is_empty()
+            && self.unnumbered.is_empty()
+            && process::thread_count(self.pid) == Some(followed)
+        {
             return true;
         }
         let Some(ports) = self.list_threads() else {
@@ -924,6 +998,14 @@ impl Process {
         let held = suspend(port).ok()?;
         // Exact while it is held.
         let (user_ns, system_ns) = thread_cpu_ns(port).ok()?;
+        // If CPU time moved between thread_info and suspend, the thread woke up
+        // and ran before it was held still.
+        let state =
+            if state == RunState::Waiting && user_ns + system_ns > info.user_ns + info.system_ns {
+                RunState::Running
+            } else {
+                state
+            };
         let time_ns = monotonic_ns();
         let registers = held.registers().ok()?;
         let in_page_fault = held.in_page_fault().ok()?;
@@ -958,6 +1040,9 @@ impl Process {
         }
         let pc = walk.frames[0].address();
         let task = &self.task;
+        if self.syscalls.len() >= 8192 {
+            self.syscalls.clear();
+        }
         let in_kernel = in_page_fault
             || *self
                 .syscalls
