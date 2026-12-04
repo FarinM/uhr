@@ -727,4 +727,42 @@ mod tests {
         assert_eq!(code.line(0x1000 + 2 * 32), None);
         assert_eq!(code.line(0xfff), None);
     }
+
+    #[test]
+    fn distinguishes_cpython_314_interpreter_and_cstack_entry_frames() {
+        let mut layout = python312();
+        layout.frame.entry = Entry::Owner {
+            first: 3,
+            native: 4,
+        };
+        let python = CPython {
+            found: Found {
+                runtime: "python",
+                version: "3.14.0".into(),
+                walk: walk(&layout, 0),
+                eval_loop: Vec::new(),
+            },
+            layout,
+            code_type: 0,
+        };
+        let eval_frame = |owner: u8, code: u64| {
+            let mut bytes = vec![0u8; 8 + 72];
+            bytes[8..16].copy_from_slice(&code.to_ne_bytes());
+            bytes[8 + 70] = owner;
+            let records = crate::runtimes::records::Records::new(&bytes, bytes.len(), 0);
+            python.frame(&records.iter().next().unwrap())
+        };
+
+        assert_eq!(eval_frame(3, 0), WalkedFrame::Entry { native: false });
+        assert_eq!(eval_frame(4, 0), WalkedFrame::Entry { native: true });
+        assert_eq!(eval_frame(0, 0), WalkedFrame::Native);
+        assert_eq!(
+            eval_frame(0, 0x1234),
+            WalkedFrame::Code {
+                code: 0x1234,
+                instruction: 0,
+                entered: false,
+            }
+        );
+    }
 }

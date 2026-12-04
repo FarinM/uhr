@@ -182,3 +182,9 @@ fn a_recording_of_nothing_has_no_times_of_day() {
     let result = wall_clock::utc_of(&manifest, 0);
     assert!(matches!(result, Err(Error::NothingRecorded)), "{result:?}");
 }
+
+#[test]
+fn rejects_offsets_past_u64_max() {
+    let err = wall_clock::parse_offset("1e30s").unwrap_err();
+    assert!(matches!(err, Error::NotANumber(_)), "{err:?}");
+}

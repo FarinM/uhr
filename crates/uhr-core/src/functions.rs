@@ -759,4 +759,79 @@ mod tests {
             jit_function("Builtin:X", jit_code("Builtin:X")).id
         );
     }
+
+    #[test]
+    fn keeps_named_fileless_interpreted_frames_apart_from_unread_ones() {
+        use crate::recording::{KernelSymbols, Manifest, Platform, Recording, Target};
+        use crate::symbols::Symbols;
+
+        let manifest = Manifest::new(
+            Platform {
+                os: "linux".into(),
+                arch: "x86_64".into(),
+            },
+            Target {
+                command: vec!["ruby".into()],
+                launched: true,
+                runtime_support: Some(Vec::new()),
+                exit: None,
+            },
+            KernelSymbols::Saved,
+        );
+        let mut recording = Recording::new(manifest);
+        recording.interpreted_code = vec![
+            InterpretedCode {
+                pid: 1,
+                runtime: "ruby".into(),
+                address: 0x100,
+                name: Some("eval_a".into()),
+                file: None,
+                first_line: Some(1),
+                first_column: None,
+            },
+            InterpretedCode {
+                pid: 1,
+                runtime: "ruby".into(),
+                address: 0x200,
+                name: Some("eval_b".into()),
+                file: None,
+                first_line: Some(1),
+                first_column: None,
+            },
+            InterpretedCode {
+                pid: 1,
+                runtime: "ruby".into(),
+                address: 0x300,
+                name: None,
+                file: None,
+                first_line: None,
+                first_column: None,
+            },
+        ];
+        recording.frames = (0..3)
+            .map(|code| Frame {
+                origin: Origin::Interpreted,
+                address: 0,
+                mapping: None,
+                file_offset: None,
+                return_address: false,
+                interpreted: Some(crate::recording::Interpreted { code, line: None }),
+            })
+            .collect();
+        let symbols = Symbols {
+            names: vec![None; 3],
+            function_addresses: vec![None; 3],
+            inline: vec![Vec::new(); 3],
+            sources: Vec::new(),
+        };
+        let functions = Functions::new(&recording, Some(&symbols));
+        let ids: Vec<u32> = (0..3).map(|f| functions.leaf(&[f])).collect();
+        assert_eq!(functions.len(), 3);
+        assert_ne!(ids[0], ids[1]);
+        assert_ne!(ids[0], ids[2]);
+        assert_ne!(ids[1], ids[2]);
+        assert_eq!(functions.get(ids[0]).name.as_deref(), Some("eval_a"));
+        assert_eq!(functions.get(ids[1]).name.as_deref(), Some("eval_b"));
+        assert_eq!(functions.get(ids[2]).name, None);
+    }
 }

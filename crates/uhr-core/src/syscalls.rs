@@ -466,6 +466,28 @@ mod tests {
         assert_eq!(counted.percentile(99), range(16, None));
         assert_eq!(counted.percentile(1), range(0, Some(2)));
         assert_eq!(Counted::default().percentile(50), None);
+
+        // Buckets >= 64 must saturate rather than shift-overflow.
+        let mut wide = Counted::default();
+        let mut latency = vec![0; 66];
+        latency[63] = 1;
+        latency[64] = 1;
+        latency[65] = 1;
+        wide.add(&SyscallCalls {
+            pid: 1,
+            tid: 1,
+            thread_name: None,
+            number: 0,
+            name: Some("futex".into()),
+            interval_start_ns: None,
+            calls: 3,
+            time_ns: 0,
+            latency,
+            unfinished_ns: None,
+        });
+        assert_eq!(wide.percentile(33), range(1u64 << 63, Some(u64::MAX)));
+        assert_eq!(wide.percentile(66), range(u64::MAX, Some(u64::MAX)));
+        assert_eq!(wide.percentile(100), range(u64::MAX, None));
     }
 
     #[test]

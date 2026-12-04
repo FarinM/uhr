@@ -808,11 +808,151 @@ impl V8 {
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+
     use super::*;
+
+    struct Bytes {
+        at: u64,
+        bytes: Vec<u8>,
+    }
+
+    impl Memory for Bytes {
+        fn read(&self, address: u64, into: &mut [u8]) -> io::Result<()> {
+            let start = address
+                .checked_sub(self.at)
+                .ok_or(io::ErrorKind::InvalidInput)? as usize;
+            let bytes = self.bytes.get(start..start + into.len());
+            into.copy_from_slice(bytes.ok_or(io::ErrorKind::InvalidInput)?);
+            Ok(())
+        }
+    }
 
     #[test]
     fn ends_lines_where_javascript_does() {
         let units: Vec<u16> = "a\nb\r\nc\rd\u{2028}e\u{2029}f".encode_utf16().collect();
         assert_eq!(line_ends(&units), [1, 4, 6, 8, 10]);
+    }
+
+    #[test]
+    fn cons_string_truncates_second_part_to_remaining_slice() {
+        let layout = Layout {
+            fp_context: 0,
+            fp_function: 0,
+            heap_object_tag: 1,
+            heap_object_tag_mask: 1,
+            smi_tag_mask: 1,
+            smi_shift: 32,
+            map: 0,
+            instance_type: 12,
+            instance_words: None,
+            function_shared: 0,
+            function_context: 0,
+            shared_name: 0,
+            shared_script: 0,
+            script_name: 0,
+            script_source: 0,
+            script_line_ends: 0,
+            string_length: 12,
+            one_byte_chars: 16,
+            two_byte_chars: 16,
+            cons_first: 16,
+            cons_second: 24,
+            thin_actual: 16,
+            sliced_parent: 16,
+            sliced_offset: 24,
+            external_resource: 16,
+            array_length: 0,
+            array_data: 0,
+            shared_type: 0x80,
+            async_function_type: 0x81,
+            reaction_type: 0x82,
+            scope_type: 0x83,
+            script_type: 0x84,
+            array_type: 0x85,
+            first_nonstring_type: 0x40,
+            representation_mask: 0x07,
+            encoding_mask: 0x08,
+            one_byte_tag: 0x08,
+            seq_tag: 0x00,
+            cons_tag: 0x01,
+            thin_tag: 0x05,
+            sliced_tag: 0x03,
+            external_tag: 0x02,
+            uncached: 0x10,
+        };
+        let v8 = V8 {
+            found: Found {
+                runtime: "node",
+                version: "12.0".into(),
+                walk: Walk {
+                    frames: Frames::Native,
+                    copy: Copy {
+                        from: 0,
+                        bytes: 16,
+                        reads: Vec::new(),
+                    },
+                    frame_pointers: true,
+                    awaits: None,
+                },
+                eval_loop: Vec::new(),
+            },
+            layout,
+            scopes: scopes(12).unwrap(),
+            lines: RefCell::default(),
+            shared_bytes: Cell::new(None),
+        };
+
+        let base = 0x10000u64;
+        let mut buf = vec![0u8; 0x1000];
+        let write_u16 = |buf: &mut [u8], off: usize, v: u16| {
+            buf[off..off + 2].copy_from_slice(&v.to_ne_bytes());
+        };
+        let write_u32 = |buf: &mut [u8], off: usize, v: u32| {
+            buf[off..off + 4].copy_from_slice(&v.to_ne_bytes());
+        };
+        let write_u64 = |buf: &mut [u8], off: usize, v: u64| {
+            buf[off..off + 8].copy_from_slice(&v.to_ne_bytes());
+        };
+        let tag = |off: usize| base + off as u64 + 1;
+
+        // Maps with instance_type at +12: seq one-byte (0x08), cons (0x09), sliced (0x0b).
+        let (map_seq, map_cons, map_sliced) = (0x100, 0x140, 0x180);
+        write_u16(&mut buf, map_seq + 12, 0x08);
+        write_u16(&mut buf, map_cons + 12, 0x09);
+        write_u16(&mut buf, map_sliced + 12, 0x0b);
+
+        // first = "abc"
+        let first = 0x200;
+        write_u64(&mut buf, first, tag(map_seq));
+        write_u32(&mut buf, first + 12, 3);
+        buf[first + 16..first + 19].copy_from_slice(b"abc");
+
+        // second = "defgh"
+        let second = 0x240;
+        write_u64(&mut buf, second, tag(map_seq));
+        write_u32(&mut buf, second + 12, 5);
+        buf[second + 16..second + 21].copy_from_slice(b"defgh");
+
+        // cons = first + second ("abcdefgh", len 8)
+        let cons = 0x280;
+        write_u64(&mut buf, cons, tag(map_cons));
+        write_u32(&mut buf, cons + 12, 8);
+        write_u64(&mut buf, cons + 16, tag(first));
+        write_u64(&mut buf, cons + 24, tag(second));
+
+        // sliced = cons[1..5] ("bcde", offset=1 as Smi, len=4)
+        let sliced = 0x2c0;
+        write_u64(&mut buf, sliced, tag(map_sliced));
+        write_u32(&mut buf, sliced + 12, 4);
+        write_u64(&mut buf, sliced + 16, tag(cons));
+        write_u64(&mut buf, sliced + 24, 1u64 << 32);
+
+        let memory = Bytes {
+            at: base,
+            bytes: buf,
+        };
+        let got = v8.string(&memory, tag(sliced)).unwrap();
+        assert_eq!(got, "bcde");
     }
 }

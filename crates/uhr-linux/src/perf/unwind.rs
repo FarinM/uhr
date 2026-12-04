@@ -759,4 +759,54 @@ mod tests {
             assert_eq!(read(&path, None).is_none(), elf32, "{flags:?}");
         }
     }
+
+    #[test]
+    fn skips_rebuilding_unwinder_for_non_overlapping_anonymous_mappings() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("lib.c");
+        let so = dir.path().join("libcode.so");
+        fs::write(&source, "int f(int x) { return x * 3; }\n").unwrap();
+        let status = std::process::Command::new("cc")
+            .args(["-shared", "-fPIC", "-o"])
+            .arg(&so)
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let path = so.to_str().unwrap().to_owned();
+        let sections = read(&path, None).unwrap();
+        let exec = sections.segments.iter().find(|s| s.executable).unwrap();
+        let file_offset = exec.file_offset / PAGE * PAGE;
+        let len = (exec.file_offset - file_offset + exec.file_size).next_multiple_of(PAGE);
+        let mut code = mapping(0x100000, 0x100000 + len, &path);
+        code.file_offset = file_offset;
+        let mappings = vec![
+            code,
+            mapping(0x200000, 0x201000, "//anon"),
+            mapping(0x100000, 0x100000 + len, "//anon"),
+        ];
+        let copy = UserCopy {
+            ip: 0x1000,
+            sp: 0x7000,
+            bp: 0x7000,
+            compat: false,
+            stack: &[0; 16],
+            full: false,
+        };
+        let mut unwinding = Unwinding::new();
+        unwinding.unwind(&copy, 1, &[0], &mappings, 4);
+        assert_eq!(unwinding.processes[&1].built_from, (1, Some(0)));
+        assert!(!unwinding.processes[&1].loaded.is_empty());
+
+        // Non-overlapping anonymous mapping updates built_from without clearing loaded.
+        let before = unwinding.processes[&1].loaded.clone();
+        unwinding.unwind(&copy, 1, &[0, 1], &mappings, 4);
+        assert_eq!(unwinding.processes[&1].built_from, (2, Some(1)));
+        assert_eq!(unwinding.processes[&1].loaded, before);
+
+        // Overlapping anonymous mapping hides the code range and forces a rebuild.
+        unwinding.unwind(&copy, 1, &[0, 1, 2], &mappings, 4);
+        assert_eq!(unwinding.processes[&1].built_from, (3, Some(2)));
+        assert!(unwinding.processes[&1].loaded.is_empty());
+    }
 }

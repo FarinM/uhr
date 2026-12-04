@@ -890,3 +890,74 @@ fn takes_no_filter_by_region() {
         other => panic!("{other:?}"),
     }
 }
+
+#[test]
+fn does_not_leak_names_from_an_earlier_thread_lifetime_into_the_window() {
+    let mut rec = recording();
+    rec.threads.push(Thread {
+        pid: 1,
+        tid: 50,
+        parent_pid: Some(1),
+        parent_tid: Some(1),
+        start_ns: Some(1_000),
+        end_ns: Some(3_000),
+        main: false,
+    });
+    rec.threads.push(Thread {
+        pid: 1,
+        tid: 50,
+        parent_pid: Some(1),
+        parent_tid: Some(1),
+        start_ns: Some(5_000),
+        end_ns: Some(9_000),
+        main: false,
+    });
+    rec.thread_names.push(ThreadName {
+        pid: 1,
+        tid: 50,
+        time_ns: Some(1_500),
+        name: "old-worker".into(),
+    });
+    let filter = Filter {
+        from_ns: Some(5_000),
+        to_ns: Some(8_000),
+        ..Filter::default()
+    };
+    let result = overview(&rec, filter);
+    let reused = result.threads.iter().find(|t| t.tid == 50).unwrap();
+    assert!(reused.names.is_empty(), "{:?}", reused.names);
+}
+
+#[test]
+fn does_not_attach_an_earlier_untracked_thread_to_a_later_reused_pid() {
+    let mut rec = recording();
+    // PID 42 has only a late main thread starting at 6_000, while an earlier
+    // sample on PID 42 / TID 43 has no thread row (synthetic start_ns = None).
+    rec.threads.push(Thread {
+        pid: 42,
+        tid: 42,
+        parent_pid: Some(1),
+        parent_tid: Some(1),
+        start_ns: Some(6_000),
+        end_ns: Some(9_000),
+        main: true,
+    });
+    rec.thread_names.push(ThreadName {
+        pid: 42,
+        tid: 42,
+        time_ns: Some(6_000),
+        name: "later".into(),
+    });
+    rec.samples.push(Sample {
+        time_ns: 2_000,
+        pid: 42,
+        tid: 43,
+        cpu: Some(0),
+        mode: Mode::User,
+        stack: None,
+        cpu_ns: 500,
+    });
+    let result = overview(&rec, Filter::default());
+    let pid42: Vec<_> = result.processes.iter().filter(|p| p.pid == 42).collect();
+    assert_eq!(pid42.len(), 2);
+}
