@@ -268,7 +268,7 @@ pub fn run(
     let start = manifest.start_ns;
     let duration = start
         .zip(manifest.end_ns)
-        .map_or(0, |(start, end)| end - start);
+        .map_or(0, |(start, end)| end.saturating_sub(start));
     let window = Window::of(filter, duration);
     let bounds = Bounds::of(start.unwrap_or(0), filter, &window, duration);
 
@@ -360,7 +360,13 @@ fn lives<'a>(lifetimes: &Lifetimes, names: &ThreadNames<'a>, bounds: &Bounds) ->
     let life = |thread: &Thread| {
         let present = bounds.presence(thread);
         Life {
-            names: names.during(thread.pid, thread.tid, present.start, present.end),
+            names: names.during_lifetime(
+                thread.pid,
+                thread.tid,
+                thread.start_ns,
+                present.start,
+                present.end,
+            ),
             present: !present.is_empty(),
             alive: bounds.clip(thread),
             process: ProcessKey {
@@ -459,7 +465,7 @@ fn coverage(recording: &Recording, memory: &Result<Memory, NoMemory>) -> Coverag
         .into(),
     );
     for stream in &manifest.streams {
-        let Some(sampling) = stream.collector.sampling() else {
+        let Some(sampling) = stream.collector.sampling().filter(|s| s.frequency_hz > 0) else {
             continue;
         };
         coverage.unknown.push(format!(
@@ -691,12 +697,13 @@ fn lifetime_of(lifetimes: &Lifetimes, pid: u32, tid: u32, time_ns: u64) -> usize
 }
 
 /// The lifetime of the main thread of the process that had `pid` at `time`,
-/// where `None` is before the recording: the last that started by then, or
-/// the first for a time before every one.
+/// where `None` is before the recording: the last that started by then.
 fn main_at(lifetimes: &Lifetimes, pid: u32, time: Option<u64>) -> Option<usize> {
     let rows = lifetimes.mains(pid);
-    rows.get(lifetimes.started(rows, time).saturating_sub(1))
-        .copied()
+    lifetimes
+        .started(rows, time)
+        .checked_sub(1)
+        .map(|i| rows[i])
 }
 
 impl Window {
@@ -724,11 +731,12 @@ impl Bounds {
     /// Presence in the window is half-open up to `limit`, like the time
     /// filter, but without one the window keeps the end of the capture.
     fn of(base: u64, filter: &Filter, window: &Window, duration: u64) -> Self {
+        let end_limit = duration.saturating_add(1);
         Self {
             base,
             from: base.saturating_add(filter.from_ns.unwrap_or(0)),
-            to: base + window.end_ns,
-            limit: base + filter.to_ns.unwrap_or(duration + 1).min(duration + 1),
+            to: base.saturating_add(window.end_ns),
+            limit: base.saturating_add(filter.to_ns.unwrap_or(end_limit).min(end_limit)),
         }
     }
 
@@ -801,12 +809,13 @@ fn processes(
         .map(|(process, Times { cpu, off_cpu })| {
             let ProcessKey { pid, main } = process;
             let ids = &members[&process];
-            let first = ids
+            let alive: Vec<_> = ids
                 .iter()
-                .map(|&id| lives[id].alive.start)
-                .min()
-                .unwrap_or(0);
-            let last = ids.iter().map(|&id| lives[id].alive.end).max().unwrap_or(0);
+                .map(|&id| &lives[id].alive)
+                .filter(|range| !range.is_empty())
+                .collect();
+            let first = alive.iter().map(|range| range.start).min().unwrap_or(0);
+            let last = alive.iter().map(|range| range.end).max().unwrap_or(0);
             let alive_ns = last.saturating_sub(first);
             let starts = ids.iter().map(|&id| lifetimes.threads[id].start_ns);
             let ends = ids.iter().map(|&id| lifetimes.threads[id].end_ns);

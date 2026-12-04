@@ -136,7 +136,8 @@ function highlight(pattern) {
     searchButton.textContent = "Search";
     return;
   }
-  const total = number(blocks[0], "w");
-  matched.textContent = `Matched: ${((100 * covered) / total).toFixed(1)}%`;
+  const total = blocks.length > 0 ? number(blocks[0], "w") : 0;
+  const pct = total > 0 ? ((100 * covered) / total).toFixed(1) : "0.0";
+  matched.textContent = `Matched: ${pct}%`;
   searchButton.textContent = "Clear search";
 }

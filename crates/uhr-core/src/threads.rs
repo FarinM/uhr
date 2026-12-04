@@ -105,6 +105,42 @@ impl<'a> ThreadNames<'a> {
         names
     }
 
+    /// Names a thread lifetime had in `[from_ns, to_ns)`, excluding names set
+    /// before `start_ns` so a reused thread id never inherits an earlier one's.
+    pub(crate) fn during_lifetime(
+        &self,
+        pid: u32,
+        tid: u32,
+        start_ns: Option<u64>,
+        from_ns: u64,
+        to_ns: u64,
+    ) -> Vec<&'a str> {
+        let Some(history) = self.names.get(&(pid, tid)).filter(|_| from_ns < to_ns) else {
+            return Vec::new();
+        };
+        let mut names = Vec::new();
+        let initial = history
+            .partition_point(|&(time, _)| time.is_none_or(|t| t <= from_ns))
+            .checked_sub(1)
+            .map(|i| history[i])
+            .filter(|&(time, _)| match start_ns {
+                None => true,
+                Some(start) => time.is_some_and(|t| t >= start),
+            });
+        if let Some((_, name)) = initial {
+            names.push(name);
+        }
+        let later = history.iter().filter(|&&(time, _)| {
+            time.is_some_and(|t| from_ns < t && t < to_ns && start_ns.is_none_or(|s| t >= s))
+        });
+        for &(_, name) in later {
+            if names.last() != Some(&name) {
+                names.push(name);
+            }
+        }
+        names
+    }
+
     /// Names of one lifetime. A reused ID must not inherit a name recorded
     /// before this thread started.
     pub(crate) fn of_lifetime(

@@ -672,3 +672,65 @@ fn does_not_name_untracked_threads_after_an_exited_thread() {
     let profile = json(&recording, Some(&symbols), &Filter::default());
     assert_eq!(profile["threads"][0]["name"], "Thread 2");
 }
+
+#[test]
+fn separates_reused_pids_when_main_tids_differ_from_pid() {
+    let (mut recording, symbols) = recording();
+    recording.threads = vec![
+        Thread {
+            pid: 100,
+            tid: 5001,
+            parent_pid: None,
+            parent_tid: None,
+            start_ns: Some(START),
+            end_ns: Some(START + 5_000_000),
+            main: true,
+        },
+        Thread {
+            pid: 100,
+            tid: 5002,
+            parent_pid: None,
+            parent_tid: None,
+            start_ns: Some(START + 6_000_000),
+            end_ns: Some(START + 10_000_000),
+            main: true,
+        },
+    ];
+    recording.samples = vec![
+        Sample {
+            time_ns: START + 1_000_000,
+            pid: 100,
+            tid: 5001,
+            cpu: None,
+            mode: Mode::User,
+            stack: Some(0),
+            cpu_ns: 1_000_000,
+        },
+        Sample {
+            time_ns: START + 7_000_000,
+            pid: 100,
+            tid: 5002,
+            cpu: None,
+            mode: Mode::User,
+            stack: Some(0),
+            cpu_ns: 1_000_000,
+        },
+    ];
+    let profile = json(&recording, Some(&symbols), &Filter::default());
+    let pids: Vec<_> = profile["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["pid"].as_str().unwrap())
+        .collect();
+    assert_eq!(pids.len(), 2);
+    assert_ne!(pids[0], pids[1]);
+}
+
+#[test]
+fn keeps_process_memory_on_one_counter_after_main_thread_exits() {
+    let (mut recording, symbols) = with_observations();
+    recording.threads[0].end_ns = Some(START + 2_500_000);
+    let profile = json(&recording, Some(&symbols), &Filter::default());
+    assert_eq!(profile["counters"].as_array().unwrap().len(), 1);
+}

@@ -339,6 +339,7 @@ struct Files {
 
 impl Files {
     fn of(dir: &Path) -> io::Result<Self> {
+        let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned());
         let mut files = Vec::new();
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
@@ -347,7 +348,7 @@ impl Files {
         }
         files.sort();
         Ok(Self {
-            dir: dir.to_owned(),
+            dir: canonical,
             files,
         })
     }
@@ -366,10 +367,14 @@ impl Cache {
         {
             return Ok(loaded.clone());
         }
+        // Check the manifest before dropping the cached recording so a typo or
+        // unreadable path does not evict a valid cache entry.
+        recording::read_manifest(dir)?;
         // Dropped first, so that reading the next needs no room for both.
         *last = None;
         let recording = Recording::read(dir)?;
         let symbols = Symbols::read(dir, &recording)?;
+        let files = Files::of(dir).ok();
         let loaded = Arc::new(Loaded { recording, symbols });
         *last = files.map(|files| (files, loaded.clone()));
         Ok(loaded)

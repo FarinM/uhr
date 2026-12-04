@@ -259,8 +259,7 @@ impl<'a> Builder<'a> {
         };
         for thread in &recording.threads {
             *builder.tid_uses.entry(thread.tid).or_default() += 1;
-            if let Some(process) = builder.process_row(thread.pid, thread.start_ns.unwrap_or(start))
-            {
+            if let Some(process) = builder.process_row_at(thread.pid, thread.start_ns) {
                 builder
                     .process_ends
                     .entry(process)
@@ -276,8 +275,12 @@ impl<'a> Builder<'a> {
     /// The lifetime of the main thread of the process that had `pid` at
     /// `time`. `None` before the first.
     fn process_row(&self, pid: u32, time: u64) -> Option<usize> {
+        self.process_row_at(pid, Some(time))
+    }
+
+    fn process_row_at(&self, pid: u32, time: Option<u64>) -> Option<usize> {
         let rows = self.lifetimes.mains(pid);
-        let started = self.lifetimes.started(rows, Some(time));
+        let started = self.lifetimes.started(rows, time);
         // The main thread may exit while workers keep the process alive.
         rows.get(started.checked_sub(1)?).copied()
     }
@@ -297,6 +300,29 @@ impl<'a> Builder<'a> {
     fn thread(&mut self, pid: u32, tid: u32, time: u64) -> usize {
         let row = self.lifetime(pid, tid, time);
         let leader_row = self.process_row(pid, time);
+        self.thread_for(pid, tid, row, leader_row, time)
+    }
+
+    /// The process's main thread at `time`, keeping memory readings on it even
+    /// after the main thread has exited while worker threads keep running.
+    pub(super) fn process_thread(&mut self, pid: u32, time: u64) -> usize {
+        match self.process_row(pid, time) {
+            Some(leader) => {
+                let tid = self.recording.threads[leader].tid;
+                self.thread_for(pid, tid, Some(leader), Some(leader), time)
+            }
+            None => self.thread(pid, pid, time),
+        }
+    }
+
+    fn thread_for(
+        &mut self,
+        pid: u32,
+        tid: u32,
+        row: Option<usize>,
+        leader_row: Option<usize>,
+        time: u64,
+    ) -> usize {
         let key = (pid, tid, row, leader_row);
         if let Some(&id) = self.thread_ids.get(&key) {
             return id;
@@ -334,15 +360,16 @@ impl<'a> Builder<'a> {
             Some(row) if reused => format!("{id}@{row}"),
             _ => id.to_string(),
         };
-        let reused = |id| self.tid_uses.get(&id).is_some_and(|&n| n > 1);
+        let pid_reused = self.lifetimes.mains(pid).len() > 1;
+        let tid_reused = self.tid_uses.get(&tid).is_some_and(|&n| n > 1);
         let data = firefox::Thread {
             name,
-            pid: unique(pid, leader_row, reused(pid)),
+            pid: unique(pid, leader_row, pid_reused),
             tid: match row {
                 None if self.tid_uses.contains_key(&tid) || leader_row.is_some() => {
                     format!("{tid}@untracked-{}", self.threads.len())
                 }
-                _ => unique(tid, row, reused(tid)),
+                _ => unique(tid, row, tid_reused),
             },
             process_name: leader
                 .and_then(|leader| {
@@ -359,7 +386,7 @@ impl<'a> Builder<'a> {
                 self.start,
             ),
             process_shutdown_time: leader_row
-                .and_then(|row| self.process_ends[&row])
+                .and_then(|row| self.process_ends.get(&row).copied().flatten())
                 .map(|t| relative_ms(t, self.start)),
             register_time: relative_ms(from, self.start),
             unregister_time: thread
