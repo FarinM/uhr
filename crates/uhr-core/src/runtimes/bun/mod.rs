@@ -52,11 +52,25 @@ impl Runtime for Bun {
     /// Learns before uhr starts the program, which then runs as uhr's user.
     fn prepare(&self, program: &Path, prober: &dyn Prober) {
         let program = program.to_string_lossy().into_owned();
-        match learn(prober, program.clone(), None) {
-            Ok((build_id, learned)) => {
+        let learning = panic::AssertUnwindSafe(|| learn(prober, program.clone(), None));
+        match panic::catch_unwind(learning) {
+            Ok(Ok((build_id, learned))) => {
                 builds().insert((build_id, None), Known::Learned(Ok(learned)));
             }
-            Err(reason) => debug!(%program, %reason, "learning where Bun keeps its frames"),
+            Ok(Err(reason)) => {
+                debug!(
+                    %program,
+                    %reason,
+                    "learning where Bun keeps its frames"
+                );
+            }
+            Err(panic) => {
+                debug!(
+                    %program,
+                    reason = message(&*panic),
+                    "learning where Bun keeps its frames"
+                );
+            }
         }
     }
 }
@@ -88,6 +102,8 @@ enum Unlearned {
     Setup { what: &'static str, error: String },
     #[error("running it: {0}")]
     Run(String),
+    #[error("running it: {0}")]
+    Transient(String),
     #[error("it maps no file of Bun's")]
     NoBinary,
     #[error("{NO_BUILD_ID}")]
@@ -160,7 +176,20 @@ fn find(process: &dyn Process) -> Result<Option<Box<dyn Interpreter>>, Error> {
                                 .then_some(learned)
                                 .ok_or(Unlearned::OtherBuild)
                         });
-                    builds().insert(theirs, Known::Learned(learned));
+                    match learned {
+                        Ok(learned) => {
+                            builds().insert(theirs, Known::Learned(Ok(learned)));
+                        }
+                        // Transient spawn failure (e.g. target exited before /proc/<pid>/exe
+                        // could be spawned): clear Learning so a later process can retry.
+                        Err(Unlearned::Transient(error)) => {
+                            debug!(%error, "transient error probing Bun build");
+                            builds().remove(&theirs);
+                        }
+                        Err(error) => {
+                            builds().insert(theirs, Known::Learned(Err(error)));
+                        }
+                    }
                 });
                 return Err(Error::Learning { runtime: "bun" });
             }
@@ -273,9 +302,13 @@ fn learn(
         user,
     };
     debug!(program = command.program, ?user, "running a probe of Bun");
-    let mut probe = prober
-        .probe(&command)
-        .map_err(|error| Unlearned::Run(error.to_string()))?;
+    let mut probe = prober.probe(&command).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            Unlearned::Transient(error.to_string())
+        } else {
+            Unlearned::Run(error.to_string())
+        }
+    })?;
     let ran = binary(probe.mappings()).ok_or(Unlearned::NoBinary)?.clone();
     let build_id = build_id_of(&*probe, &ran);
     if build_id.is_empty() {
@@ -558,11 +591,17 @@ impl Interpreter for JavaScriptCore {
             code_block,
             &[0, layout.code_block_executable],
         )?;
-        let executable = words(
-            "an executable",
-            block[1],
-            &[0, layout.name[0], layout.url[0]],
-        )?;
+        let header = u64_at(memory, "an executable", block[1])?;
+        let kind = ((header >> CELL_TYPE_SHIFT) & 0xff) as u8;
+        let executable = if kind == layout.kinds.function {
+            words(
+                "an executable",
+                block[1],
+                &[0, layout.name[0], layout.url[0]],
+            )?
+        } else {
+            words("an executable", block[1], &[0, layout.url[0]])?
+        };
         Ok(Some(identity_of((block, executable))))
     }
 }

@@ -173,10 +173,12 @@ impl Placing<'_, '_> {
                 continue;
             };
             let instruction = if innermost { 0 } else { instruction };
-            innermost = false;
             let (id, read) = self.interpreted(code, instruction);
             // A frame whose code can't be read may be no frame of the
             // runtime's at all.
+            if read {
+                innermost = false;
+            }
             if read && !record.awaited {
                 placed.insert(record.address, id);
             } else if read {
@@ -372,7 +374,11 @@ impl ReadCode {
                 });
             }
         };
-        if before.is_some_and(|read| read.identity == identity) {
+        let unchanged = match identity {
+            Some(id) => before.is_some_and(|read| read.identity == Some(id) && read.code.is_some()),
+            None => before.is_some_and(|read| read.code.is_some()),
+        };
+        if unchanged {
             return None;
         }
         let code = interpreter.code(memory, address);

@@ -5,7 +5,7 @@
 //! `globalL` is static, so only the program's debug info names it. The
 //! offsets are those of Lua 5.4's headers, which it does not publish.
 
-use super::process::{Binary, bytes_at, file_name, string_bytes, u32_at, u64_at};
+use super::process::{Binary, bytes_at, file_name, identity_of, string_bytes, u32_at, u64_at};
 use super::text;
 use super::{
     Code, Copy, Error, Found, Frames, Interpreter, Memory, Process, Read, Record, Runtime, Step,
@@ -198,7 +198,12 @@ impl Interpreter for PucLua {
         let proto = u64_at(memory, "a Lua closure", closure.wrapping_add(CLOSURE_PROTO))?;
         let field = |offset: u64| u64_at(memory, "a Lua function", proto.wrapping_add(offset));
         let int = |offset: u64| u32_at(memory, "a Lua function", proto.wrapping_add(offset));
-        let source = self.string(memory, field(PROTO_SOURCE)?)?;
+        let source_ptr = field(PROTO_SOURCE)?;
+        let source = if source_ptr == 0 {
+            String::new()
+        } else {
+            self.string(memory, source_ptr)?
+        };
         // A file's name follows an `@`.
         let file = source.strip_prefix('@').unwrap_or(&source).to_owned();
         let first_line = int(PROTO_FIRST_LINE)?;
@@ -208,7 +213,7 @@ impl Interpreter for PucLua {
         };
         let size = u64::from(int(PROTO_CODE_SIZE)?);
         let mut lines = Vec::new();
-        if size <= MAX_CODE && u64::from(int(PROTO_LINE_INFO_SIZE)?) == size {
+        if size > 0 && size <= MAX_CODE && u64::from(int(PROTO_LINE_INFO_SIZE)?) == size {
             let code = field(PROTO_CODE)?;
             let deltas = bytes_at(
                 memory,
@@ -216,14 +221,19 @@ impl Interpreter for PucLua {
                 field(PROTO_LINE_INFO)?,
                 size as usize,
             )?;
-            let absolute = u64::from(int(PROTO_ABSOLUTE_LINES_SIZE)?).min(size);
-            let absolute = bytes_at(
-                memory,
-                "a Lua function's lines",
-                field(PROTO_ABSOLUTE_LINES)?,
-                (absolute * ABSOLUTE_LINE_SIZE) as usize,
-            )?;
-            let mut absolute = absolute
+            let absolute_count = u64::from(int(PROTO_ABSOLUTE_LINES_SIZE)?).min(size);
+            let absolute_ptr = field(PROTO_ABSOLUTE_LINES)?;
+            let absolute_bytes = if absolute_count > 0 && absolute_ptr != 0 {
+                bytes_at(
+                    memory,
+                    "a Lua function's lines",
+                    absolute_ptr,
+                    (absolute_count * ABSOLUTE_LINE_SIZE) as usize,
+                )?
+            } else {
+                Vec::new()
+            };
+            let mut absolute = absolute_bytes
                 .as_chunks::<{ ABSOLUTE_LINE_SIZE as usize }>()
                 .0
                 .iter()
@@ -247,5 +257,12 @@ impl Interpreter for PucLua {
             first_column: None,
             lines,
         })
+    }
+
+    fn identity(&self, memory: &dyn Memory, closure: u64) -> Result<Option<u64>, Error> {
+        let proto = u64_at(memory, "a Lua closure", closure + CLOSURE_PROTO)?;
+        let code = u64_at(memory, "a Lua function", proto + PROTO_CODE)?;
+        let first_line = u32_at(memory, "a Lua function", proto + PROTO_FIRST_LINE)?;
+        Ok(Some(identity_of((proto, code, first_line))))
     }
 }

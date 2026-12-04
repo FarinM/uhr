@@ -486,6 +486,9 @@ impl V8 {
                 tag if tag == layout.cons_tag => {
                     let first = self.field(memory, part, layout.cons_first)?;
                     let second = self.field(memory, part, layout.cons_second)?;
+                    if !self.is_object(first) || !self.is_object(second) {
+                        return Err(Error::Torn("a V8 ConsString part is not an object".into()));
+                    }
                     let first_length = u32_at(
                         memory,
                         "a V8 string's length",
@@ -493,8 +496,9 @@ impl V8 {
                     )? as usize;
                     // The second after the first, which goes on top.
                     if skip + take > first_length {
-                        let skip = skip.saturating_sub(first_length);
-                        parts.push((second, skip, take));
+                        let second_skip = skip.saturating_sub(first_length);
+                        let from_first = first_length.saturating_sub(skip);
+                        parts.push((second, second_skip, take.saturating_sub(from_first)));
                     }
                     if skip < first_length {
                         parts.push((first, skip, take));
@@ -767,6 +771,9 @@ impl Interpreter for V8 {
     /// V8 gives it. V8 changes some as the function runs, as when it
     /// compiles it, after which uhr reads the same code again.
     fn identity(&self, memory: &dyn Memory, shared: u64) -> Result<Option<u64>, Error> {
+        if !self.is_object(shared) {
+            return Err(Error::Torn(format!("no V8 function at {shared:#x}")));
+        }
         let Some(bytes) = self.shared_bytes(memory, shared)? else {
             return Ok(None);
         };

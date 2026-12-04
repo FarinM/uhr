@@ -75,8 +75,9 @@ struct FrameLayout {
 enum Entry {
     /// A flag at this offset in the outermost frame of the call.
     Flag(u32),
-    /// A frame of its own below the call's, whose owner is at least this.
-    Owner(u8),
+    /// A frame of its own below the call's, whose owner is at least `first`,
+    /// and on the native stack only when its owner is at least `native`.
+    Owner { first: u8, native: u8 },
 }
 
 /// In `PyCodeObject`.
@@ -137,7 +138,10 @@ fn python312() -> Layout {
             instruction: 56,
             owner: 70,
             // FRAME_OWNED_BY_CSTACK.
-            entry: Entry::Owner(3),
+            entry: Entry::Owner {
+                first: 3,
+                native: 3,
+            },
             tag_bits: 0,
         },
         code: CodeLayout {
@@ -256,7 +260,16 @@ fn debug_layout(
             build: format!("3.{minor} without the GIL"),
         });
     }
-    let offset = |at: usize| u32::try_from(field(at)).unwrap_or(u32::MAX);
+    let offset = |at: usize| {
+        u32::try_from(field(at))
+            .ok()
+            .filter(|&n| n < (1 << 20))
+            .ok_or_else(|| {
+                Error::Unreadable(format!(
+                    "CPython 3.{minor}'s debug offsets are out of range"
+                ))
+            })
+    };
     // What every version has in the same place, to catch a layout uhr has
     // wrong.
     let same = field(positions.ob_type) == OB_TYPE
@@ -268,32 +281,35 @@ fn debug_layout(
             "CPython 3.{minor}'s debug offsets are not laid out as uhr expects"
         )));
     }
-    // In 3.14, FRAME_OWNED_BY_INTERPRETER, and FRAME_OWNED_BY_CSTACK after
-    // it. In 3.13 FRAME_OWNED_BY_CSTACK.
-    let entry = Entry::Owner(3);
-    let ascii_data = offset(positions.ascii_size);
+    // In 3.13, FRAME_OWNED_BY_CSTACK is 3. In 3.14, FRAME_OWNED_BY_INTERPRETER
+    // (on the heap datastack) is 3 and FRAME_OWNED_BY_CSTACK is 4.
+    let entry = Entry::Owner {
+        first: 3,
+        native: if minor >= 14 { 4 } else { 3 },
+    };
+    let ascii_data = offset(positions.ascii_size)?;
     Ok(Layout {
-        interpreters_head: offset(positions.interpreters_head),
-        interpreter_next: offset(positions.interpreter_next),
-        threads_head: offset(positions.threads_head),
-        thread_next: offset(positions.thread_next),
-        native_thread_id: offset(positions.native_thread_id),
-        thread_status: Some(offset(positions.thread_status)),
-        current_frame: vec![offset(positions.current_frame)],
+        interpreters_head: offset(positions.interpreters_head)?,
+        interpreter_next: offset(positions.interpreter_next)?,
+        threads_head: offset(positions.threads_head)?,
+        thread_next: offset(positions.thread_next)?,
+        native_thread_id: offset(positions.native_thread_id)?,
+        thread_status: Some(offset(positions.thread_status)?),
+        current_frame: vec![offset(positions.current_frame)?],
         frame: FrameLayout {
-            code: offset(positions.frame_code),
-            previous: offset(positions.frame_previous),
-            instruction: offset(positions.frame_instruction),
-            owner: offset(positions.frame_owner),
+            code: offset(positions.frame_code)?,
+            previous: offset(positions.frame_previous)?,
+            instruction: offset(positions.frame_instruction)?,
+            owner: offset(positions.frame_owner)?,
             entry,
             tag_bits,
         },
         code: CodeLayout {
-            filename: offset(positions.code_filename),
-            qualname: offset(positions.code_qualname),
-            first_line: offset(positions.code_first_line),
-            line_table: offset(positions.code_line_table),
-            instructions: offset(positions.code_instructions),
+            filename: offset(positions.code_filename)?,
+            qualname: offset(positions.code_qualname)?,
+            first_line: offset(positions.code_first_line)?,
+            line_table: offset(positions.code_line_table)?,
+            instructions: offset(positions.code_instructions)?,
             numbered: true,
         },
         ascii_data,
@@ -428,7 +444,7 @@ fn walk(layout: &Layout, runtime: u64) -> Walk {
     let frame = &layout.frame;
     let flag = match frame.entry {
         Entry::Flag(at) => at.saturating_add(1),
-        Entry::Owner(_) => 0,
+        Entry::Owner { .. } => 0,
     };
     let end = [
         frame.code.saturating_add(8),
@@ -456,7 +472,7 @@ fn walk(layout: &Layout, runtime: u64) -> Walk {
             bytes: end.into_iter().max().unwrap_or(0).next_multiple_of(8),
             reads: Vec::new(),
         },
-        frame_pointers: matches!(frame.entry, Entry::Owner(_)),
+        frame_pointers: matches!(frame.entry, Entry::Owner { .. }),
         awaits: None,
     }
 }
@@ -471,15 +487,20 @@ impl Interpreter for CPython {
         let word = |at: u32| record.word(at as usize);
         let byte = |at: u32| record.byte(at as usize);
         let entered = match frame.entry {
-            // A local of the eval loop's call, on the native stack.
-            Entry::Owner(first) if byte(frame.owner) >= first => {
-                return WalkedFrame::Entry { native: true };
+            Entry::Owner { first, native } if byte(frame.owner) >= first => {
+                return WalkedFrame::Entry {
+                    native: byte(frame.owner) >= native,
+                };
             }
-            Entry::Owner(_) => false,
+            Entry::Owner { .. } => false,
             Entry::Flag(at) => byte(at) != 0,
         };
+        let code = word(frame.code) & !frame.tag_bits;
+        if code == 0 {
+            return WalkedFrame::Native;
+        }
         WalkedFrame::Code {
-            code: word(frame.code) & !frame.tag_bits,
+            code,
             instruction: word(frame.instruction),
             entered,
         }

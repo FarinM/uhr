@@ -156,9 +156,12 @@ impl<'a> Binary<'a> {
                 // definitions, but are in a section.
                 if symbol.section_index().is_some() && wanted(name) {
                     let start = symbol.address().wrapping_add(bias);
-                    found
-                        .entry(name.to_owned())
-                        .or_insert(start..start.wrapping_add(symbol.size()));
+                    let range = start..start.wrapping_add(symbol.size());
+                    if symbol.is_global() {
+                        found.insert(name.to_owned(), range);
+                    } else {
+                        found.entry(name.to_owned()).or_insert(range);
+                    }
                 }
             }
         };
@@ -175,7 +178,6 @@ impl<'a> Binary<'a> {
         }
         Ok(found)
     }
-
     /// Where the section `name` of a mapping's file is in the process.
     pub(super) fn section(&self, name: &str) -> Result<Option<Range<u64>>, Error> {
         let mapping = self.mapping;
@@ -289,7 +291,14 @@ fn macho_symbols(
 ) -> HashMap<String, Range<u64>> {
     let mut bounds = macho::function_starts(file, data);
     bounds.extend(file.symbols().filter_map(|symbol| {
-        symbol.section_index()?;
+        if symbol.section_index().is_none() || !symbol.is_definition() {
+            return None;
+        }
+        if let Ok(name) = symbol.name()
+            && (name.starts_with("ltmp") || name.starts_with('L'))
+        {
+            return None;
+        }
         Some(symbol.address())
     }));
     bounds.extend(file.sections().flat_map(|section| {
@@ -328,9 +337,10 @@ pub(super) fn mapped_build_id(memory: &dyn Memory, mapping: &Mapping) -> Option<
     if mapping.file_offset != 0 {
         return None;
     }
-    let size = mapping.end - mapping.start;
+    let size = mapping.end.saturating_sub(mapping.start);
     let header = bytes_at(memory, "an ELF header", mapping.start, 64).ok()?;
-    if &header[..5] != b"\x7fELF\x02" {
+    // 64-bit little-endian ELF.
+    if &header[..6] != b"\x7fELF\x02\x01" {
         return None;
     }
     let half = |at: usize| u64::from(u16::from_le_bytes([header[at], header[at + 1]]));
@@ -340,14 +350,15 @@ pub(super) fn mapped_build_id(memory: &dyn Memory, mapping: &Mapping) -> Option<
         half(56),
     );
     let fits = |from: u64, length: u64| from.checked_add(length).is_some_and(|end| end <= size);
-    if !fits(table, entry * count) || entry < 56 {
+    let table_bytes = entry.checked_mul(count)?;
+    if !fits(table, table_bytes) || entry < 56 {
         return None;
     }
     let headers = bytes_at(
         memory,
         "ELF program headers",
-        mapping.start + table,
-        (entry * count) as usize,
+        mapping.start.checked_add(table)?,
+        usize::try_from(table_bytes).ok()?,
     )
     .ok()?;
     for header in headers.chunks_exact(entry as usize) {
@@ -357,15 +368,28 @@ pub(super) fn mapped_build_id(memory: &dyn Memory, mapping: &Mapping) -> Option<
         if kind != PT_NOTE || !fits(offset, length) || length > 1 << 16 {
             continue;
         }
-        let notes = bytes_at(memory, "ELF notes", mapping.start + offset, length as usize).ok()?;
+        let notes = bytes_at(
+            memory,
+            "ELF notes",
+            mapping.start.checked_add(offset)?,
+            length as usize,
+        )
+        .ok()?;
         let mut at = 0;
         while at + 12 <= notes.len() {
             let word =
                 |at: usize| u32::from_le_bytes(notes[at..at + 4].try_into().unwrap()) as usize;
             let (name, desc, kind) = (word(at), word(at + 4), word(at + 8) as u32);
             let name_at = at + 12;
-            let desc_at = name_at + name.next_multiple_of(4);
-            let end = desc_at + desc.next_multiple_of(4);
+            let desc_at = name
+                .checked_next_multiple_of(4)
+                .and_then(|n| name_at.checked_add(n));
+            let end = desc
+                .checked_next_multiple_of(4)
+                .and_then(|d| desc_at?.checked_add(d));
+            let (Some(desc_at), Some(end)) = (desc_at, end) else {
+                break;
+            };
             if end > notes.len() {
                 break;
             }
@@ -505,7 +529,6 @@ fn returns_its_argument(
 
 /// What to add to an address in the file to get where the process has it.
 fn bias(file: &object::File, mapping: &Mapping) -> Option<u64> {
-    const PAGE: u64 = 4096;
     // On macOS a mapping's offset is from the start of its image's
     // `__TEXT`, which the image's slide moves with the rest.
     if file.format() == object::BinaryFormat::MachO {
@@ -519,10 +542,14 @@ fn bias(file: &object::File, mapping: &Mapping) -> Option<u64> {
                 .wrapping_sub(text.address()),
         );
     }
+    let mapped_len = mapping.end.saturating_sub(mapping.start);
     file.segments().find_map(|segment| {
         let (offset, size) = segment.file_range();
-        let inside = offset / PAGE * PAGE <= mapping.file_offset
-            && mapping.file_offset < offset.saturating_add(size);
+        // On 4 KiB, 16 KiB, or 64 KiB pages, the kernel rounds mapping.file_offset
+        // down to the host page boundary, which can precede `offset`.
+        let inside = mapping.file_offset < offset.saturating_add(size)
+            && offset < mapping.file_offset.saturating_add(mapped_len)
+            && offset.saturating_sub(mapping.file_offset) < 65536;
         inside.then(|| {
             let address = segment
                 .address()

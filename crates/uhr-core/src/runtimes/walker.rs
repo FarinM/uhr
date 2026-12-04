@@ -118,8 +118,15 @@ impl Walker {
         };
         let end = match *step {
             Step::Stride { end, .. } => {
-                let word = |offset: u32| word_at(memory, state.wrapping_add(u64::from(offset)));
-                word(end.start).wrapping_add(word(end.count).wrapping_mul(u64::from(end.scale)))
+                let Some(start) = read_word(memory, state.wrapping_add(u64::from(end.start)))
+                else {
+                    return Walked::failed(walk);
+                };
+                let Some(count) = read_word(memory, state.wrapping_add(u64::from(end.count)))
+                else {
+                    return Walked::failed(walk);
+                };
+                start.wrapping_add(count.wrapping_mul(u64::from(end.scale)))
             }
             Step::Pointer(_) => u64::MAX,
         };
@@ -134,8 +141,11 @@ impl Walker {
         let id = |state: u64| read(state.wrapping_add(u64::from(states.thread_id)));
         let active = |state: u64| {
             states.active.is_some_and(|(at, mask)| {
-                read_word(memory, state.wrapping_add(u64::from(at)))
-                    .is_some_and(|word| word as u32 & mask != 0)
+                let mut bytes = [0u8; 4];
+                memory
+                    .read(state.wrapping_add(u64::from(at)), &mut bytes)
+                    .is_ok()
+                    && u32::from_ne_bytes(bytes) & mask != 0
             })
         };
         let has_frames =
@@ -331,6 +341,9 @@ fn awaited(walk: &Walk, awaits: &Awaits, memory: &dyn Memory, records: &mut Vec<
 /// can't be read.
 fn follow_path(memory: &dyn Memory, path: &[PathStep], mut address: u64) -> u64 {
     for step in path {
+        if address == 0 {
+            return 0;
+        }
         let word = word_at(memory, address.wrapping_add(i64::from(step.offset) as u64));
         if let Some((mask, value)) = step.check {
             let checked = match step.via {

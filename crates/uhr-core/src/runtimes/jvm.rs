@@ -15,7 +15,9 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use super::process::{Binary, MAX_STRING, bytes_at, file_name, string_bytes, u32_at, u64_at};
+use super::process::{
+    Binary, MAX_STRING, bytes_at, file_name, identity_of, string_bytes, u32_at, u64_at,
+};
 use super::text;
 use super::{
     Code, Copy, Error, Found, Frames, Interpreter, Memory, Process, Read, Record, Runtime, Walk,
@@ -99,7 +101,15 @@ fn find(jvm: &dyn Runtime, process: &dyn Process) -> Result<Option<Box<dyn Inter
     else {
         return Ok(None);
     };
-    let symbols = Binary::read(process, mapping)?.symbols(|name| name.starts_with("gHotSpotVM"))?;
+    let binary = Binary::read(process, mapping)?;
+    let arch = binary.architecture()?;
+    if arch != samply_symbols::object::Architecture::X86_64 {
+        return Err(Error::Unsupported {
+            runtime: jvm.name(),
+            build: format!("HotSpot on {arch:?}"),
+        });
+    }
+    let symbols = binary.symbols(|name| name.starts_with("gHotSpotVM"))?;
     let memory = process.memory();
     let tables = Tables::read(memory, &symbols)?;
     let field = |name: &str| {
@@ -184,12 +194,15 @@ fn find(jvm: &dyn Runtime, process: &dyn Process) -> Result<Option<Box<dyn Inter
     })))
 }
 
-/// The NUL-terminated string at `address`.
+/// The NUL-terminated string at `address`, clamped to 4 KiB pages so reads
+/// near a page boundary do not fault on an unmapped following page.
 fn c_string(memory: &dyn Memory, address: u64) -> Result<String, Error> {
     let mut text = Vec::new();
     while text.len() < MAX_STRING as usize {
         let at = address.wrapping_add(text.len() as u64);
-        let chunk = bytes_at(memory, "a C string", at, 64)?;
+        let to_page_end = (4096 - (at & 4095)) as usize;
+        let len = to_page_end.min(64).min(MAX_STRING as usize - text.len());
+        let chunk = bytes_at(memory, "a C string", at, len)?;
         match chunk.iter().position(|&b| b == 0) {
             Some(end) => {
                 text.extend(&chunk[..end]);
@@ -247,15 +260,17 @@ impl Tables {
             int("StructEntryOffsetOffset")?,
             int("StructEntryAddressOffset")?,
         );
-        for (entry, name) in entries("Structs", "StructEntryArrayStride", type_name)? {
-            let field = u64_at(memory, "a HotSpot table", entry.wrapping_add(field_name))?;
-            let name = format!("{}::{}", c_string(memory, name)?, c_string(memory, field)?);
-            if u32_at(memory, "a HotSpot table", entry.wrapping_add(is_static))? != 0 {
-                let at = u64_at(memory, "a HotSpot table", entry.wrapping_add(address))?;
-                tables.statics.insert(name, at);
-            } else {
-                let at = u64_at(memory, "a HotSpot table", entry.wrapping_add(offset))?;
-                tables.fields.insert(name, at);
+        for (entry, field) in entries("Structs", "StructEntryArrayStride", field_name)? {
+            let name = u64_at(memory, "a HotSpot table", entry.wrapping_add(type_name))?;
+            if name != 0 {
+                let name = format!("{}::{}", c_string(memory, name)?, c_string(memory, field)?);
+                if u32_at(memory, "a HotSpot table", entry.wrapping_add(is_static))? != 0 {
+                    let at = u64_at(memory, "a HotSpot table", entry.wrapping_add(address))?;
+                    tables.statics.insert(name, at);
+                } else {
+                    let at = u64_at(memory, "a HotSpot table", entry.wrapping_add(offset))?;
+                    tables.fields.insert(name, at);
+                }
             }
         }
         let (type_name, size) = (int("TypeEntryTypeNameOffset")?, int("TypeEntrySizeOffset")?);
@@ -497,6 +512,17 @@ impl Interpreter for HotSpot {
             first_column: None,
             lines,
         })
+    }
+
+    fn identity(&self, memory: &dyn Memory, method: u64) -> Result<Option<u64>, Error> {
+        let layout = &self.layout;
+        let constant = u64_at(memory, "a HotSpot method", method + layout.method_const)?;
+        let pool = u64_at(
+            memory,
+            "a HotSpot method",
+            constant + layout.const_constants,
+        )?;
+        Ok(Some(identity_of((constant, pool))))
     }
 }
 

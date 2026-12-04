@@ -81,18 +81,26 @@ pub(super) fn modified_utf8(bytes: &[u8]) -> String {
         units.push(unit.ok_or(byte));
         at += length;
     }
-    let mut text = String::new();
+    let mut text = String::with_capacity(bytes.len());
     let mut units = units.into_iter().peekable();
+    let push_utf16 = |text: &mut String, slice: &[u16]| {
+        for c in char::decode_utf16(slice.iter().copied()) {
+            match c {
+                Ok(c) => push(text, c),
+                Err(lone) => text.push_str(&format!("\\u{:04x}", lone.unpaired_surrogate())),
+            }
+        }
+    };
     while let Some(unit) = units.next() {
         match unit {
             Ok(high @ 0xd800..0xdc00) => match units.peek() {
                 Some(&Ok(low @ 0xdc00..0xe000)) => {
                     units.next();
-                    text.push_str(&utf16([high, low]));
+                    push_utf16(&mut text, &[high, low]);
                 }
-                _ => text.push_str(&utf16([high])),
+                _ => push_utf16(&mut text, &[high]),
             },
-            Ok(unit) => text.push_str(&utf16([unit])),
+            Ok(unit) => push_utf16(&mut text, &[unit]),
             Err(byte) => text.push_str(&format!("\\u{:04x}", 0xdc00 + u32::from(byte))),
         }
     }

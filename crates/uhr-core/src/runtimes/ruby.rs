@@ -6,7 +6,9 @@
 //!
 //! The offsets are those of Ruby 3.2's headers, which it does not publish.
 
-use super::process::{Binary, binaries, bytes_at, missing, string_bytes, u32_at, u64_at};
+use super::process::{
+    Binary, binaries, bytes_at, identity_of, missing, string_bytes, u32_at, u64_at,
+};
 use super::text;
 use super::{
     ArrayEnd, Code, Copy, Error, Found, Frames, Interpreter, Memory, Process, Read, Record,
@@ -254,13 +256,17 @@ impl CRuby {
                 at,
                 (blocks * BLOCK_BYTES) as usize,
             )?;
-            for block in 0..blocks {
+            'blocks: for block in 0..blocks {
                 for word in 0..8 {
                     let at = (block * BLOCK_BYTES + BLOCK_BITS + 8 * word) as usize;
                     let bits = u64::from_ne_bytes(bytes[at..at + 8].try_into().unwrap());
                     for bit in 0..64 {
                         if bits >> bit & 1 == 1 {
-                            positions.push(IMMEDIATE_POSITIONS + 512 * block + 64 * word + bit);
+                            let pos = IMMEDIATE_POSITIONS + 512 * block + 64 * word + bit;
+                            if pos >= size || positions.len() >= entries as usize {
+                                break 'blocks;
+                            }
+                            positions.push(pos);
                         }
                     }
                 }
@@ -302,7 +308,13 @@ impl Interpreter for CRuby {
         let body = u64_at(memory, "a Ruby iseq", iseq.wrapping_add(ISEQ_BODY))?;
         let field = |offset: u64| u64_at(memory, "a Ruby iseq's body", body.wrapping_add(offset));
         let name = self.string(memory, field(BODY_LABEL)?)?;
-        let file = self.string(memory, field(BODY_PATH)?)?;
+        let path_value = field(BODY_PATH)?;
+        // Eval and synthetic iseqs can hold Qnil (0x08) or other immediates.
+        let file = if path_value <= 0x14 || path_value & 0x7 != 0 {
+            String::new()
+        } else {
+            self.string(memory, path_value).unwrap_or_default()
+        };
         let first_line = u32_at(
             memory,
             "a Ruby iseq's first line",
@@ -325,7 +337,7 @@ impl Interpreter for CRuby {
             body.wrapping_add(BODY_LINES_SIZE),
         )?);
         let mut lines = Vec::new();
-        if entries <= MAX_LINES && size <= MAX_LINES * 64 {
+        if entries > 0 && entries <= MAX_LINES && size <= MAX_LINES * 64 {
             let table = field(BODY_LINES)?;
             let table = bytes_at(
                 memory,
@@ -351,6 +363,13 @@ impl Interpreter for CRuby {
             first_column: first_column.checked_add(1),
             lines,
         })
+    }
+
+    fn identity(&self, memory: &dyn Memory, iseq: u64) -> Result<Option<u64>, Error> {
+        let body = u64_at(memory, "a Ruby iseq", iseq + ISEQ_BODY)?;
+        let encoded = u64_at(memory, "a Ruby iseq's body", body + BODY_ENCODED)?;
+        let label = u64_at(memory, "a Ruby iseq's body", body + BODY_LABEL)?;
+        Ok(Some(identity_of((body, encoded, label))))
     }
 }
 
