@@ -30,29 +30,48 @@ impl Interrupts {
     pub fn interrupt(&self) {
         let _ =
             self.first_ns
-                .compare_exchange(0, (self.clock)(), Ordering::Relaxed, Ordering::Relaxed);
-        self.count.fetch_add(1, Ordering::Relaxed);
+                .compare_exchange(0, (self.clock)(), Ordering::Release, Ordering::Relaxed);
+        self.count.fetch_add(1, Ordering::Release);
     }
 
     /// An interrupt that another process sent to uhr alone, by the number
     /// of its signal, which is passed on to the target. Async-signal-safe.
     pub fn interrupt_sent(&self, signal: i32) {
+        self.sent.store(signal, Ordering::Release);
         self.interrupt();
-        self.sent.store(signal, Ordering::Relaxed);
     }
 
     pub fn count(&self) -> u32 {
-        self.count.load(Ordering::Relaxed)
+        self.count.load(Ordering::Acquire)
     }
 
     /// The number of the signal of the last one another process sent, once.
     pub fn take_sent(&self) -> Option<i32> {
-        Some(self.sent.swap(0, Ordering::Relaxed)).filter(|&signal| signal != 0)
+        Some(self.sent.swap(0, Ordering::AcqRel)).filter(|&signal| signal != 0)
     }
 
     /// When the first came, on the recording's clock.
     pub fn first_ns(&self) -> Option<u64> {
-        let first = self.first_ns.load(Ordering::Relaxed);
+        let first = self.first_ns.load(Ordering::Acquire);
         (first != 0).then_some(first)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sent_interrupt_records_signal_timestamp_and_count() {
+        let interrupts = Interrupts::new(|| 12345);
+        assert_eq!(interrupts.count(), 0);
+        assert_eq!(interrupts.first_ns(), None);
+        assert_eq!(interrupts.take_sent(), None);
+
+        interrupts.interrupt_sent(15);
+        assert_eq!(interrupts.count(), 1);
+        assert_eq!(interrupts.first_ns(), Some(12345));
+        assert_eq!(interrupts.take_sent(), Some(15));
+        assert_eq!(interrupts.take_sent(), None);
     }
 }

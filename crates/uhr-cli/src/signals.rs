@@ -21,10 +21,19 @@ pub struct Handlers {
 }
 
 extern "C" fn interrupt(signal: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
-    // kill, sigqueue and tgkill give codes up to 0, and the kernel's own
-    // signals, such as a terminal's, positive ones.
+    // kill, sigqueue and tgkill give codes up to 0 on Linux, while macOS uses
+    // 0 or positive SI_USER/SI_QUEUE constants for user-sent signals.
     // SAFETY: with SA_SIGINFO, the kernel passes a valid siginfo.
-    if unsafe { (*info).si_code } <= 0 {
+    let code = unsafe { (*info).si_code };
+    #[cfg(target_os = "macos")]
+    let sent = {
+        const SI_USER: libc::c_int = 0x10001;
+        const SI_QUEUE: libc::c_int = 0x10002;
+        code <= 0 || code == SI_USER || code == SI_QUEUE
+    };
+    #[cfg(not(target_os = "macos"))]
+    let sent = code <= 0;
+    if sent {
         INTERRUPTS.interrupt_sent(signal);
     } else {
         INTERRUPTS.interrupt();

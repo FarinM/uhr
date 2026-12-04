@@ -316,9 +316,6 @@ fn launch(
             stopped_ns = interrupts.first_ns();
             break;
         }
-        if let Some(signal) = interrupts.take_sent() {
-            target.signal(signal);
-        }
         ticks.wait();
     }
     // Processes that start from now on, and hellos not yet taken, go on
