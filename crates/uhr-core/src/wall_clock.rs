@@ -71,7 +71,14 @@ pub fn parse_offset(text: &str) -> Result<u64, Error> {
         return Err(Error::NoUnit);
     };
     match number.parse::<f64>() {
-        Ok(value) if value.is_finite() && value >= 0.0 => Ok((value * scale).round() as u64),
+        Ok(value) if value.is_finite() && value >= 0.0 => {
+            let scaled = (value * scale).round();
+            if scaled.is_finite() && scaled <= u64::MAX as f64 {
+                Ok(scaled as u64)
+            } else {
+                Err(Error::NotANumber(number.to_owned()))
+            }
+        }
         _ => Err(Error::NotANumber(number.to_owned())),
     }
 }
@@ -94,10 +101,10 @@ impl WallClock {
     /// CLOCK_REALTIME less the recording's clock. Fails if the system clock
     /// was set during the capture.
     pub fn offset_ns(&self) -> Result<i64, Error> {
-        let offset = |r: &ClockReading| r.realtime_ns - r.time_ns as i64;
+        let offset = |r: &ClockReading| r.realtime_ns.saturating_sub(r.time_ns as i64);
         let (start, end) = (offset(&self.start), offset(&self.end));
-        match end - start {
-            by_ns if by_ns.abs() > SET_NS => Err(Error::ClockSet { by_ns }),
+        match end.saturating_sub(start) {
+            by_ns if by_ns.unsigned_abs() > SET_NS as u64 => Err(Error::ClockSet { by_ns }),
             _ => Ok(start),
         }
     }
@@ -154,7 +161,7 @@ pub fn offsets(
         Some(Time::Offset(ns)) => Some(ns),
         Some(Time::Utc(utc_ns)) => {
             let span = Span::of(manifest)?;
-            let duration = span.end_ns - span.start_ns;
+            let duration = span.end_ns.saturating_sub(span.start_ns);
             let offset = span.offset(utc_ns);
             if offset >= i128::from(duration) {
                 return Err(Error::AfterEnd {

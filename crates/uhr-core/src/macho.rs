@@ -26,7 +26,11 @@ pub(crate) fn slice(data: &[u8], uuid: Option<[u8; 16]>) -> Range<usize> {
     .unwrap_or_default();
     arches
         .into_iter()
-        .map(|(offset, size)| offset as usize..(offset + size) as usize)
+        .filter_map(|(offset, size)| {
+            let start = usize::try_from(offset).ok()?;
+            let end = start.checked_add(usize::try_from(size).ok()?)?;
+            Some(start..end)
+        })
         .find(|range: &Range<usize>| {
             data.get(range.clone())
                 .and_then(|slice| object::File::parse(slice).ok())
@@ -68,8 +72,11 @@ pub(crate) fn function_starts(file: &object::File, data: &[u8]) -> Vec<u64> {
             && command.cmd.get(endian) == macho::LC_FUNCTION_STARTS
         {
             let (offset, size) = (command.dataoff.get(endian), command.datasize.get(endian));
-            return data
-                .get(offset as usize..offset as usize + size as usize)
+            let range = (offset as usize)
+                .checked_add(size as usize)
+                .map(|end| offset as usize..end);
+            return range
+                .and_then(|range| data.get(range))
                 .map_or_else(Vec::new, |bytes| decode_starts(text.address(), bytes));
         }
     }
@@ -93,7 +100,10 @@ pub(crate) fn decode_starts(text: u64, bytes: &[u8]) -> Vec<u64> {
         if delta == 0 {
             break;
         }
-        address += delta;
+        let Some(next) = address.checked_add(delta) else {
+            break;
+        };
+        address = next;
         addresses.push(address);
         (delta, shift) = (0, 0);
     }

@@ -392,8 +392,11 @@ pub fn system_symbols(
                 FrameName::Symbol(name) => Some(name),
                 FrameName::Placeholder(_) => None,
             };
-            let entry = functions.entry(start).or_insert((end, name));
+            let entry = functions.entry(start).or_insert((end, name.clone()));
             entry.0 = entry.0.max(end);
+            if entry.1.is_none() {
+                entry.1 = name;
+            }
         }
         let starts: Vec<u64> = functions.keys().copied().collect();
         for (i, (start, (end, name))) in functions.into_iter().enumerate() {
@@ -923,6 +926,18 @@ fn add_proper_symbols<'data, R: ReadRef<'data>>(
         ) && starts.contains(&address)
         {
             symbols.insert((address, String::from_utf8_lossy(name).into_owned()));
+        }
+    }
+    if let Ok(exports) = object.exports() {
+        for export in exports {
+            if let Some(address) = export
+                .address()
+                .checked_sub(base)
+                .and_then(|a| u32::try_from(a).ok())
+                && starts.contains(&address)
+            {
+                symbols.insert((address, String::from_utf8_lossy(export.name()).into_owned()));
+            }
         }
     }
 }

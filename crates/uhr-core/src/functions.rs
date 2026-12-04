@@ -121,6 +121,8 @@ enum Code<'a> {
     /// Code a runtime compiled or interpreted, which moves from run to run,
     /// by what the runtime called it.
     Jit(Jit<'a>),
+    /// Interpreted code of this runtime with a name but no source file.
+    InterpretedNamed { runtime: &'a str, name: &'a str },
     /// Interpreted code of this runtime that could not be read.
     Unnamed(&'a str),
 }
@@ -276,7 +278,10 @@ impl<'a> Builder<'a> {
     fn function(&mut self, frame: &Frame, code: Code<'a>, make: impl FnOnce() -> Function) -> u32 {
         // The same runtime code in other processes, or other copies of it,
         // is one function.
-        let runtime = matches!(code, Code::Jit(_) | Code::Unnamed(_));
+        let runtime = matches!(
+            code,
+            Code::Jit(_) | Code::InterpretedNamed { .. } | Code::Unnamed(_)
+        );
         let module = module(self.mapping(frame)).filter(|_| !runtime);
         let origin = (!runtime).then_some(frame.origin);
         *self.ids.entry((origin, module, code)).or_insert_with(|| {
@@ -303,7 +308,11 @@ impl<'a> Builder<'a> {
                 name: Some(name.as_str()).filter(|name| !name.is_empty()),
                 start: interpreted_start(code),
             }),
-            _ => Code::Unnamed(&code.runtime),
+            (Some(name), None) => Code::InterpretedNamed {
+                runtime: &code.runtime,
+                name: name.as_str(),
+            },
+            (None, _) => Code::Unnamed(&code.runtime),
         };
         let function = self.function(frame, key, || interpreted_function(code));
         let place = code.file.as_deref().zip(interpreted.line);
@@ -593,9 +602,9 @@ impl Functions {
 fn role(function: &Function, code: Code) -> Role {
     let known = |name: &str| RUNTIMES.iter().find(|r| r.name() == name).map(|r| r.name());
     match code {
-        Code::Jit(Jit::Function { runtime, .. }) | Code::Unnamed(runtime) => {
-            known(runtime).map_or(Role::Other, Role::Program)
-        }
+        Code::Jit(Jit::Function { runtime, .. })
+        | Code::InterpretedNamed { runtime, .. }
+        | Code::Unnamed(runtime) => known(runtime).map_or(Role::Other, Role::Program),
         Code::Jit(Jit::Named(name)) => match jit_code(name) {
             Some(JitCode {
                 runtime,

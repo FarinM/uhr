@@ -177,6 +177,9 @@ impl Image {
             .partition_point(|&(start, _)| start <= address)
             .checked_sub(1)?;
         let (start, name) = &self.functions[index];
+        if *start < code.start {
+            return None;
+        }
         let end = self
             .functions
             .get(index + 1)

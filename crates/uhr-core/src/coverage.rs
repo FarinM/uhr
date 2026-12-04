@@ -37,7 +37,7 @@ impl Coverage {
     pub(crate) fn of(recording: &Recording) -> Self {
         let mut coverage = Coverage {
             lost_events: 0,
-            throttle_events: Some(0),
+            throttle_events: None,
             stacks_at_stack_limit: 0,
             stacks_cut_at_stack_copy: None,
             stacks_not_unwound: None,
@@ -46,6 +46,7 @@ impl Coverage {
             unknown: Vec::new(),
             known_biases: Vec::new(),
         };
+        let mut throttling_unknown = false;
         for stream in &recording.manifest.streams {
             let c = &stream.coverage;
             coverage.lost_events += c.lost_events;
@@ -53,11 +54,16 @@ impl Coverage {
             if let Some(stacks) = stacks {
                 match stacks.throttle_events {
                     Some(throttled) => {
-                        if let Some(total) = coverage.throttle_events.as_mut() {
-                            *total += throttled;
+                        if !throttling_unknown {
+                            *coverage.throttle_events.get_or_insert(0) += throttled;
                         }
                     }
+                    None if matches!(
+                        stream.collector,
+                        crate::recording::Collector::Mach { .. }
+                    ) => {}
                     None => {
+                        throttling_unknown = true;
                         coverage.throttle_events = None;
                         coverage
                             .unknown

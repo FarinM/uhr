@@ -269,15 +269,19 @@ pub(crate) fn counted(recording: &Recording, filter: &Filter) -> Option<CountedC
     let range = match (filter.from_ns, filter.to_ns) {
         (None, None) => None,
         (from, to) => {
-            let interval_ns = manifest.streams.iter().find_map(|s| match s.collector {
-                Collector::Ebpf {
-                    call_interval_ns, ..
-                } => call_interval_ns,
-                Collector::Perf { .. }
-                | Collector::Procfs { .. }
-                | Collector::Mach { .. }
-                | Collector::TaskInfo { .. } => None,
-            })?;
+            let interval_ns = manifest
+                .streams
+                .iter()
+                .find_map(|s| match s.collector {
+                    Collector::Ebpf {
+                        call_interval_ns, ..
+                    } => call_interval_ns,
+                    Collector::Perf { .. }
+                    | Collector::Procfs { .. }
+                    | Collector::Mach { .. }
+                    | Collector::TaskInfo { .. } => None,
+                })
+                .filter(|&ns| ns > 0)?;
             if rows.iter().any(|c| c.interval_start_ns.is_none()) {
                 return None;
             }
@@ -392,9 +396,16 @@ impl Counted {
             below += n;
             below >= rank
         })?;
+        let at_least_ns = if bucket == 0 {
+            0
+        } else {
+            1u64.checked_shl(bucket as u32).unwrap_or(u64::MAX)
+        };
+        let below_ns =
+            (bucket < last).then(|| 1u64.checked_shl((bucket + 1) as u32).unwrap_or(u64::MAX));
         Some(Latency {
-            at_least_ns: if bucket == 0 { 0 } else { 1 << bucket },
-            below_ns: (bucket < last).then(|| 1 << (bucket + 1)),
+            at_least_ns,
+            below_ns,
         })
     }
 }

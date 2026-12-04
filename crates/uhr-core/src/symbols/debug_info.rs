@@ -58,6 +58,7 @@ pub(super) struct DebugInfo<'a> {
     /// LTO builds make for functions inlined from another crate. A unit is
     /// parsed when a reference first reaches it.
     units: Vec<LazyUnit>,
+    dwp: OnceLock<Option<gimli::DwarfPackage<Reader>>>,
 }
 
 struct LazyUnit {
@@ -99,6 +100,7 @@ impl<'a> DebugInfo<'a> {
             files,
             location: Location(path.to_owned()),
             units,
+            dwp: OnceLock::new(),
         }))
     }
 
@@ -168,16 +170,21 @@ impl<'a> DebugInfo<'a> {
             dwarf.make_dwo(&load.parent);
             return Some(Arc::new(dwarf));
         }
-        let Location(path) = self.location.location_for_dwp()?;
-        let data = self.files.read(&path).ok()?;
-        let object = object::File::parse(&*data).ok()?;
-        let endian = endian(&object);
-        let empty = EndianReader::new(Bytes::Decompressed(Arc::from(&[][..])), endian);
-        let package = gimli::DwarfPackage::load(
-            |id| section(&data, 0, &object, id.dwo_name().unwrap_or_default(), endian),
-            empty,
-        )
-        .ok()?;
+        let package = self
+            .dwp
+            .get_or_init(|| {
+                let Location(path) = self.location.location_for_dwp()?;
+                let data = self.files.read(&path).ok()?;
+                let object = object::File::parse(&*data).ok()?;
+                let endian = endian(&object);
+                let empty = EndianReader::new(Bytes::Decompressed(Arc::from(&[][..])), endian);
+                gimli::DwarfPackage::load(
+                    |id| section(&data, 0, &object, id.dwo_name().unwrap_or_default(), endian),
+                    empty,
+                )
+                .ok()
+            })
+            .as_ref()?;
         let dwarf = package.find_cu(load.dwo_id, &load.parent).ok()??;
         Some(Arc::new(dwarf))
     }
@@ -196,13 +203,14 @@ impl<'a> DebugInfo<'a> {
             let entry = unit.entry(offset).ok()?;
             if let Some(AttributeValue::FileIndex(file)) =
                 entry.attr_value(gimli::DW_AT_decl_file).ok()?
+                && let Some(path) = file_path(unit, file)
             {
                 let line = entry
                     .attr_value(gimli::DW_AT_decl_line)
                     .ok()?
                     .and_then(|v| v.udata_value())
                     .and_then(|line| u32::try_from(line).ok());
-                return Some((file_path(unit, file)?, line));
+                return Some((path, line));
             }
             let origin = entry
                 .attr_value(gimli::DW_AT_abstract_origin)
