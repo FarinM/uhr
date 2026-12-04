@@ -257,6 +257,7 @@ impl Regions {
 
     /// A process's exec gave it new memory, so its regions end.
     pub(super) fn exec(&mut self, pid: u32, time: Option<u64>) {
+        self.named.remove(&pid);
         for (_, row) in self.spaces.remove(&pid).unwrap_or_default() {
             self.rows[row].unmapped_ns = Some(time.unwrap_or(0));
         }
@@ -265,9 +266,8 @@ impl Regions {
     /// A forked process starts with its parent's memory, so with copies of
     /// its regions.
     pub(super) fn fork(&mut self, pid: u32, parent: u32, time: Option<u64>) {
-        // What an earlier process with this pid named: the readings of this
-        // one say all it names.
-        self.named.remove(&pid);
+        // End any leftover regions or names from an earlier process with this pid.
+        self.exec(pid, time);
         let Some(regions) = self.spaces.get(&parent).cloned() else {
             return;
         };

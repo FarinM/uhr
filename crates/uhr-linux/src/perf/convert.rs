@@ -123,7 +123,7 @@ pub(super) fn convert(input: Input) -> Result<(Recording, Option<ebpf::Stacks>)>
         state.unwinding = Some(UserUnwinding::new());
     }
     replay(&mut perf_file, record_iter, &events, &input, &mut state)?;
-    end_capture(&mut state, &input);
+    end_capture(&mut state, &input, events.switches.is_some());
 
     let stream = perf_stream(&events, &state, &input);
     let ebpf_stacks = input.ebpf_samples.map(|samples| ebpf::Stacks {
@@ -375,8 +375,8 @@ struct Record<'a> {
 }
 
 /// Sets when the capture started and ended, which its events alone don't
-/// say, and ends the times off CPU there.
-fn end_capture(state: &mut State, input: &Input) {
+/// say, and ends the times off CPU there when context switches were recorded.
+fn end_capture(state: &mut State, input: &Input, has_switches: bool) {
     // Stopping perf ends the capture, which can be long after the last
     // event, and before the target's exit. Attached, it starts when perf
     // samples, which can be long before the first event.
@@ -393,7 +393,9 @@ fn end_capture(state: &mut State, input: &Input) {
         state.end_ns = Some(state.end_ns.map_or(last, |end| end.max(last)));
     }
     state.attached_ns = input.attached_ns;
-    state.finish_off_cpu();
+    if has_switches {
+        state.finish_off_cpu();
+    }
 }
 
 /// The signals perf captured, and those it was asked for and left out.

@@ -145,6 +145,11 @@ impl OffCPU {
     pub(super) fn started(&mut self, thread: ThreadId) {
         self.switched_out.remove(&thread);
         self.switch_stacks.remove(&thread);
+        self.woken.remove(&thread);
+        self.last_in.remove(&thread);
+        self.woken_first.remove(&thread);
+        self.first_on_cpu.remove(&thread);
+        self.first_in.remove(&thread);
     }
 
     /// A thread runs to exit, so what is left of it lost its switch back

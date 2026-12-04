@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::ops::Range;
 use std::sync::Arc;
@@ -34,6 +34,8 @@ struct Process {
     /// Length and last id of the mapping list the unwinder was built from.
     /// Lists only grow, and exec starts a new one.
     built_from: (usize, Option<u32>),
+    /// Disjoint address ranges currently loaded in `unwinder`.
+    loaded: BTreeMap<u64, u64>,
     unwinder: UnwinderX86_64<Data>,
 }
 
@@ -131,19 +133,37 @@ impl Unwinding {
             };
         }
         let built_from = (ids.len(), ids.last().copied());
-        let process = match self.processes.get_mut(&pid) {
-            Some(process) if process.built_from == built_from => process,
-            _ => {
-                let unwinder = build(&mut self.files, ids, mappings);
-                self.processes.insert(
-                    pid,
-                    Process {
-                        built_from,
-                        unwinder,
-                    },
-                );
-                self.processes.get_mut(&pid).unwrap()
+        let reusable = self.processes.get(&pid).is_some_and(|process| {
+            if process.built_from == built_from {
+                return true;
             }
+            let (prev_len, prev_last) = process.built_from;
+            if ids.len() > prev_len && prev_len > 0 && ids.get(prev_len - 1).copied() == prev_last {
+                // Skip rebuilding when newly added mappings are all anonymous
+                // (e.g. JIT pages) and do not shadow any loaded unwind module.
+                ids[prev_len..].iter().all(|&id| {
+                    let m = &mappings[id as usize];
+                    !m.path.starts_with('/') && !overlaps_any(&process.loaded, m.start, m.end)
+                })
+            } else {
+                false
+            }
+        });
+        let process = if reusable {
+            let process = self.processes.get_mut(&pid).unwrap();
+            process.built_from = built_from;
+            process
+        } else {
+            let (unwinder, loaded) = build(&mut self.files, ids, mappings);
+            self.processes.insert(
+                pid,
+                Process {
+                    built_from,
+                    loaded,
+                    unwinder,
+                },
+            );
+            self.processes.get_mut(&pid).unwrap()
         };
 
         let end = sp.saturating_add(stack.len() as u64);
@@ -197,8 +217,9 @@ fn build(
     files: &mut HashMap<(String, Option<String>), Option<Arc<Sections>>>,
     ids: &[u32],
     mappings: &[Mapping],
-) -> UnwinderX86_64<Data> {
+) -> (UnwinderX86_64<Data>, BTreeMap<u64, u64>) {
     let mut unwinder = UnwinderX86_64::new();
+    let mut loaded = BTreeMap::new();
     for (id, pieces) in visible(ids, mappings) {
         let mapping = &mappings[id as usize];
         if !mapping.path.starts_with('/') {
@@ -218,23 +239,72 @@ fn build(
         let bias = mapping.start.wrapping_sub(svma);
         for piece in pieces {
             for (range, debug_frame) in split_by_cfi(&sections, piece, bias) {
+                insert_range(&mut loaded, range.start, range.end);
                 unwinder.add_module(module(&mapping.path, range, bias, &sections, debug_frame));
             }
         }
     }
-    unwinder
+    (unwinder, loaded)
+}
+
+fn overlaps_any(ranges: &BTreeMap<u64, u64>, start: u64, end: u64) -> bool {
+    if let Some((_, &prev_end)) = ranges.range(..=start).next_back()
+        && prev_end > start
+    {
+        return true;
+    }
+    ranges.range(start..end).next().is_some()
+}
+
+fn insert_range(ranges: &mut BTreeMap<u64, u64>, mut start: u64, mut end: u64) {
+    let mut to_remove = Vec::new();
+    if let Some((&s, &e)) = ranges.range(..=start).next_back()
+        && e >= start
+    {
+        start = start.min(s);
+        end = end.max(e);
+        to_remove.push(s);
+    }
+    for (&s, &e) in ranges.range(start..=end) {
+        end = end.max(e);
+        to_remove.push(s);
+    }
+    for s in to_remove {
+        ranges.remove(&s);
+    }
+    ranges.insert(start, end);
 }
 
 /// The address ranges of each mapping that no newer mapping hides, newest
 /// mapping first. Mappings without unwind tables hide older ones too.
 fn visible(ids: &[u32], mappings: &[Mapping]) -> Vec<(u32, Vec<Range<u64>>)> {
-    let mut taken: Vec<Range<u64>> = Vec::new();
+    let mut taken: BTreeMap<u64, u64> = BTreeMap::new();
     let mut result = Vec::new();
     for &id in ids.iter().rev() {
         let mapping = &mappings[id as usize];
-        let range = mapping.start..mapping.end;
-        let pieces = difference(std::slice::from_ref(&range), &taken);
-        taken = merge(taken.into_iter().chain([range]).collect());
+        let (start, end) = (mapping.start, mapping.end);
+        let mut pieces = Vec::new();
+        let mut cursor = start;
+        if let Some((_, &prev_end)) = taken.range(..=start).next_back()
+            && prev_end > cursor
+        {
+            cursor = prev_end.min(end);
+        }
+        for (&s, &e) in taken.range(start..end) {
+            if s > cursor {
+                pieces.push(cursor..s);
+            }
+            if e > cursor {
+                cursor = e.min(end);
+            }
+            if cursor >= end {
+                break;
+            }
+        }
+        if cursor < end {
+            pieces.push(cursor..end);
+        }
+        insert_range(&mut taken, start, end);
         if !pieces.is_empty() {
             result.push((id, pieces));
         }
