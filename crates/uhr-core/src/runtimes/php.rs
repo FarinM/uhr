@@ -7,7 +7,7 @@
 use samply_symbols::object::Architecture;
 
 use super::process::{
-    Binary, binaries, bytes_at, file_name, missing, string_bytes, u32_at, u64_at,
+    Binary, binaries, bytes_at, file_name, identity_of, missing, string_bytes, u32_at, u64_at,
 };
 use super::text;
 use super::{
@@ -49,8 +49,10 @@ const FRAME_COPY: u32 = 56;
 /// The call's flag of a frame native code called into.
 const CALL_TOP: u32 = 1 << 17;
 
-/// What `zend_function` starts with, its type, of which a function of C.
+/// What `zend_function` starts with, its type: C, PHP, or `eval`.
 const INTERNAL_FUNCTION: u64 = 1;
+const USER_FUNCTION: u8 = 2;
+const EVAL_CODE: u8 = 4;
 
 /// In `zend_op_array`, and `zend_class_entry`'s name.
 const FUNCTION_NAME: u64 = 8;
@@ -230,6 +232,10 @@ impl Interpreter for ZendEngine {
     }
 
     fn code(&self, memory: &dyn Memory, function: u64) -> Result<Code, Error> {
+        let kind = bytes_at(memory, "a PHP function", function, 1)?[0];
+        if kind != USER_FUNCTION && kind != EVAL_CODE {
+            return Err(Error::Torn(format!("no PHP function at {function:#x}")));
+        }
         let field = |offset: u64| u64_at(memory, "a PHP function", function.wrapping_add(offset));
         let name = match field(FUNCTION_NAME)? {
             // A file's own code.
@@ -238,12 +244,15 @@ impl Interpreter for ZendEngine {
         };
         let name = match field(FUNCTION_SCOPE)? {
             0 => name,
-            class => {
-                let class = u64_at(memory, "a PHP class", class.wrapping_add(CLASS_NAME))?;
-                format!("{}::{name}", self.string(memory, class)?)
-            }
+            class => match u64_at(memory, "a PHP class", class.wrapping_add(CLASS_NAME))? {
+                0 => name,
+                class_name => format!("{}::{name}", self.string(memory, class_name)?),
+            },
         };
-        let file = self.string(memory, field(FUNCTION_FILE)?)?;
+        let file = match field(FUNCTION_FILE)? {
+            0 => String::new(),
+            file => self.string(memory, file)?,
+        };
         let first_line = u32_at(
             memory,
             "a PHP function",
@@ -255,19 +264,21 @@ impl Interpreter for ZendEngine {
             function.wrapping_add(FUNCTION_OPS),
         )?);
         let mut lines = Vec::new();
-        if ops <= MAX_OPS {
+        if ops > 0 && ops <= MAX_OPS {
             let opcodes = field(FUNCTION_OPCODES)?;
-            let code = bytes_at(
-                memory,
-                "a PHP function's code",
-                opcodes,
-                (ops * OP_SIZE) as usize,
-            )?;
-            let ops = code.as_chunks::<{ OP_SIZE as usize }>().0;
-            for (i, op) in ops.iter().enumerate() {
-                let line = u32::from_ne_bytes(op[OP_LINE..OP_LINE + 4].try_into().unwrap());
-                let at = opcodes.wrapping_add(OP_SIZE * i as u64);
-                lines.push((at..at.wrapping_add(OP_SIZE), line));
+            if opcodes != 0 {
+                let code = bytes_at(
+                    memory,
+                    "a PHP function's code",
+                    opcodes,
+                    (ops * OP_SIZE) as usize,
+                )?;
+                let ops = code.as_chunks::<{ OP_SIZE as usize }>().0;
+                for (i, op) in ops.iter().enumerate() {
+                    let line = u32::from_ne_bytes(op[OP_LINE..OP_LINE + 4].try_into().unwrap());
+                    let at = opcodes.wrapping_add(OP_SIZE * i as u64);
+                    lines.push((at..at.wrapping_add(OP_SIZE), line));
+                }
             }
         }
         Ok(Code {
@@ -277,6 +288,24 @@ impl Interpreter for ZendEngine {
             first_column: None,
             lines,
         })
+    }
+
+    fn identity(&self, memory: &dyn Memory, function: u64) -> Result<Option<u64>, Error> {
+        let kind = bytes_at(memory, "a PHP function", function, 1)?[0];
+        if kind != USER_FUNCTION && kind != EVAL_CODE {
+            return Err(Error::Torn(format!("no PHP function at {function:#x}")));
+        }
+        let field = |offset: u64| u64_at(memory, "a PHP function", function.wrapping_add(offset));
+        let int = |offset: u64| u32_at(memory, "a PHP function", function.wrapping_add(offset));
+        Ok(Some(identity_of((
+            kind,
+            field(FUNCTION_NAME)?,
+            field(FUNCTION_SCOPE)?,
+            field(FUNCTION_OPCODES)?,
+            int(FUNCTION_OPS)?,
+            field(FUNCTION_FILE)?,
+            int(FUNCTION_FIRST_LINE)?,
+        ))))
     }
 }
 
@@ -347,5 +376,89 @@ mod tests {
         assert_eq!(named_version("php"), None);
         assert_eq!(named_version("php-cgi"), None);
         assert_eq!(named_version("libphp8.3.so"), None);
+    }
+
+    #[test]
+    fn reads_php_code_with_null_guards_and_distinguishes_reused_functions() {
+        let mut buf = vec![0u8; 0x1000];
+        let write_u64 = |buf: &mut [u8], at: usize, v: u64| {
+            buf[at..at + 8].copy_from_slice(&v.to_ne_bytes());
+        };
+        let write_u32 = |buf: &mut [u8], at: usize, v: u32| {
+            buf[at..at + 4].copy_from_slice(&v.to_ne_bytes());
+        };
+        let write_zend_str = |buf: &mut [u8], at: usize, s: &str| {
+            write_u64(buf, at + STRING_LENGTH as usize, s.len() as u64);
+            let start = at + STRING_CHARS as usize;
+            buf[start..start + s.len()].copy_from_slice(s.as_bytes());
+        };
+
+        let engine = ZendEngine {
+            found: Found {
+                runtime: "php",
+                version: "8.3.6".into(),
+                walk: Walk {
+                    frames: Frames::Memory {
+                        thread: Thread::Global {
+                            state: 0,
+                            frame: vec![],
+                        },
+                        step: Step::Pointer(FRAME_PREVIOUS),
+                    },
+                    copy: Copy {
+                        from: 0,
+                        bytes: FRAME_COPY,
+                        reads: Vec::new(),
+                    },
+                    frame_pointers: false,
+                    awaits: None,
+                },
+                eval_loop: Vec::new(),
+            },
+        };
+
+        // Eval function with null filename and zero opcodes.
+        let func = 0x100usize;
+        buf[func] = EVAL_CODE;
+        write_zend_str(&mut buf, 0x300, "dynamic");
+        write_u64(&mut buf, func + FUNCTION_NAME as usize, 0x300);
+        write_u32(&mut buf, func + FUNCTION_FIRST_LINE as usize, 7);
+        let mem = Bytes(buf.clone());
+        let code = engine.code(&mem, func as u64).unwrap();
+        assert_eq!(code.name, "dynamic");
+        assert_eq!(code.file, "");
+        assert_eq!(code.first_line, 7);
+        assert!(code.lines.is_empty());
+        let first_id = engine.identity(&mem, func as u64).unwrap().unwrap();
+
+        // Reuse the same op_array address for a user function with opcodes.
+        buf[func] = USER_FUNCTION;
+        write_zend_str(&mut buf, 0x400, "work");
+        write_zend_str(&mut buf, 0x500, "app.php");
+        write_u64(&mut buf, func + FUNCTION_NAME as usize, 0x400);
+        write_u64(&mut buf, func + FUNCTION_FILE as usize, 0x500);
+        write_u32(&mut buf, func + FUNCTION_FIRST_LINE as usize, 12);
+        write_u32(&mut buf, func + FUNCTION_OPS as usize, 1);
+        write_u64(&mut buf, func + FUNCTION_OPCODES as usize, 0x600);
+        write_u32(&mut buf, 0x600 + OP_LINE, 15);
+        let mem = Bytes(buf.clone());
+        let code = engine.code(&mem, func as u64).unwrap();
+        assert_eq!(code.name, "work");
+        assert_eq!(code.file, "app.php");
+        assert_eq!(code.lines, vec![(0x600..0x600 + OP_SIZE, 15)]);
+        let second_id = engine.identity(&mem, func as u64).unwrap().unwrap();
+        assert_ne!(first_id, second_id);
+
+        // Freed / overwritten memory with non-function type byte is rejected.
+        buf[func] = 0;
+        let mem = Bytes(buf);
+        assert!(matches!(
+            engine.identity(&mem, func as u64),
+            Err(Error::Torn(_))
+        ));
+        assert!(matches!(
+            engine.code(&mem, func as u64),
+            Err(Error::Torn(_))
+        ));
     }
 }
