@@ -191,7 +191,7 @@ as Claude Code is with `claude mcp add uhr -- uhr mcp`.
   It reads the recording again when its files changed, as `uhr symbolize`
   changes them.
 - The server gives the client the method to follow, starting with
-  `overview`, as the [agent skill](#agent-skill) would.
+  `overview`, as the [agent skill](#agent-skill) does.
 
 ## Code on runtimes
 
@@ -227,13 +227,17 @@ heavily, and sampling profilers have known biases.
 
 ## Agent skill
 
-Ship instructions that teach a method, not a list of tools:
+[skills/uhr/SKILL.md](../skills/uhr/SKILL.md) ships the skill for CLI and MCP
+agents. It teaches the method rather than listing tools:
 
 1. Call `overview`: is it computing or waiting?
-2. Choose signals from the answer. CPU-bound: stack sampling. Waiting: off-CPU,
-   syscalls, locks. Growing memory: allocations and heap snapshots.
-3. Zoom with `query` and `call_paths`. Check coverage before trusting a result.
-4. Change one thing, record again and run the same queries.
+2. Choose signals and groupings from the answer. CPU-bound: `cpu` by function,
+   line, and call paths (or syscall when in the kernel). Waiting: `off_cpu` by
+   syscall, function, and `waker`. Growing memory: memory readings and
+   `page_faults` by region and function.
+3. Narrow with filters (`under`, `syscalls`, `thread_names`, time range) and
+   check coverage before trusting a result.
+4. Change one thing, record again, and run the same queries.
 
 ## Humans review the evidence
 

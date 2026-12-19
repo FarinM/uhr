@@ -103,6 +103,9 @@ An agent can also read a recording over MCP: `uhr mcp` serves `overview`,
 client, as with `claude mcp add uhr -- uhr mcp`. See the [agent
 interface](docs/agent-interface.md#mcp-server).
 
+For agents that use skills, [skills/uhr/SKILL.md](skills/uhr/SKILL.md) teaches
+the profiling workflow for both MCP and the CLI.
+
 Open the exported file at [Firefox Profiler](https://profiler.firefox.com/)
 to select threads, narrow the time range, and explore call trees, flame graphs,
 waits and memory. Export accepts the same filters as queries. `--json` prints
