@@ -100,8 +100,15 @@ mode and time.
 
 An agent can also read a recording over MCP: `uhr mcp` serves `overview`,
 `query` and `call_paths` on stdin and stdout. Register it with the agent's
-client, as with `claude mcp add uhr -- uhr mcp`. See the [agent
-interface](docs/agent-interface.md#mcp-server).
+client:
+
+```sh
+claude mcp add uhr -- uhr mcp
+codex mcp add uhr -- uhr mcp
+```
+
+Or in any stdio MCP client config, run `uhr` with arguments `["mcp"]`. See the
+[agent interface](docs/agent-interface.md#mcp-server).
 
 For agents that use skills, [skills/uhr/SKILL.md](skills/uhr/SKILL.md) teaches
 the profiling workflow for both MCP and the CLI.
