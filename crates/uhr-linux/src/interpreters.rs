@@ -273,18 +273,45 @@ const THREADS_EVERY_NS: u64 = 200_000_000;
 /// The most thread states uhr reads of a process.
 const MAX_STATES: usize = 1 << 16;
 
+fn start_ticks(pid: u32) -> Option<u64> {
+    let mut bytes = Vec::new();
+    procfs::read(format!("/proc/{pid}/stat"), &mut bytes).ok()?;
+    procfs::stat(&bytes).map(|stat| stat.start_ticks)
+}
+
+struct PidState {
+    exec: u32,
+    start_ticks: Option<u64>,
+    state: State,
+}
+
 fn find(receiver: Receiver<Walked>, mut maps: Maps, frame_pointers: bool) -> Interpreters {
     let mut found = Interpreters::default();
     // By pid: the program it runs, and how far uhr is with it.
-    let mut states: HashMap<u32, (u32, State)> = HashMap::new();
+    let mut states: HashMap<u32, PidState> = HashMap::new();
     let mut memories = Memories::default();
     for walked in receiver {
         let pid = walked.pid;
-        let (exec, state) = states.entry(pid).or_insert((walked.exec, LOOKING));
-        if walked.exec < *exec {
-            // A sample of the program before, which came late.
-            continue;
+        let entry = states.entry(pid).or_insert_with(|| PidState {
+            exec: walked.exec,
+            start_ticks: start_ticks(pid),
+            state: LOOKING,
+        });
+        if walked.exec < entry.exec {
+            // A lower exec count is either a late sample from before an exec
+            // (same start_ticks) or a new process reusing this pid.
+            let current = start_ticks(pid);
+            if current.is_some() && current != entry.start_ticks {
+                entry.exec = walked.exec;
+                entry.start_ticks = current;
+                entry.state = LOOKING;
+                memories.open.remove(&pid);
+            } else {
+                continue;
+            }
         }
+        let exec = &mut entry.exec;
+        let state = &mut entry.state;
         let execed = match state {
             // Where uhr can't tell how many times it exec'd, the programs
             // forget a process's walk when it execs.

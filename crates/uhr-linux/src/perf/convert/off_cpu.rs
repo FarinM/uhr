@@ -33,6 +33,18 @@ pub(super) struct OffCPU {
     /// When each thread was first seen on CPU, and first switched in.
     first_on_cpu: HashMap<ThreadId, u64>,
     first_in: HashMap<ThreadId, u64>,
+    /// Pre-attach state saved when a thread lifetime is retired before the
+    /// capture ends, so a later thread reusing its ID does not overwrite it.
+    retired_pre_attach: Vec<RetiredPreAttach>,
+}
+
+struct RetiredPreAttach {
+    pid: u32,
+    tid: u32,
+    end_ns: Option<u64>,
+    first_in: Option<u64>,
+    first_on_cpu: Option<u64>,
+    wakeup: Option<Wakeup>,
 }
 
 struct SwitchedOut {
@@ -140,6 +152,35 @@ impl OffCPU {
         }
     }
 
+    /// Saves pre-attach state of a retired thread lifetime before a new thread
+    /// reuses its ID (via `fork` or non-main-thread `exec`).
+    pub(super) fn retire(&mut self, thread: &Thread) {
+        if thread.start_ns.is_some() {
+            return;
+        }
+        let key = ThreadId {
+            pid: thread.pid,
+            tid: thread.tid,
+        };
+        let first_in = self.first_in.remove(&key);
+        let first_on_cpu = self.first_on_cpu.remove(&key);
+        let woken_first = self.woken_first.remove(&key);
+        let woken = self.woken.remove(&key);
+        let wakeup = match (first_in, first_on_cpu) {
+            (Some(_), _) => woken_first,
+            (None, None) => woken,
+            (None, Some(_)) => None,
+        };
+        self.retired_pre_attach.push(RetiredPreAttach {
+            pid: thread.pid,
+            tid: thread.tid,
+            end_ns: thread.end_ns,
+            first_in,
+            first_on_cpu,
+            wakeup,
+        });
+    }
+
     /// A thread started with ids an earlier one may have had, whose exit
     /// was lost.
     pub(super) fn started(&mut self, thread: ThreadId) {
@@ -165,7 +206,8 @@ impl OffCPU {
     /// Attached, when the capture started at `attached_from`, a thread
     /// that ran before the capture and first switched in was off CPU from
     /// its start until then, and one never seen all along, for reasons
-    /// unknown. `threads` are every lifetime of every thread.
+    /// unknown. `threads` are the active lifetimes (retired pre-attach
+    /// lifetimes were saved via `retire`).
     pub(super) fn finish<'a>(
         &mut self,
         threads: impl Iterator<Item = &'a Thread>,
@@ -173,6 +215,10 @@ impl OffCPU {
         end_ns: Option<u64>,
     ) {
         if let (Some(start_ns), Some(end_ns)) = (attached_from, end_ns) {
+            let retired = std::mem::take(&mut self.retired_pre_attach);
+            for item in retired {
+                push_pre_attach(&mut self.intervals, item, start_ns, end_ns);
+            }
             for thread in threads {
                 if thread.start_ns.is_some() {
                     continue;
@@ -181,36 +227,26 @@ impl OffCPU {
                     pid: thread.pid,
                     tid: thread.tid,
                 };
-                let (back, on) = (self.first_in.get(&key), self.first_on_cpu.get(&key));
-                let until = match (back, on) {
-                    (Some(&back), None) => back,
-                    (Some(&back), Some(&on)) if back <= on => back,
-                    (None, None) => end_ns,
-                    _ => continue,
+                let first_in = self.first_in.get(&key).copied();
+                let first_on_cpu = self.first_on_cpu.get(&key).copied();
+                let wakeup = match (first_in, first_on_cpu) {
+                    (Some(_), _) => self.woken_first.remove(&key),
+                    (None, None) => self.woken.remove(&key),
+                    (None, Some(_)) => None,
                 };
-                let until = until.min(thread.end_ns.unwrap_or(end_ns));
-                if start_ns < until {
-                    // A wakeup says it had blocked, and one never scheduled
-                    // since still has its own.
-                    let wakeup = match back {
-                        Some(_) => self.woken_first.remove(&key),
-                        None => self.woken.remove(&key),
-                    };
-                    let wakeup = wakeup.filter(|w| (start_ns..=until).contains(&w.time_ns));
-                    let state = match wakeup {
-                        Some(_) => ThreadState::Blocked,
-                        None => ThreadState::Unknown,
-                    };
-                    self.intervals.push(OffCPUInterval {
-                        start_ns,
-                        end_ns: until,
+                push_pre_attach(
+                    &mut self.intervals,
+                    RetiredPreAttach {
                         pid: thread.pid,
                         tid: thread.tid,
-                        state,
-                        stack: None,
+                        end_ns: thread.end_ns,
+                        first_in,
+                        first_on_cpu,
                         wakeup,
-                    });
-                }
+                    },
+                    start_ns,
+                    end_ns,
+                );
             }
         }
         if let Some(end_ns) = end_ns {
@@ -231,6 +267,39 @@ impl OffCPU {
         }
         self.intervals
             .sort_by_key(|i| (i.start_ns, i.pid, i.tid, i.end_ns));
+    }
+}
+
+fn push_pre_attach(
+    intervals: &mut Vec<OffCPUInterval>,
+    item: RetiredPreAttach,
+    start_ns: u64,
+    end_ns: u64,
+) {
+    let until = match (item.first_in, item.first_on_cpu) {
+        (Some(back), None) => back,
+        (Some(back), Some(on)) if back <= on => back,
+        (None, None) => end_ns,
+        _ => return,
+    };
+    let until = until.min(item.end_ns.unwrap_or(end_ns));
+    if start_ns < until {
+        let wakeup = item
+            .wakeup
+            .filter(|w| (start_ns..=until).contains(&w.time_ns));
+        let state = match wakeup {
+            Some(_) => ThreadState::Blocked,
+            None => ThreadState::Unknown,
+        };
+        intervals.push(OffCPUInterval {
+            start_ns,
+            end_ns: until,
+            pid: item.pid,
+            tid: item.tid,
+            state,
+            stack: None,
+            wakeup,
+        });
     }
 }
 
@@ -608,5 +677,26 @@ mod tests {
             .map(|i| (i.tid, i.start_ns, i.end_ns, i.stack))
             .collect();
         assert_eq!(intervals, [(6, 1_010, 1_020, None)]);
+    }
+
+    #[test]
+    fn preserves_pre_attach_state_across_tid_reuse() {
+        let mut state = State::new(127);
+        (state.start_ns, state.end_ns, state.attached_ns) = (Some(100), Some(1_000), Some(100));
+        // Thread 2 was running at attach, exited at 400, and was reused at 500.
+        state.comm(ids(7, 2), "old".into(), false, None);
+        state.off_cpu.seen_on_cpu(ids(7, 2), 150);
+        state.exit(ids(7, 2), Some(400));
+        state.fork(ids(7, 2), Some(ids(7, 1)), Some(500));
+        state.off_cpu.switch_in(ids(7, 2), 600);
+        state.finish_off_cpu();
+
+        // The old thread was on CPU at attach, so reusing its TID must not
+        // fabricate a pre-attach off-CPU interval for it.
+        assert!(
+            state.off_cpu.intervals.is_empty(),
+            "{:?}",
+            state.off_cpu.intervals
+        );
     }
 }

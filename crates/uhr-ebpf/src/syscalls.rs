@@ -63,7 +63,12 @@ pub fn sys_enter(ctx: RawTracePointContext) -> i32 {
     let nr: i64 = ctx.arg(1);
     // A skipped call leaves the thread's entry as its last call's return
     // left it, so its own return counts nothing.
-    if !running() || nr < 0 || SKIPPED.get(nr as u32) == Some(&SKIP) || !active(tgid) {
+    if !running()
+        || nr < 0
+        || nr > u32::MAX as i64
+        || SKIPPED.get(nr as u32) == Some(&SKIP)
+        || !active(tgid)
+    {
         return 0;
     }
     let ns = unsafe { bpf_ktime_get_ns() };

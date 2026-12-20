@@ -28,6 +28,8 @@ pub(super) struct Unwinding {
     files: HashMap<(String, Option<String>), Option<Arc<Sections>>>,
     processes: HashMap<u32, Process>,
     cache: CacheX86_64,
+    #[cfg(test)]
+    builds: usize,
 }
 
 struct Process {
@@ -99,6 +101,8 @@ impl Unwinding {
             files: HashMap::new(),
             processes: HashMap::new(),
             cache: CacheX86_64::new(),
+            #[cfg(test)]
+            builds: 0,
         }
     }
 
@@ -143,7 +147,7 @@ impl Unwinding {
                 // (e.g. JIT pages) and do not shadow any loaded unwind module.
                 ids[prev_len..].iter().all(|&id| {
                     let m = &mappings[id as usize];
-                    !m.path.starts_with('/') && !overlaps_any(&process.loaded, m.start, m.end)
+                    !is_file_mapping(&m.path) && !overlaps_any(&process.loaded, m.start, m.end)
                 })
             } else {
                 false
@@ -154,6 +158,10 @@ impl Unwinding {
             process.built_from = built_from;
             process
         } else {
+            #[cfg(test)]
+            {
+                self.builds += 1;
+            }
             let (unwinder, loaded) = build(&mut self.files, ids, mappings);
             self.processes.insert(
                 pid,
@@ -222,7 +230,7 @@ fn build(
     let mut loaded = BTreeMap::new();
     for (id, pieces) in visible(ids, mappings) {
         let mapping = &mappings[id as usize];
-        if !mapping.path.starts_with('/') {
+        if !is_file_mapping(&mapping.path) {
             continue;
         }
         let key = (mapping.path.clone(), mapping.build_id.clone());
@@ -245,6 +253,11 @@ fn build(
         }
     }
     (unwinder, loaded)
+}
+
+fn is_file_mapping(path: &str) -> bool {
+    const NOT_FILES: [&str; 5] = ["//anon", "/memfd:", "/dev/zero", "/SYSV", "/anon_hugepage"];
+    path.starts_with('/') && !NOT_FILES.iter().any(|prefix| path.starts_with(prefix))
 }
 
 fn overlaps_any(ranges: &BTreeMap<u64, u64>, start: u64, end: u64) -> bool {
@@ -795,17 +808,20 @@ mod tests {
         };
         let mut unwinding = Unwinding::new();
         unwinding.unwind(&copy, 1, &[0], &mappings, 4);
+        assert_eq!(unwinding.builds, 1);
         assert_eq!(unwinding.processes[&1].built_from, (1, Some(0)));
         assert!(!unwinding.processes[&1].loaded.is_empty());
 
-        // Non-overlapping anonymous mapping updates built_from without clearing loaded.
+        // Non-overlapping anonymous mapping updates built_from without rebuilding.
         let before = unwinding.processes[&1].loaded.clone();
         unwinding.unwind(&copy, 1, &[0, 1], &mappings, 4);
+        assert_eq!(unwinding.builds, 1);
         assert_eq!(unwinding.processes[&1].built_from, (2, Some(1)));
         assert_eq!(unwinding.processes[&1].loaded, before);
 
         // Overlapping anonymous mapping hides the code range and forces a rebuild.
         unwinding.unwind(&copy, 1, &[0, 1, 2], &mappings, 4);
+        assert_eq!(unwinding.builds, 2);
         assert_eq!(unwinding.processes[&1].built_from, (3, Some(2)));
         assert!(unwinding.processes[&1].loaded.is_empty());
     }

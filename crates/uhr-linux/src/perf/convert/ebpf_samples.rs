@@ -351,10 +351,11 @@ impl State {
         };
         // Frames before it are the kernel's way to the program, which is
         // longer on arm64, or with another probe on the tracepoint.
-        let own = first_frame_in(&self.wake_functions, &frames).unwrap_or(0);
+        let kernel_end = (header.kernel_frames as usize).min(frames.len());
+        let own = first_frame_in(&self.wake_functions, &frames[..kernel_end]).unwrap_or(0);
         frames.drain(..own);
         let header = &SampleHeader {
-            kernel_frames: header.kernel_frames - own as u32,
+            kernel_frames: (kernel_end - own) as u32,
             ..*header
         };
         let EbpfFrames { stack, unwound, .. } = self.ebpf_frames(header, frames.into_iter(), copy);

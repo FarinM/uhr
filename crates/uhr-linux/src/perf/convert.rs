@@ -875,6 +875,8 @@ impl State {
                 .get(&thread)
                 .is_some_and(|t| t.end_ns.is_some());
             if ended && let Some(earlier) = self.threads.remove(&thread) {
+                self.off_cpu.retire(&earlier);
+                self.off_cpu.started(thread);
                 self.ended.push(earlier);
                 self.thread(thread).start_ns = time;
             }
@@ -898,6 +900,7 @@ impl State {
         }
         // A thread id seen before means the kernel reused it.
         if let Some(earlier) = self.threads.remove(&thread) {
+            self.off_cpu.retire(&earlier);
             self.ended.push(earlier);
         }
         self.off_cpu.started(thread);
@@ -1080,9 +1083,9 @@ impl State {
 
     /// Ends the times off CPU where the capture does.
     fn finish_off_cpu(&mut self) {
-        let threads = self.threads.values().chain(&self.ended);
         let attached_from = self.attached_ns.and(self.start_ns);
-        self.off_cpu.finish(threads, attached_from, self.end_ns);
+        self.off_cpu
+            .finish(self.threads.values(), attached_from, self.end_ns);
     }
 
     fn stack(
