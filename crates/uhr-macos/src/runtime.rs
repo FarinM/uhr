@@ -91,6 +91,9 @@ impl Prober for Probing {
 /// its frames.
 const LEARNING: Duration = Duration::from_millis(50);
 
+/// Longest wait between retries after transient runtime lookup errors.
+const MAX_WAIT: Duration = Duration::from_secs(2);
+
 /// How much of a probe's stack above where its main thread is uhr reads.
 const PROBE_STACK: u64 = 1 << 20;
 
@@ -210,6 +213,7 @@ enum State {
     Looking {
         samples: u64,
         again: Option<Instant>,
+        wait: Duration,
     },
     Walking {
         interpreter: Box<dyn Interpreter>,
@@ -238,6 +242,7 @@ impl Runtime {
             state: State::Looking {
                 samples: 0,
                 again: None,
+                wait: LEARNING,
             },
             code: HashMap::new(),
         }
@@ -252,7 +257,8 @@ impl Runtime {
         interpreters: &mut Interpreters,
         unsupported: &mut Vec<String>,
     ) {
-        let (&State::Looking { samples, .. }, Some(first)) = (&self.state, mappings.first()) else {
+        let (&State::Looking { samples, wait, .. }, Some(first)) = (&self.state, mappings.first())
+        else {
             return;
         };
         let pid = self.program.pid;
@@ -282,16 +288,36 @@ impl Runtime {
                     mapped,
                 };
             }
-            Ok(None) => {}
+            Ok(None) => {
+                self.state = State::Looking {
+                    samples,
+                    again: None,
+                    wait: LEARNING,
+                };
+            }
             Err(error) => match error.retry() {
                 Retry::Soon => {
                     self.state = State::Looking {
                         samples,
                         again: Some(Instant::now() + LEARNING),
+                        wait,
                     };
                 }
-                Retry::Later | Retry::OnceItMapsMore => {
+                Retry::Later => {
+                    debug!(pid, %error, "looking for its runtime again shortly");
+                    self.state = State::Looking {
+                        samples,
+                        again: Some(Instant::now() + wait),
+                        wait: (wait * 2).min(MAX_WAIT),
+                    };
+                }
+                Retry::OnceItMapsMore => {
                     debug!(pid, %error, "looking for its runtime again when it loads more");
+                    self.state = State::Looking {
+                        samples,
+                        again: None,
+                        wait: LEARNING,
+                    };
                 }
                 Retry::Never => {
                     debug!(pid, reason = %error, "not reading the frames of its runtime");

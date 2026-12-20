@@ -13,6 +13,9 @@ use crate::macho::{self, Header};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Image {
     pub path: String,
+    /// The path as dyld listed it, before `MH_EXECUTE` is replaced with the
+    /// kernel's canonical path.
+    pub listed_path: String,
     /// Where its Mach-O header is.
     pub address: u64,
     pub header: Header,
@@ -136,15 +139,24 @@ impl ImageInfos {
     /// The images listed, dyld's own among them. `None` while dyld changes
     /// the list, which it marks by taking the array away.
     pub(crate) fn list(&self, memory: &dyn Memory) -> io::Result<Option<Listed>> {
+        // Read the stamp before the struct so a concurrent dyld update cannot
+        // pair an old count/array with the new stamp.
+        let before = self.timestamp(memory)?;
         let mut infos = [0; field::END];
         memory.read(self.address, &mut infos)?;
         let u32_at = |at: u64| u32::from_ne_bytes(infos[at as usize..][..4].try_into().unwrap());
         let u64_at = |at: u64| u64::from_ne_bytes(infos[at as usize..][..8].try_into().unwrap());
+        if u64_at(field::TIMESTAMP) != before {
+            return Ok(None);
+        }
         let (count, array) = (u32_at(field::COUNT), u64_at(field::ARRAY));
         if array == 0 {
             return Ok(None);
         }
-        let mut entries = vec![0; count as usize * ENTRY_SIZE];
+        let Some(bytes) = (count as usize).checked_mul(ENTRY_SIZE) else {
+            return Ok(None);
+        };
+        let mut entries = vec![0; bytes];
         memory.read(array, &mut entries)?;
         let mut images = Vec::with_capacity(count as usize + 1);
         for entry in entries.as_chunks::<ENTRY_SIZE>().0 {
@@ -163,13 +175,13 @@ impl ImageInfos {
             };
             images.push((dyld, path));
         }
-        // The array can change as it is read, which a stamp that moved
-        // shows.
-        let timestamp = u64_at(field::TIMESTAMP);
-        if self.timestamp(memory)? != timestamp {
+        if self.timestamp(memory)? != before {
             return Ok(None);
         }
-        Ok(Some(Listed { timestamp, images }))
+        Ok(Some(Listed {
+            timestamp: before,
+            images,
+        }))
     }
 }
 
@@ -200,6 +212,7 @@ pub(crate) fn read_image(memory: &dyn Memory, address: u64, path: String) -> io:
     memory.read(address, &mut data)?;
     let header = Header::parse(&data).map_err(io::Error::other)?;
     Ok(Image {
+        listed_path: path.clone(),
         path,
         address,
         header,
@@ -383,5 +396,49 @@ mod tests {
         fake.write(0x1000, &[0; field::END]);
         fake.write(0x1000, &13u32.to_ne_bytes());
         assert!(ImageInfos::at(&fake, 0x1000).is_err());
+    }
+
+    #[test]
+    fn rejects_a_list_whose_stamp_moves_during_the_infos_read() {
+        struct Racing {
+            fake: Fake,
+            stamp_reads: RefCell<u32>,
+        }
+        impl Memory for Racing {
+            fn read(&self, address: u64, buf: &mut [u8]) -> io::Result<()> {
+                self.fake.read(address, buf)?;
+                if address == 0x1000 + field::TIMESTAMP && buf.len() == 8 {
+                    let mut reads = self.stamp_reads.borrow_mut();
+                    *reads += 1;
+                    // Simulate dyld bumping the timestamp right after the
+                    // pre-read check, before `infos` is read.
+                    if *reads == 1 {
+                        self.fake
+                            .write(0x1000 + field::TIMESTAMP, &8u64.to_ne_bytes());
+                    }
+                }
+                Ok(())
+            }
+        }
+        let fake = Fake::default();
+        infos(&fake, 0x1000, 0, 0x2000, 7);
+        let list = ImageInfos::at(&fake, 0x1000).unwrap();
+        let racing = Racing {
+            fake,
+            stamp_reads: RefCell::new(0),
+        };
+        assert_eq!(list.list(&racing).unwrap(), None);
+    }
+
+    #[test]
+    fn read_listed_image_keeps_dylds_listed_path_for_the_executable() {
+        let fake = Fake::default();
+        fake.write(0x1_0000_4000, &macho(0x1_0000_0000));
+        let image = read_listed_image(&fake, 0x1_0000_4000, "./prog".into(), || {
+            Some("/private/tmp/prog".into())
+        })
+        .unwrap();
+        assert_eq!(image.path, "/private/tmp/prog");
+        assert_eq!(image.listed_path, "./prog");
     }
 }

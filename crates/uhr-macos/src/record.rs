@@ -745,7 +745,7 @@ impl Process {
         let gone: Vec<u64> = self
             .images
             .iter()
-            .filter(|(address, image)| current.get(address) != Some(&image.path.as_str()))
+            .filter(|(address, image)| current.get(address) != Some(&image.listed_path.as_str()))
             .map(|(&address, _)| address)
             .collect();
         for address in gone {

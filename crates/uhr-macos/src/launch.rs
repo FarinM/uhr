@@ -400,7 +400,7 @@ pub(crate) fn protected(metadata: &fs::Metadata) -> bool {
 /// `PATH` as the shell finds it, and returns where it is.
 pub(crate) fn check_program(program: &str) -> Result<PathBuf, Error> {
     let path = resolve(program).ok_or_else(|| Error::CommandNotFound(program.to_owned()))?;
-    check_file(&path, None)?;
+    check_file(&path, None, true)?;
     Ok(path)
 }
 
@@ -419,7 +419,7 @@ fn resolve(program: &str) -> Option<PathBuf> {
 }
 
 /// `script` is the script `path` is the interpreter of, if it is one.
-fn check_file(path: &Path, script: Option<&Path>) -> Result<(), Error> {
+fn check_file(path: &Path, script: Option<&Path>, suggest_fix: bool) -> Result<(), Error> {
     let blocked = |detail: String, fix: Option<String>| Err(Error::Blocked { detail, fix });
     let shown = path.display();
     let ran = match script {
@@ -429,9 +429,9 @@ fn check_file(path: &Path, script: Option<&Path>) -> Result<(), Error> {
     let metadata = fs::metadata(path).map_err(|_| Error::CommandNotFound(shown.to_string()))?;
     if protected(&metadata) {
         let fix = match script {
-            Some(script) => interpreter_fix(path, script),
-            None => "Record a build of it outside the system's folders, as Homebrew installs, \
-                     or a program of your own."
+            Some(script) if suggest_fix => interpreter_fix(path, script),
+            _ => "Record a build of it outside the system's folders, as Homebrew installs, \
+                  or a program of your own."
                 .to_owned(),
         };
         return blocked(
@@ -460,7 +460,7 @@ fn check_file(path: &Path, script: Option<&Path>) -> Result<(), Error> {
         let Some(interpreter) = line.split_whitespace().next() else {
             return Ok(());
         };
-        return check_file(Path::new(interpreter), Some(path));
+        return check_file(Path::new(interpreter), Some(path), suggest_fix);
     }
     match FileKind::parse(&bytes[..]) {
         Ok(FileKind::MachO64 | FileKind::MachOFat32 | FileKind::MachOFat64 | FileKind::MachO32) => {
@@ -533,7 +533,7 @@ fn interpreter_fix(interpreter: &Path, script: &Path) -> String {
     let found = named
         .as_deref()
         .and_then(resolve)
-        .filter(|path| check_file(path, None).is_ok());
+        .filter(|path| check_file(path, None, false).is_ok());
     match found {
         Some(path) => format!(
             "Run the script with that interpreter: `uhr record -- {} {}`.",
@@ -582,6 +582,16 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("which runs"), "{error}");
+    }
+
+    #[test]
+    fn self_referential_env_script_does_not_recurse() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("self_env_script");
+        fs::write(&script, format!("#!/usr/bin/env {}\n", script.display())).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let error = check_program(script.to_str().unwrap()).unwrap_err();
+        assert!(matches!(error, Error::Blocked { .. }), "{error}");
     }
 
     #[test]
