@@ -82,9 +82,25 @@ impl<'a> ThreadNames<'a> {
     /// A name set at exactly `time_ns` counts. `None` if the thread had no
     /// known name yet.
     pub(crate) fn at(&self, pid: u32, tid: u32, time_ns: u64) -> Option<&'a str> {
+        self.at_since(pid, tid, None, time_ns)
+    }
+
+    /// Name at `time_ns`, ignoring names recorded before `start_ns` so a
+    /// reused thread id never inherits an earlier lifetime's name.
+    pub(crate) fn at_since(
+        &self,
+        pid: u32,
+        tid: u32,
+        start_ns: Option<u64>,
+        time_ns: u64,
+    ) -> Option<&'a str> {
         let history = self.names.get(&(pid, tid))?;
         let set = history.partition_point(|&(time, _)| time.is_none_or(|t| t <= time_ns));
-        set.checked_sub(1).map(|i| history[i].1)
+        let (time, name) = history[set.checked_sub(1)?];
+        match start_ns {
+            None => Some(name),
+            Some(start) => time.is_some_and(|t| t >= start).then_some(name),
+        }
     }
 
     /// The names the thread had at some point in `from_ns..to_ns`, oldest

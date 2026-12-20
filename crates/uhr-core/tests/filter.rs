@@ -141,3 +141,47 @@ fn time_ranges_match_nothing_without_a_start() {
     };
     assert_eq!(cpu_ns(&recording, from), 0);
 }
+
+#[test]
+fn reused_tid_does_not_inherit_dead_threads_name() {
+    let manifest = Manifest {
+        start_ns: Some(1_000),
+        end_ns: Some(3_000),
+        ..manifest()
+    };
+    let recording = Recording {
+        threads: vec![
+            Thread {
+                pid: 1,
+                tid: 2,
+                parent_pid: None,
+                parent_tid: None,
+                start_ns: None,
+                end_ns: Some(1_500),
+                main: false,
+            },
+            Thread {
+                pid: 1,
+                tid: 2,
+                parent_pid: Some(1),
+                parent_tid: Some(1),
+                start_ns: Some(2_000),
+                end_ns: None,
+                main: false,
+            },
+        ],
+        thread_names: vec![name(2, Some(1_000), "alpha")],
+        frames: vec![frame(Origin::Unresolved, 0x10)],
+        stacks: vec![vec![0]],
+        samples: vec![
+            sample(1, 2, 1_200, Mode::User, 4),
+            sample(1, 2, 2_200, Mode::User, 8),
+        ],
+        ..Recording::new(manifest)
+    };
+    let alpha = Filter {
+        thread_names: vec!["alpha".into()],
+        ..Filter::default()
+    };
+    assert_eq!(cpu_ns(&recording, alpha), 4);
+}

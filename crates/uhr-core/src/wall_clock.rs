@@ -33,6 +33,8 @@ pub enum Error {
     BeforeStart { time: String, start: String },
     #[error("the start of the time range must be before its end")]
     Empty,
+    #[error("time of day is outside the representable range")]
+    ClockOverflow,
     #[error("needs a unit: ns, us, ms or s, as in 1.5s")]
     NoUnit,
     #[error("{0:?} is not a non-negative number")]
@@ -53,7 +55,10 @@ impl FromStr for Time {
     type Err = Error;
 
     fn from_str(text: &str) -> Result<Self, Error> {
-        if text.contains([':', 'T']) || text.get(4..5) == Some("-") {
+        let is_date = text.len() >= 5
+            && text.as_bytes()[..4].iter().all(u8::is_ascii_digit)
+            && text.as_bytes()[4] == b'-';
+        if text.contains([':', 'T']) || is_date {
             parse(text).map(Time::Utc)
         } else {
             parse_offset(text).map(Time::Offset)
@@ -73,7 +78,9 @@ pub fn parse_offset(text: &str) -> Result<u64, Error> {
     match number.parse::<f64>() {
         Ok(value) if value.is_finite() && value >= 0.0 => {
             let scaled = (value * scale).round();
-            if scaled.is_finite() && scaled <= u64::MAX as f64 {
+            // `u64::MAX as f64` rounds up to 2^64, so strict `<` excludes
+            // values that would saturate to `u64::MAX`.
+            if scaled.is_finite() && scaled < u64::MAX as f64 {
                 Ok(scaled as u64)
             } else {
                 Err(Error::NotANumber(number.to_owned()))
@@ -137,14 +144,15 @@ impl Span {
         i128::from(utc_ns) - i128::from(self.offset_ns) - i128::from(self.start_ns)
     }
 
-    fn utc(&self, offset_ns: u64) -> i64 {
-        (self.start_ns + offset_ns) as i64 + self.offset_ns
+    fn utc(&self, offset_ns: u64) -> Result<i64, Error> {
+        let ns = i128::from(self.start_ns) + i128::from(offset_ns) + i128::from(self.offset_ns);
+        i64::try_from(ns).map_err(|_| Error::ClockOverflow)
     }
 }
 
 /// The time of day an offset into the recording was at.
 pub fn utc_of(manifest: &Manifest, offset_ns: u64) -> Result<i64, Error> {
-    Ok(Span::of(manifest)?.utc(offset_ns))
+    Span::of(manifest)?.utc(offset_ns)
 }
 
 /// A time range as offsets into the recording, as filters take it. A time
@@ -166,7 +174,7 @@ pub fn offsets(
             if offset >= i128::from(duration) {
                 return Err(Error::AfterEnd {
                     time: format(utc_ns),
-                    end: format(span.utc(duration)),
+                    end: format(span.utc(duration)?),
                 });
             }
             Some(offset.max(0) as u64)
@@ -181,7 +189,7 @@ pub fn offsets(
             if offset <= 0 {
                 return Err(Error::BeforeStart {
                     time: format(utc_ns),
-                    start: format(span.utc(0)),
+                    start: format(span.utc(0)?),
                 });
             }
             Some(u64::try_from(offset).unwrap_or(u64::MAX))

@@ -371,10 +371,27 @@ impl<'a> Builder<'a> {
                 }
                 _ => unique(tid, row, tid_reused),
             },
-            process_name: leader
-                .and_then(|leader| {
+            process_name: leader_row
+                .and_then(|leader_row| {
+                    let leader = &self.recording.threads[leader_row];
+                    let mains = self.lifetimes.mains(pid);
+                    let next_start = mains
+                        .iter()
+                        .position(|&row| row == leader_row)
+                        .and_then(|i| mains.get(i + 1))
+                        .and_then(|&next| self.recording.threads[next].start_ns);
+                    let leader_end = self
+                        .process_ends
+                        .get(&leader_row)
+                        .copied()
+                        .flatten()
+                        .or(self.recording.manifest.end_ns)
+                        .unwrap_or(u64::MAX);
+                    let name_end = next_start.map_or(leader_end.saturating_add(1), |next| {
+                        next.min(leader_end.saturating_add(1))
+                    });
                     self.names
-                        .of_lifetime(pid, leader.tid, leader.start_ns, time.saturating_add(1))
+                        .of_lifetime(pid, leader.tid, leader.start_ns, name_end)
                         .last()
                         .map(|name| (*name).to_owned())
                 })

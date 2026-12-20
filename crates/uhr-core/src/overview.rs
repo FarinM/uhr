@@ -570,7 +570,10 @@ fn memory(
             MemoryRow {
                 pid,
                 name: main
-                    .and_then(|main| names.at(pid, lifetimes.threads[main].tid, last.time_ns))
+                    .and_then(|main| {
+                        let thread = &lifetimes.threads[main];
+                        names.at_since(pid, thread.tid, thread.start_ns, last.time_ns)
+                    })
                     .map(str::to_owned),
                 readings: readings.len() as u64,
                 first: usage(first),

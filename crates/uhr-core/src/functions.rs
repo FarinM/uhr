@@ -418,9 +418,17 @@ impl<'a> Builder<'a> {
             });
         }
         let address = symbols.and_then(|s| s.function_addresses[frame_id]);
-        let function = self.function(frame, Code::Start(address), || {
-            let name = symbols.and_then(|s| s.names[frame_id].as_ref());
-            let placeholder = match name {
+        let code = match address {
+            Some(address) => Code::Start(Some(address)),
+            None if frame.origin == Origin::Kernel => symbols
+                .and_then(|_| self.recording.kernel_symbol(frame))
+                .map_or(Code::Start(None), |symbol| Code::Unmapped(symbol.start)),
+            None => Code::Start(None),
+        };
+        let frame_name = symbols.and_then(|s| s.names[frame_id].as_ref());
+        let outer_file = inline.last().and_then(|outer| outer.decl_file.as_deref());
+        let function = self.function(frame, code, || {
+            let placeholder = match frame_name {
                 Some(FrameName::Placeholder(label)) => Some(label.clone()),
                 _ => None,
             };
@@ -430,16 +438,36 @@ impl<'a> Builder<'a> {
                     .zip(address)
                     .filter(|_| boundary)
                     .map(|(module, address)| format!("{}+0x{address:x}", module.as_str())),
-                name: name.and_then(FrameName::symbol).map(str::to_owned),
+                name: frame_name.and_then(FrameName::symbol).map(str::to_owned),
                 placeholder,
                 inlined: false,
                 module: mapping.map(|m| m.path.clone()),
                 build_id: mapping.and_then(|m| m.build_id.clone()),
                 function_address: address,
-                file: inline.last().and_then(|outer| outer.decl_file.clone()),
+                file: outer_file.map(str::to_owned),
                 origin: frame.origin,
             }
         });
+        if address.is_some() {
+            let existing = &mut self.functions[function as usize];
+            if existing.name.is_none()
+                && let Some(sym) = frame_name.and_then(FrameName::symbol)
+            {
+                existing.name = Some(sym.to_owned());
+                existing.placeholder = None;
+                if existing.id.is_none() {
+                    existing.id = module
+                        .zip(address)
+                        .map(|(module, address)| format!("{}+0x{address:x}", module.as_str()));
+                }
+                self.roles[function as usize] = role(existing, code);
+            }
+            if existing.file.is_none()
+                && let Some(file) = outer_file
+            {
+                existing.file = Some(file.to_owned());
+            }
+        }
         chain.push(Step {
             function,
             line: self.line(inline.last().and_then(|o| o.file.as_deref().zip(o.line))),
@@ -833,5 +861,158 @@ mod tests {
         assert_eq!(functions.get(ids[0]).name.as_deref(), Some("eval_a"));
         assert_eq!(functions.get(ids[1]).name.as_deref(), Some("eval_b"));
         assert_eq!(functions.get(ids[2]).name, None);
+    }
+
+    #[test]
+    fn upgrades_placeholder_and_missing_file_when_later_frame_has_debug_info() {
+        use crate::recording::{KernelSymbols, Manifest, Mapping, Platform, Recording, Target};
+        use crate::symbols::{InlineFrame, Symbols};
+
+        let manifest = Manifest::new(
+            Platform {
+                os: "linux".into(),
+                arch: "x86_64".into(),
+            },
+            Target {
+                command: vec!["app".into()],
+                launched: true,
+                runtime_support: Some(Vec::new()),
+                exit: None,
+            },
+            KernelSymbols::Saved,
+        );
+        let mut recording = Recording::new(manifest);
+        recording.mappings.push(Mapping {
+            pid: Some(1),
+            start: 0x1000,
+            end: 0x2000,
+            file_offset: 0,
+            path: "/bin/app".into(),
+            build_id: Some("aa".into()),
+            time_ns: None,
+        });
+        recording.frames = vec![
+            Frame {
+                origin: Origin::Binary,
+                address: 0x1100,
+                mapping: Some(0),
+                file_offset: Some(0x100),
+                return_address: false,
+                interpreted: None,
+            },
+            Frame {
+                origin: Origin::Binary,
+                address: 0x1104,
+                mapping: Some(0),
+                file_offset: Some(0x104),
+                return_address: false,
+                interpreted: None,
+            },
+        ];
+        let symbols = Symbols {
+            names: vec![
+                Some(FrameName::Placeholder("fun_100".into())),
+                Some(FrameName::Symbol("work".into())),
+            ],
+            function_addresses: vec![Some(0x100), Some(0x100)],
+            inline: vec![
+                Vec::new(),
+                vec![InlineFrame {
+                    function: Some("work".into()),
+                    file: Some("src/work.c".into()),
+                    line: Some(12),
+                    decl_file: Some("src/work.c".into()),
+                    decl_line: Some(10),
+                }],
+            ],
+            sources: Vec::new(),
+        };
+        let functions = Functions::new(&recording, Some(&symbols));
+        let id0 = functions.leaf(&[0]);
+        let id1 = functions.leaf(&[1]);
+        assert_eq!(id0, id1);
+        let function = functions.get(id0);
+        assert_eq!(function.name.as_deref(), Some("work"));
+        assert_eq!(function.placeholder, None);
+        assert_eq!(function.file.as_deref(), Some("src/work.c"));
+    }
+
+    #[test]
+    fn keeps_mapped_kernel_symbols_without_function_address_apart() {
+        use crate::recording::{
+            KernelSymbol, KernelSymbols, Manifest, Mapping, Platform, Recording, Target,
+        };
+        use crate::symbols::Symbols;
+
+        let manifest = Manifest::new(
+            Platform {
+                os: "linux".into(),
+                arch: "x86_64".into(),
+            },
+            Target {
+                command: vec!["app".into()],
+                launched: true,
+                runtime_support: Some(Vec::new()),
+                exit: None,
+            },
+            KernelSymbols::Saved,
+        );
+        let mut recording = Recording::new(manifest);
+        recording.mappings.push(Mapping {
+            pid: None,
+            start: 0xffff_8000_0000_0000,
+            end: 0xffff_8002_0000_0000,
+            file_offset: 0,
+            path: "[kernel]".into(),
+            build_id: None,
+            time_ns: None,
+        });
+        recording.kernel_symbols = vec![
+            KernelSymbol {
+                start: 0xffff_8001_0000_1000,
+                end: 0xffff_8001_0000_2000,
+                name: "kfn_a".into(),
+                module: None,
+            },
+            KernelSymbol {
+                start: 0xffff_8001_0000_2000,
+                end: 0xffff_8001_0000_3000,
+                name: "kfn_b".into(),
+                module: None,
+            },
+        ];
+        recording.frames = vec![
+            Frame {
+                origin: Origin::Kernel,
+                address: 0xffff_8001_0000_1010,
+                mapping: Some(0),
+                file_offset: None,
+                return_address: false,
+                interpreted: None,
+            },
+            Frame {
+                origin: Origin::Kernel,
+                address: 0xffff_8001_0000_2010,
+                mapping: Some(0),
+                file_offset: None,
+                return_address: false,
+                interpreted: None,
+            },
+        ];
+        let symbols = Symbols {
+            names: vec![
+                Some(FrameName::Symbol("kfn_a".into())),
+                Some(FrameName::Symbol("kfn_b".into())),
+            ],
+            function_addresses: vec![None, None],
+            inline: vec![Vec::new(); 2],
+            sources: Vec::new(),
+        };
+        let functions = Functions::new(&recording, Some(&symbols));
+        let id0 = functions.leaf(&[0]);
+        let id1 = functions.leaf(&[1]);
+        assert_ne!(id0, id1);
+        assert_eq!(functions.get(id0).name.as_deref(), Some("kfn_a"));
+        assert_eq!(functions.get(id1).name.as_deref(), Some("kfn_b"));
     }
 }

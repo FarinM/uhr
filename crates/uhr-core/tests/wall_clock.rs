@@ -185,6 +185,24 @@ fn a_recording_of_nothing_has_no_times_of_day() {
 
 #[test]
 fn rejects_offsets_past_u64_max() {
-    let err = wall_clock::parse_offset("1e30s").unwrap_err();
-    assert!(matches!(err, Error::NotANumber(_)), "{err:?}");
+    for input in ["1e30s", "18446744073709551616ns"] {
+        let err = wall_clock::parse_offset(input).unwrap_err();
+        assert!(matches!(err, Error::NotANumber(_)), "{input}: {err:?}");
+    }
+}
+
+#[test]
+fn parses_scientific_notation_offsets_with_negative_exponent() {
+    assert_eq!("1.5e-3s".parse::<Time>().unwrap(), Time::Offset(1_500_000));
+    assert_eq!(
+        "100e-3s".parse::<Time>().unwrap(),
+        Time::Offset(100_000_000)
+    );
+}
+
+#[test]
+fn utc_of_reports_overflow_instead_of_panicking() {
+    let manifest = manifest();
+    let err = wall_clock::utc_of(&manifest, u64::MAX).unwrap_err();
+    assert!(matches!(err, Error::ClockOverflow), "{err:?}");
 }

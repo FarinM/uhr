@@ -10,7 +10,7 @@ use crate::recording::{
 };
 use crate::regions;
 use crate::syscalls::{self, InSyscall};
-use crate::threads::ThreadNames;
+use crate::threads::{Lifetimes, ThreadNames};
 
 /// Which samples and off-CPU intervals a result covers. An empty list
 /// matches everything. The values in one list are alternatives, and every
@@ -413,6 +413,7 @@ struct Taken {
 
 struct NameMatcher<'a> {
     names: ThreadNames<'a>,
+    lifetimes: Lifetimes,
     /// Many samples share a name, so each name is matched once.
     matched: RefCell<HashMap<&'a str, bool>>,
 }
@@ -421,12 +422,22 @@ impl<'a> NameMatcher<'a> {
     fn new(recording: &'a Recording) -> Self {
         Self {
             names: ThreadNames::new(recording),
+            lifetimes: Lifetimes::new(recording.threads.clone()),
             matched: RefCell::new(HashMap::new()),
         }
     }
 
     fn matches(&self, filter: &Filter, pid: u32, tid: u32, time_ns: u64) -> bool {
-        let Some(name) = self.names.at(pid, tid, time_ns) else {
+        let rows = self.lifetimes.of(pid, tid);
+        let after = self.lifetimes.started(rows, Some(time_ns));
+        let start_ns = after.checked_sub(1).and_then(|i| {
+            let thread = &self.lifetimes.threads[rows[i]];
+            match thread.end_ns {
+                Some(end) if time_ns > end => Some(end.saturating_add(1)),
+                _ => thread.start_ns,
+            }
+        });
+        let Some(name) = self.names.at_since(pid, tid, start_ns, time_ns) else {
             return false;
         };
         *self
