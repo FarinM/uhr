@@ -363,8 +363,8 @@ impl Cache {
         // panic: entries are only replaced or removed.
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         // A directory that cannot be listed is for reading it to refuse.
-        let files = Files::of(dir).ok();
-        if let Some(files) = &files
+        let before = Files::of(dir).ok();
+        if let Some(files) = &before
             && let Some(pos) = entries.iter().position(|(read, _)| read == files)
         {
             let entry = entries.remove(pos);
@@ -375,7 +375,7 @@ impl Cache {
         // Check the manifest before evicting any cached recording so a typo or
         // unreadable path does not drop a valid cache entry.
         recording::read_manifest(dir)?;
-        if let Some(files) = &files {
+        if let Some(files) = &before {
             entries.retain(|(read, _)| read.dir != files.dir);
         }
         // Evict before reading so peak memory stays within MAX_CACHED.
@@ -384,10 +384,14 @@ impl Cache {
         }
         let recording = Recording::read(dir)?;
         let symbols = Symbols::read(dir, &recording)?;
-        let files = Files::of(dir).ok();
+        let after = Files::of(dir).ok();
         let loaded = Arc::new(Loaded { recording, symbols });
-        if let Some(files) = files {
-            entries.push((files, loaded.clone()));
+        // Skip caching if the directory changed mid-read so stale data is
+        // never stored under a newer fingerprint.
+        if let (Some(before), Some(after)) = (before, after)
+            && before == after
+        {
+            entries.push((before, loaded.clone()));
         }
         Ok(loaded)
     }
