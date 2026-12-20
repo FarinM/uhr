@@ -634,14 +634,19 @@ fn frame(stack: &Stack, functions: &Functions, frames: &Frames) -> Result<(Slots
             .filter_map(|&slot| {
                 let fp = slot.checked_sub(code_block)?;
                 let caller = stack.word(fp)?;
-                (stack.word(caller + code_block) == Some(functions.outer.1)).then_some((fp, caller))
+                let caller_block = caller.checked_add(code_block)?;
+                (stack.word(caller_block) == Some(functions.outer.1)).then_some((fp, caller))
             })
             .collect()
     };
     let holds = |slots: Slots, (fp, caller): (u64, u64)| {
         let both = |offset: u64, holds: &dyn Fn(u64, u64) -> bool| {
+            let (Some(a_addr), Some(b_addr)) = (fp.checked_add(offset), caller.checked_add(offset))
+            else {
+                return false;
+            };
             matches!(
-                (stack.word(fp + offset), stack.word(caller + offset)),
+                (stack.word(a_addr), stack.word(b_addr)),
                 (Some(a), Some(b)) if holds(a, b)
             )
         };

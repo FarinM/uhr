@@ -516,11 +516,15 @@ impl Interpreter for HotSpot {
 
     fn identity(&self, memory: &dyn Memory, method: u64) -> Result<Option<u64>, Error> {
         let layout = &self.layout;
-        let constant = u64_at(memory, "a HotSpot method", method + layout.method_const)?;
+        let constant = u64_at(
+            memory,
+            "a HotSpot method",
+            method.wrapping_add(layout.method_const),
+        )?;
         let pool = u64_at(
             memory,
             "a HotSpot method",
-            constant + layout.const_constants,
+            constant.wrapping_add(layout.const_constants),
         )?;
         Ok(Some(identity_of((constant, pool))))
     }

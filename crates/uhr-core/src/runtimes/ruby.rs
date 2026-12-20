@@ -366,9 +366,13 @@ impl Interpreter for CRuby {
     }
 
     fn identity(&self, memory: &dyn Memory, iseq: u64) -> Result<Option<u64>, Error> {
-        let body = u64_at(memory, "a Ruby iseq", iseq + ISEQ_BODY)?;
-        let encoded = u64_at(memory, "a Ruby iseq's body", body + BODY_ENCODED)?;
-        let label = u64_at(memory, "a Ruby iseq's body", body + BODY_LABEL)?;
+        let body = u64_at(memory, "a Ruby iseq", iseq.wrapping_add(ISEQ_BODY))?;
+        let encoded = u64_at(
+            memory,
+            "a Ruby iseq's body",
+            body.wrapping_add(BODY_ENCODED),
+        )?;
+        let label = u64_at(memory, "a Ruby iseq's body", body.wrapping_add(BODY_LABEL))?;
         Ok(Some(identity_of((body, encoded, label))))
     }
 }

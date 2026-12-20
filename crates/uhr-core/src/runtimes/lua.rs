@@ -260,9 +260,13 @@ impl Interpreter for PucLua {
     }
 
     fn identity(&self, memory: &dyn Memory, closure: u64) -> Result<Option<u64>, Error> {
-        let proto = u64_at(memory, "a Lua closure", closure + CLOSURE_PROTO)?;
-        let code = u64_at(memory, "a Lua function", proto + PROTO_CODE)?;
-        let first_line = u32_at(memory, "a Lua function", proto + PROTO_FIRST_LINE)?;
+        let proto = u64_at(memory, "a Lua closure", closure.wrapping_add(CLOSURE_PROTO))?;
+        let code = u64_at(memory, "a Lua function", proto.wrapping_add(PROTO_CODE))?;
+        let first_line = u32_at(
+            memory,
+            "a Lua function",
+            proto.wrapping_add(PROTO_FIRST_LINE),
+        )?;
         Ok(Some(identity_of((proto, code, first_line))))
     }
 }
