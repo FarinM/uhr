@@ -18,13 +18,12 @@ use aya_ebpf::maps::{Array, HashMap, PerCpuArray, ProgramArray, RingBuf};
 use aya_ebpf::programs::{PerfEventContext, TracePointContext};
 use aya_ebpf::{EbpfContext, Global};
 use uhr_ebpf::{
-    MAX_FRAMES, MAX_STACK_COPY, NO_OFFSET, SampleHeader, UserRegisters, WALKED_BYTES, Walk, event,
-    frames, mode, tail_call, walk,
+    ACTIVE, MAX_FRAMES, MAX_STACK_COPY, NO_OFFSET, SampleHeader, UserRegisters, WALKED_BYTES, Walk,
+    event, frames, mode, tail_call, walk,
 };
 
 use crate::counters::count;
-use crate::mappings;
-use crate::targets::{active, current, running};
+use crate::targets::{self, current, running};
 use crate::walk::{self as walker, ROOM};
 
 #[map]
@@ -186,13 +185,23 @@ static TASK_FLAGS: Global<u32> = Global::new(NO_OFFSET);
 #[unsafe(no_mangle)]
 static TASK_EXEC_ID: Global<u32> = Global::new(NO_OFFSET);
 
+/// The current task pointer when either `TASK_FLAGS` or `TASK_EXEC_ID` is known.
+#[inline(always)]
+fn current_task() -> *const u8 {
+    if TASK_FLAGS.load() != NO_OFFSET || TASK_EXEC_ID.load() != NO_OFFSET {
+        unsafe { bpf_get_current_task() as *const u8 }
+    } else {
+        core::ptr::null()
+    }
+}
+
 /// The current task's count of execs, its low 32 bits, or 0 where unknown.
-fn exec() -> u32 {
+#[inline(always)]
+fn exec(task: *const u8) -> u32 {
     let offset = TASK_EXEC_ID.load();
     if offset == NO_OFFSET {
         return 0;
     }
-    let task = unsafe { bpf_get_current_task() } as *const u8;
     let count = unsafe { bpf_probe_read_kernel(task.wrapping_add(offset as usize).cast::<u32>()) };
     count.unwrap_or(0)
 }
@@ -212,10 +221,17 @@ pub fn sample_fault(ctx: PerfEventContext) -> u32 {
 /// Samples the thread the CPU runs at `event`, if it is the target's.
 #[inline(always)]
 fn take(ctx: &PerfEventContext, event: u32) -> u32 {
-    let (tgid, tid) = current();
-    if !running() || !active(tgid) {
+    if !running() {
         return 0;
     }
+    let (tgid, tid) = current();
+    let Some(target) = targets::get(tgid) else {
+        return 0;
+    };
+    if target.state != ACTIVE {
+        return 0;
+    }
+    let mapped = target.mapped as u32;
     let process = walker::of(tgid);
     let stack_bytes = (STACK_BYTES.load() as usize).min(MAX_STACK_COPY);
     if stack_bytes > 0 {
@@ -224,7 +240,7 @@ fn take(ctx: &PerfEventContext, event: u32) -> u32 {
             return 0;
         };
         let sample = unsafe { &mut *sample };
-        let len = fill_copy(ctx, event, sample, stack_bytes);
+        let len = fill_copy(ctx, event, sample, stack_bytes, mapped);
         // Here, in the program: the verifier takes tail calls only from a
         // function that returns a number, and the compiler need not keep
         // `fill_copy` returning one.
@@ -243,9 +259,10 @@ fn take(ctx: &PerfEventContext, event: u32) -> u32 {
         return 0;
     };
     let sample = unsafe { &mut *sample };
+    let task = current_task();
     // A thread running a guest is sampled in the host's code that entered
     // it, which it does not run, so it gets no frames, as in perf.
-    let (ip, mode, kernel, user, ends) = if in_guest() {
+    let (ip, mode, kernel, user, ends) = if in_guest(task) {
         (0, mode::GUEST, 0, 0, false)
     } else {
         let (ip, kernel_mode) = interrupted(unsafe { &(*ctx.ctx).regs });
@@ -264,8 +281,8 @@ fn take(ctx: &PerfEventContext, event: u32) -> u32 {
         kernel_frames: kernel as u32,
         user_frames: user as u32,
         frame_ends: u32::from(ends),
-        exec: exec(),
-        mapped: mappings::count(tgid),
+        exec: exec(task),
+        mapped,
         ..header(event, mode, (tgid, tid))
     };
     if mode != mode::GUEST
@@ -470,16 +487,27 @@ fn finish((status, frames, each): (u32, u32, u32), awaited: u32, walked: *mut u8
 
 /// Puts together a sample with the kernel's frames and a copy of the user
 /// stack, for uhr to unwind, and returns the bytes after its header.
-fn fill_copy(ctx: &PerfEventContext, event: u32, sample: &mut Copy, stack_bytes: usize) -> usize {
+fn fill_copy(
+    ctx: &PerfEventContext,
+    event: u32,
+    sample: &mut Copy,
+    stack_bytes: usize,
+    mapped: u32,
+) -> usize {
     // Not passed in, as a BPF function takes at most five arguments.
     let (tgid, tid) = current();
+    let task = current_task();
     let data = sample.data.as_mut_ptr();
     let regs = unsafe { &(*ctx.ctx).regs };
     let (ip, kernel_mode) = interrupted(regs);
-    let (ip, mode, kernel, user) = if in_guest() {
+    let (ip, mode, kernel, user) = if in_guest(task) {
         (0, mode::GUEST, 0, None)
     } else {
-        let kernel = kernel_stack(ctx, data, 0, stack_limit());
+        let kernel = if kernel_mode {
+            kernel_stack(ctx, data, 0, stack_limit())
+        } else {
+            0
+        };
         let mode = if kernel_mode {
             mode::KERNEL
         } else {
@@ -502,8 +530,8 @@ fn fill_copy(ctx: &PerfEventContext, event: u32, sample: &mut Copy, stack_bytes:
         kernel_frames: kernel as u32,
         stack_bytes: copied as u32,
         copy: u32::from(user.is_some()),
-        exec: exec(),
-        mapped: mappings::count(tgid),
+        exec: exec(task),
+        mapped,
         ..header(event, mode, (tgid, tid))
     };
     len
@@ -699,8 +727,13 @@ fn stacks(
 ) -> (usize, usize, bool) {
     let frames = sample.frames.as_mut_ptr();
     let limit = stack_limit();
-    // Like perf's, the user frames get the room the kernel's leave.
-    let kernel = kernel_stack(ctx, frames.cast(), 0, limit);
+    // Like perf's, the user frames get the room the kernel's leave; in user
+    // mode the kernel unwinder has no frames to return.
+    let kernel = if kernel_mode {
+        kernel_stack(ctx, frames.cast(), 0, limit)
+    } else {
+        0
+    };
     // Never more than the difference, but the verifier needs to see it is
     // no more than the room for frames.
     let room = (limit - kernel).min(MAX_FRAMES);
@@ -732,13 +765,13 @@ fn stacks(
 
 /// Whether the current thread runs a virtual machine's guest, by the task
 /// flag the kernel sets meanwhile, and counts guest time by.
-fn in_guest() -> bool {
+#[inline(always)]
+fn in_guest(task: *const u8) -> bool {
     const PF_VCPU: u32 = 0x1;
     let offset = TASK_FLAGS.load();
     if offset == NO_OFFSET {
         return false;
     }
-    let task = unsafe { bpf_get_current_task() } as *const u8;
     let flags = unsafe { bpf_probe_read_kernel(task.wrapping_add(offset as usize).cast::<u32>()) };
     flags.is_ok_and(|flags| flags & PF_VCPU != 0)
 }

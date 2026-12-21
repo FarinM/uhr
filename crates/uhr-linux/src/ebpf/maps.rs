@@ -5,7 +5,7 @@ use std::ops::{Deref, DerefMut};
 
 use aya::Ebpf;
 use aya::maps::{Array, HashMap, Map, MapData, MapError, PerCpuArray, ProgramArray, RingBuf};
-use uhr_ebpf::{CallKey, Calls, Start};
+use uhr_ebpf::{CallKey, Calls, Start, Target};
 
 use super::Error;
 use crate::interpreters::Maps;
@@ -68,7 +68,7 @@ where
 pub(super) type Kept<'a, K, V> = Named<HashMap<&'a mut MapData, K, V>>;
 
 /// The processes the programs follow, each held before its exec or active.
-pub(super) fn targets(ebpf: &mut Ebpf) -> Result<Kept<'_, u32, u8>, Error> {
+pub(super) fn targets(ebpf: &mut Ebpf) -> Result<Kept<'_, u32, Target>, Error> {
     map(ebpf, "TARGETS")
 }
 
@@ -113,6 +113,7 @@ pub(super) fn tail_calls(ebpf: &mut Ebpf) -> Result<Named<ProgramArray<MapData>>
 pub(super) fn finder_maps(ebpf: &mut Ebpf) -> Result<Maps, Error> {
     Ok(Maps {
         walks: take(ebpf, "WALKS")?.map,
+        has_walks: take(ebpf, "HAS_WALKS")?.map,
         awaits: take(ebpf, "AWAITS")?.map,
         threads: take(ebpf, "THREADS")?.map,
     })

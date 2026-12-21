@@ -77,9 +77,9 @@ impl Sampler {
         wakeups: bool,
         layout: Layout,
     ) -> Result<Self, Error> {
-        let mut rings = vec![samples_ring(ebpf)?];
+        let mut rings = vec![(samples_ring(ebpf)?, true)];
         if wakeups {
-            rings.push(wakeups_ring(ebpf)?);
+            rings.push((wakeups_ring(ebpf)?, false));
         }
         load(ebpf, SAMPLER).map_err(Error::or_not_permitted)?;
         if sampling.fault_period.is_some() {
@@ -292,7 +292,7 @@ struct Reader {
 
 impl Reader {
     fn start(
-        rings: Vec<RingBuf<MapData>>,
+        rings: Vec<(RingBuf<MapData>, bool)>,
         path: &Path,
         walked: Sender<Walked>,
     ) -> Result<Self, Error> {
@@ -304,7 +304,14 @@ impl Reader {
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
             let stop = stop.clone();
-            thread::spawn(move || copy(rings, BufWriter::new(file), &stop, &walked))
+            thread::spawn(move || {
+                copy(
+                    rings,
+                    BufWriter::with_capacity(256 * 1024, file),
+                    &stop,
+                    &walked,
+                )
+            })
         };
         Ok(Self {
             stop,
@@ -348,7 +355,7 @@ fn create_private(path: &Path) -> io::Result<File> {
 }
 
 fn copy(
-    mut rings: Vec<RingBuf<MapData>>,
+    mut rings: Vec<(RingBuf<MapData>, bool)>,
     mut out: BufWriter<File>,
     stop: &AtomicBool,
     walked: &Sender<Walked>,
@@ -356,11 +363,11 @@ fn copy(
     loop {
         // Before the last read, so that it gets every sample from before.
         let stopping = stop.load(Ordering::Acquire);
-        for ring in &mut rings {
+        for (ring, inspect_walked) in &mut rings {
             while let Some(sample) = ring.next() {
                 out.write_all(&(sample.len() as u32).to_le_bytes())?;
                 out.write_all(&sample)?;
-                if let Some(found) = walked_frames(&sample) {
+                if *inspect_walked && let Some(found) = walked_frames(&sample) {
                     // Gone only once uhr stops sampling.
                     let _ = walked.send(found);
                 }

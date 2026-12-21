@@ -142,6 +142,7 @@ fn copy_buffer(cpus: usize) -> u32 {
 pub(super) fn load_all(
     sampling: Option<&Sampling>,
     wakeups: bool,
+    has_skipped: bool,
     layout: Layout,
 ) -> Result<Ebpf, Error> {
     let object = OBJECT.ok_or(Error::NotBuilt)?;
@@ -176,12 +177,14 @@ pub(super) fn load_all(
     let (per_cpu_offsets, preempt_count) = layout
         .preempt_count
         .map_or((0, u64::MAX), |p| (p.per_cpu_offsets, p.at));
+    let has_skipped = u32::from(has_skipped);
     check_namespace()?;
     EbpfLoader::new()
         .map_max_entries("SAMPLES", size)
         .map_max_entries("WAKEUPS", wakeup_size)
         .map_max_entries("COPIES", copies)
         .map_max_entries("WOKEN_COPIES", copies)
+        .override_global("HAS_SKIPPED", &has_skipped, true)
         .override_global("MAX_STACK", &max_stack, CAN_SAMPLE)
         .override_global("STACK_BYTES", &stack_bytes, CAN_SAMPLE)
         .override_global("TASK_FLAGS", &task_flags, CAN_SAMPLE)

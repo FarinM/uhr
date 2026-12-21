@@ -23,8 +23,19 @@ pub const CALL_INTERVAL_SHIFT: u32 = 30;
 pub const SYSCALL_NUMBERS: u32 = 1024;
 
 /// A process's state in `TARGETS`.
-pub const HELD: u8 = 0;
-pub const ACTIVE: u8 = 1;
+pub const HELD: u64 = 0;
+pub const ACTIVE: u64 = 1;
+
+/// A followed process in `TARGETS`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Target {
+    /// `HELD` before its exec or `ACTIVE` once followed.
+    pub state: u64,
+    /// How many times the process has mapped a file's code since the
+    /// programs started.
+    pub mapped: u64,
+}
 
 /// What `RUNNING` holds: whether the capture runs.
 pub mod capture {
@@ -404,6 +415,7 @@ pub struct Walk {
 }
 
 // No padding, which `Pod` needs.
+const _: () = assert!(core::mem::size_of::<Target>() == 16);
 const _: () = assert!(core::mem::size_of::<Start>() == 24);
 const _: () = assert!(core::mem::size_of::<CallKey>() == 24);
 const _: () = assert!(core::mem::size_of::<Calls>() == 16 + 4 * BUCKETS);

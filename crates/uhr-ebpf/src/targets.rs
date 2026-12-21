@@ -6,16 +6,16 @@ use aya_ebpf::helpers::{bpf_get_current_pid_tgid, bpf_get_current_task, bpf_prob
 use aya_ebpf::macros::{map, tracepoint};
 use aya_ebpf::maps::{Array, HashMap, PerCpuArray};
 use aya_ebpf::programs::TracePointContext;
-use uhr_ebpf::{ACTIVE, HELD, NO_OFFSET, capture};
+use uhr_ebpf::{ACTIVE, HELD, NO_OFFSET, Target, capture};
 
 use crate::counters::count;
-use crate::{mappings, syscalls, walk};
+use crate::{syscalls, walk};
 
 const CLONE_THREAD: u64 = 0x10000;
 
 /// By tgid. uhr adds the target.
 #[map]
-static TARGETS: HashMap<u32, u8> = HashMap::with_max_entries(16384, 0);
+static TARGETS: HashMap<u32, Target> = HashMap::with_max_entries(16384, 0);
 
 /// Processes the target started that found `TARGETS` full.
 #[map]
@@ -51,23 +51,47 @@ pub(crate) fn ids(task: *const u8) -> Option<(u32, u32)> {
     if tgid == NO_OFFSET || pid == NO_OFFSET {
         return None;
     }
+    // `pid` and `tgid` are adjacent in `task_struct` on standard kernels;
+    // reading both in one probe avoids a second helper call per wakeup.
+    if pid.wrapping_add(4) == tgid {
+        let pair: [u32; 2] =
+            unsafe { bpf_probe_read_kernel(task.wrapping_add(pid as usize).cast()) }.ok()?;
+        return Some((pair[1], pair[0]));
+    }
+    if tgid.wrapping_add(4) == pid {
+        let pair: [u32; 2] =
+            unsafe { bpf_probe_read_kernel(task.wrapping_add(tgid as usize).cast()) }.ok()?;
+        return Some((pair[0], pair[1]));
+    }
     let read = |offset: u32| unsafe {
         bpf_probe_read_kernel(task.wrapping_add(offset as usize).cast::<u32>()).ok()
     };
     Some((read(tgid)?, read(pid)?))
 }
 
+/// The followed process entry for `tgid`, if any.
+#[inline(always)]
+pub(crate) fn get(tgid: u32) -> Option<&'static Target> {
+    unsafe { TARGETS.get(tgid) }
+}
+
+/// Mutable pointer to the followed process entry for `tgid`, if any.
+#[inline(always)]
+pub(crate) fn get_ptr_mut(tgid: u32) -> Option<*mut Target> {
+    TARGETS.get_ptr_mut(tgid)
+}
+
 /// Whether to count and sample the process `tgid`.
+#[inline(always)]
 pub(crate) fn active(tgid: u32) -> bool {
-    let state = unsafe { TARGETS.get(tgid) };
-    state == Some(&ACTIVE)
+    get(tgid).is_some_and(|target| target.state == ACTIVE)
 }
 
 #[tracepoint]
 pub fn task_newtask(ctx: TracePointContext) -> u32 {
     // The parent runs it, so the current process is the parent.
     let (tgid, _) = current();
-    let Some(&state) = (unsafe { TARGETS.get(tgid) }) else {
+    let Some(target) = get(tgid) else {
         return 0;
     };
     // task:task_newtask has the new task's pid at 8 and its clone flags at
@@ -77,7 +101,11 @@ pub fn task_newtask(ctx: TracePointContext) -> u32 {
     }) else {
         return 0;
     };
-    if flags & CLONE_THREAD == 0 && TARGETS.insert(pid as u32, state, 0).is_err() {
+    let child = Target {
+        state: target.state,
+        mapped: 0,
+    };
+    if flags & CLONE_THREAD == 0 && TARGETS.insert(pid as u32, child, 0).is_err() {
         count(&UNFOLLOWED);
     }
     0
@@ -113,7 +141,6 @@ pub fn sched_process_exit(_ctx: TracePointContext) -> u32 {
     if unsafe { bpf_probe_read_kernel(live.cast::<i32>()) } == Ok(0) {
         let _ = TARGETS.remove(tgid);
         walk::forget(tgid);
-        mappings::forget(tgid);
     }
     0
 }
@@ -134,7 +161,6 @@ pub fn sched_process_free(ctx: TracePointContext) -> u32 {
     }
     let _ = TARGETS.remove(pid as u32);
     walk::forget(pid as u32);
-    mappings::forget(pid as u32);
     0
 }
 
@@ -142,8 +168,11 @@ pub fn sched_process_free(ctx: TracePointContext) -> u32 {
 pub fn sched_process_exec(ctx: TracePointContext) -> u32 {
     // A target held before its exec runs uhr's code until then.
     let (tgid, tid) = current();
-    if unsafe { TARGETS.get(tgid) } == Some(&HELD) {
-        let _ = TARGETS.insert(tgid, ACTIVE, 0);
+    if let Some(target) = get_ptr_mut(tgid) {
+        let target = unsafe { &mut *target };
+        if target.state == HELD {
+            target.state = ACTIVE;
+        }
     }
     // sched:sched_process_exec has the thread's id from before the exec at
     // 16, another when a thread other than the main one exec'd.

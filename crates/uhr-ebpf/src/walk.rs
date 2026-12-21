@@ -12,7 +12,7 @@ use aya_ebpf::helpers::generated::{
     bpf_get_ns_current_pid_tgid, bpf_probe_read_kernel, bpf_probe_read_user,
 };
 use aya_ebpf::macros::map;
-use aya_ebpf::maps::{HashMap, LruHashMap};
+use aya_ebpf::maps::{Array, HashMap, LruHashMap};
 use uhr_ebpf::{
     Awaits, MAX_AWAITED, MAX_FRAMES, MAX_PATH, MAX_READS, MAX_THREADS, MAX_WALKED_BYTES,
     MAX_WALKED_FRAMES, NO_OFFSET, ONE_LIST, Path, Read, WALKED_BYTES, Walk, frames, path_step,
@@ -22,6 +22,11 @@ use uhr_ebpf::{
 /// By tgid. uhr sets a process's walk once it knows its runtime.
 #[map]
 static WALKS: HashMap<u32, Walk> = HashMap::with_max_entries(16384, 0);
+
+/// Non-zero once uhr has inserted any walk into `WALKS`, so native workloads
+/// skip the `WALKS` hash lookup on every sample.
+#[map]
+static HAS_WALKS: Array<u32> = Array::with_max_entries(1, 0);
 
 /// By tgid, for a process whose runtime has functions that wait for one
 /// another off the stack. They are few and each takes room, so that for one
@@ -65,7 +70,11 @@ fn thread_pointer() -> Option<u64> {
 pub(crate) const ROOM: usize = (MAX_WALKED_FRAMES + 1) * (MAX_WALKED_BYTES + 8);
 
 /// How to walk the frames of the process `tgid`, if uhr knows.
+#[inline(always)]
 pub(crate) fn of(tgid: u32) -> Option<&'static Walk> {
+    if HAS_WALKS.get(0) != Some(&1) {
+        return None;
+    }
     unsafe { WALKS.get(tgid) }
 }
 

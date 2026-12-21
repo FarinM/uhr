@@ -46,6 +46,11 @@ static PREEMPT_COUNT: Global<u64> = Global::new(u64::MAX);
 #[unsafe(no_mangle)]
 static PER_CPU_OFFSETS: Global<u64> = Global::new(0);
 
+/// Cached per-CPU address of `preempt_count` (`__per_cpu_offset[cpu] + PREEMPT_COUNT`),
+/// populated lazily on each CPU's first wakeup to save a kernel probe read.
+#[map]
+static PREEMPT_ADDR: PerCpuArray<u64> = PerCpuArray::with_max_entries(1, 0);
+
 /// A wakeup, as `samples::Sample` without interpreter frames.
 #[repr(C)]
 pub struct Woken {
@@ -94,21 +99,28 @@ pub fn sched_waking(ctx: RawTracePointContext) -> i32 {
     let Some(interrupt) = in_interrupt() else {
         return 0;
     };
+    let waker = current();
     let wakeup = Wakeup {
         tgid,
         tid,
         interrupt: u32::from(interrupt),
         pad: 0,
-        comm: bpf_get_current_comm().unwrap_or_default(),
+        // Userspace ignores `comm` for interrupt wakeups.
+        comm: if interrupt {
+            [0; 16]
+        } else {
+            bpf_get_current_comm().unwrap_or_default()
+        },
     };
     // What an interrupt interrupted did not wake the thread, and uhr can
     // name the user frames of the target's threads only.
-    let user = !interrupt && active(current().0);
+    let user = !interrupt && (waker.0 == tgid || active(waker.0));
+    let waker_id = (u64::from(waker.0) << 32) | u64::from(waker.1);
     let stack_bytes = (STACK_BYTES.load() as usize).min(MAX_STACK_COPY);
     if stack_bytes > 0 {
-        woken_with_copy(&ctx, wakeup, user, stack_bytes);
+        woken_with_copy(&ctx, &wakeup, waker_id, user, stack_bytes);
     } else {
-        woken(&ctx, wakeup, user);
+        woken(&ctx, &wakeup, waker_id, user);
     }
     0
 }
@@ -121,18 +133,31 @@ fn in_interrupt() -> Option<bool> {
     const SOFTIRQ: u32 = 0x100;
     // And its `NMI_MASK` and `HARDIRQ_MASK`.
     const INTERRUPT: u32 = 0x00f0_0000 | 0x000f_0000 | SOFTIRQ;
-    let task = unsafe { bpf_get_current_task() };
-    let base = match PER_CPU_OFFSETS.load() {
-        0 => task,
-        offsets => {
+    let offsets = PER_CPU_OFFSETS.load();
+    let softirq_off = TASK_SOFTIRQS.load();
+    let task = if offsets == 0 || softirq_off != NO_OFFSET {
+        unsafe { bpf_get_current_task() }
+    } else {
+        0
+    };
+    let at = if offsets == 0 {
+        task.wrapping_add(PREEMPT_COUNT.load())
+    } else {
+        let slot = PREEMPT_ADDR.get_ptr_mut(0)?;
+        let cached = unsafe { *slot };
+        if cached != 0 {
+            cached
+        } else {
             let cpu = u64::from(unsafe { bpf_get_smp_processor_id() });
-            let at = offsets.wrapping_add(cpu * 8) as *const u64;
-            unsafe { bpf_probe_read_kernel(at) }.ok()?
+            let base_at = offsets.wrapping_add(cpu * 8) as *const u64;
+            let base = unsafe { bpf_probe_read_kernel(base_at) }.ok()?;
+            let addr = base.wrapping_add(PREEMPT_COUNT.load());
+            unsafe { *slot = addr };
+            addr
         }
     };
-    let at = base.wrapping_add(PREEMPT_COUNT.load()) as *const u32;
-    let count = unsafe { bpf_probe_read_kernel(at) }.ok()?;
-    let softirqs = match TASK_SOFTIRQS.load() {
+    let count = unsafe { bpf_probe_read_kernel(at as *const u32) }.ok()?;
+    let softirqs = match softirq_off {
         NO_OFFSET => 0,
         at => {
             let at = task.wrapping_add(u64::from(at)) as *const u32;
@@ -143,7 +168,8 @@ fn in_interrupt() -> Option<bool> {
 }
 
 /// Writes a wakeup with the kernel's frames, and the user's if `user`.
-fn woken(ctx: &RawTracePointContext, wakeup: Wakeup, user: bool) {
+fn woken(ctx: &RawTracePointContext, wakeup: &Wakeup, waker_id: u64, user: bool) {
+    let waker = ((waker_id >> 32) as u32, waker_id as u32);
     let Some(woken) = WOKEN.get_ptr_mut(0) else {
         return;
     };
@@ -169,9 +195,9 @@ fn woken(ctx: &RawTracePointContext, wakeup: Wakeup, user: bool) {
     woken.header = SampleHeader {
         kernel_frames: kernel as u32,
         user_frames: user as u32,
-        ..header(event::WAKEUP, mode::KERNEL, current())
+        ..header(event::WAKEUP, mode::KERNEL, waker)
     };
-    woken.wakeup = wakeup;
+    woken.wakeup = *wakeup;
     // Never past the room for frames, which the verifier needs to see.
     let bytes = ((kernel + user) * FRAME) & (FRAME_WORDS * FRAME - 1);
     output(
@@ -182,7 +208,14 @@ fn woken(ctx: &RawTracePointContext, wakeup: Wakeup, user: bool) {
 
 /// Writes a wakeup with the kernel's frames, and if `user` the user
 /// registers and up to `stack_bytes` of the user stack, for uhr to unwind.
-fn woken_with_copy(ctx: &RawTracePointContext, wakeup: Wakeup, user: bool, stack_bytes: usize) {
+fn woken_with_copy(
+    ctx: &RawTracePointContext,
+    wakeup: &Wakeup,
+    waker_id: u64,
+    user: bool,
+    stack_bytes: usize,
+) {
+    let waker = ((waker_id >> 32) as u32, waker_id as u32);
     let cpu = unsafe { bpf_get_smp_processor_id() };
     let Some(woken) = WOKEN_COPIES.get_ptr_mut(cpu) else {
         return;
@@ -206,9 +239,9 @@ fn woken_with_copy(ctx: &RawTracePointContext, wakeup: Wakeup, user: bool, stack
         kernel_frames: kernel as u32,
         stack_bytes: copied as u32,
         copy: u32::from(registers.is_some()),
-        ..header(event::WAKEUP, mode::KERNEL, current())
+        ..header(event::WAKEUP, mode::KERNEL, waker)
     };
-    woken.wakeup = wakeup;
+    woken.wakeup = *wakeup;
     // Bounded by the most of each part, which the verifier needs to see.
     let bytes = kernel * FRAME
         + match registers {

@@ -4,6 +4,7 @@
 
 use core::ptr;
 
+use aya_ebpf::Global;
 use aya_ebpf::bindings::BPF_NOEXIST;
 use aya_ebpf::helpers::{
     bpf_get_current_comm, bpf_get_current_task, bpf_ktime_get_ns, bpf_probe_read_kernel_str_bytes,
@@ -44,6 +45,11 @@ static EMPTY: PerCpuArray<Calls> = PerCpuArray::with_max_entries(1, 0);
 #[map]
 static SKIPPED: Array<u8> = Array::with_max_entries(SYSCALL_NUMBERS, 0);
 
+/// Non-zero when uhr was asked to skip at least one syscall; when 0 the
+/// verifier drops the `SKIPPED` lookup on every `sys_enter`.
+#[unsafe(no_mangle)]
+static HAS_SKIPPED: Global<u32> = Global::new(0);
+
 /// Calls that found `CALLS` or `STARTS` full.
 #[map]
 static LOST: PerCpuArray<u64> = PerCpuArray::with_max_entries(1, 0);
@@ -58,38 +64,46 @@ static MISSED_RENAMES: PerCpuArray<u64> = PerCpuArray::with_max_entries(1, 0);
 // tracepoints' do.
 #[raw_tracepoint(tracepoint = "sys_enter")]
 pub fn sys_enter(ctx: RawTracePointContext) -> i32 {
-    let (tgid, tid) = current();
-    // The registers, then the syscall's number.
-    let nr: i64 = ctx.arg(1);
-    // A skipped call leaves the thread's entry as its last call's return
-    // left it, so its own return counts nothing.
-    if !running()
-        || nr < 0
-        || nr > u32::MAX as i64
-        || SKIPPED.get(nr as u32) == Some(&SKIP)
-        || !active(tgid)
-    {
+    if !running() {
         return 0;
     }
-    let ns = unsafe { bpf_ktime_get_ns() };
+    // The registers, then the syscall's number.
+    let nr: i64 = ctx.arg(1);
+    if nr < 0 || nr > u32::MAX as i64 {
+        return 0;
+    }
+    let nr = nr as u32;
+    // A skipped call leaves the thread's entry as its last call's return
+    // left it, so its own return counts nothing.
+    if HAS_SKIPPED.load() != 0 && SKIPPED.get(nr) == Some(&SKIP) {
+        return 0;
+    }
+    let (tgid, tid) = current();
     match STARTS.get_ptr_mut(tid) {
         // Only this thread writes these, and `task_rename` the name.
         Some(slot) => unsafe {
-            if (*slot).tgid != tgid {
+            let slot = &mut *slot;
+            if slot.tgid != tgid {
+                if !active(tgid) {
+                    return 0;
+                }
                 ptr::write_volatile(
-                    &raw mut (*slot).name,
+                    &raw mut slot.name,
                     named(bpf_get_current_comm().unwrap_or_default()),
                 );
+                slot.tgid = tgid;
             }
-            (*slot).ns = ns;
-            (*slot).tgid = tgid;
-            (*slot).nr = nr as u32;
+            slot.ns = bpf_ktime_get_ns();
+            slot.nr = nr;
         },
         None => {
+            if !active(tgid) {
+                return 0;
+            }
             let start = Start {
-                ns,
+                ns: unsafe { bpf_ktime_get_ns() },
                 tgid,
-                nr: nr as u32,
+                nr,
                 name: named(bpf_get_current_comm().unwrap_or_default()),
             };
             if STARTS.insert(tid, start, 0).is_err() {

@@ -11,7 +11,7 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 
-use aya::maps::{HashMap as BpfHashMap, MapData, MapError};
+use aya::maps::{Array as BpfArray, HashMap as BpfHashMap, MapData, MapError};
 use rustix::io::Errno;
 use tracing::{debug, warn};
 use uhr_core::error::with_causes;
@@ -159,6 +159,7 @@ pub(crate) struct Finder {
 /// state each thread runs in.
 pub(crate) struct Maps {
     pub(crate) walks: BpfHashMap<MapData, u32, uhr_ebpf::Walk>,
+    pub(crate) has_walks: BpfArray<MapData, u32>,
     pub(crate) awaits: BpfHashMap<MapData, u32, uhr_ebpf::Awaits>,
     pub(crate) threads: BpfHashMap<MapData, u32, u64>,
 }
@@ -656,6 +657,7 @@ fn look(
         warn!(pid, %error, "telling uhr's eBPF programs how to walk its frames");
         return Err(Unsupported::Walk(error));
     }
+    let _ = maps.has_walks.set(0, 1, 0);
     debug!(
         pid,
         runtime = interpreter.runtime(),

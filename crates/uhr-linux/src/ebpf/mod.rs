@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use aya::Ebpf;
 use syscalls::Sysno;
 use uhr_core::recording::SyscallCalls;
-use uhr_ebpf::{ACTIVE, HELD, MAX_FRAMES, capture};
+use uhr_ebpf::{ACTIVE, HELD, MAX_FRAMES, Target, capture};
 
 use self::counter::Counter;
 use self::load::{Layout, load_all};
@@ -211,12 +211,13 @@ impl Programs {
     /// `held` before its exec, from the exec.
     pub(crate) fn start(pid: u32, held: bool, options: &Options) -> Result<Self, Error> {
         let wakeups = options.wakeups && options.sampling.is_some();
+        let has_skipped = options.syscalls && !options.skipped.is_empty();
         let layout = Layout::read(wakeups);
-        let mut ebpf = load_all(options.sampling.as_ref(), wakeups, layout)?;
+        let mut ebpf = load_all(options.sampling.as_ref(), wakeups, has_skipped, layout)?;
         let state = if held { HELD } else { ACTIVE };
         let mut targets = targets(&mut ebpf)?;
         targets
-            .insert(pid, state, 0)
+            .insert(pid, Target { state, mapped: 0 }, 0)
             .map_err(|e| targets.error(e).or_not_permitted())?;
         let let_go = if layout.exits.is_some() {
             LET_GO
@@ -355,7 +356,7 @@ impl Programs {
 /// goes on without the one that counts the times processes map code, so
 /// why that can't load, if it can't, comes apart.
 pub fn check() -> Result<Option<Error>, Error> {
-    let mut ebpf = load_all(None, false, Layout::default())?;
+    let mut ebpf = load_all(None, false, false, Layout::default())?;
     let mut unmapped = None;
     for program in all_programs().filter(|program| CAN_SAMPLE || !program.samples) {
         match load(&mut ebpf, program) {

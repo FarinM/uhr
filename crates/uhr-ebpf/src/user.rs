@@ -7,10 +7,11 @@ use core::mem::size_of;
 use aya::Pod;
 
 use crate::{
-    Awaits, CallKey, Calls, Read, SampleHeader, Start, UserRegisters, Wakeup, Walk, event,
+    Awaits, CallKey, Calls, Read, SampleHeader, Start, Target, UserRegisters, Wakeup, Walk, event,
 };
 
 // SAFETY: plain data of fixed layout without padding.
+unsafe impl Pod for Target {}
 unsafe impl Pod for Start {}
 unsafe impl Pod for CallKey {}
 unsafe impl Pod for Calls {}
