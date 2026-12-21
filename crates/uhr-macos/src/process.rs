@@ -47,9 +47,19 @@ pub(crate) fn path(pid: u32) -> Option<String> {
     (len > 0).then(|| String::from_utf8_lossy(&buffer[..len as usize]).into_owned())
 }
 
-/// How many threads its task has, which a process can read of another of
-/// its user's without its task port.
-pub(crate) fn thread_count(pid: u32) -> Option<usize> {
+/// Process-level thread and activity counters from `PROC_PIDTASKINFO`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TaskInfo {
+    pub threads: usize,
+    pub running: u32,
+    pub total_user: u64,
+    pub total_system: u64,
+    pub context_switches: i32,
+}
+
+/// Reads process-level thread count and activity counters without needing the
+/// task port.
+pub(crate) fn task_info(pid: u32) -> Option<TaskInfo> {
     let mut info = MaybeUninit::<libc::proc_taskinfo>::zeroed();
     let size = mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
     // SAFETY: `info` has room for `size` bytes.
@@ -62,8 +72,18 @@ pub(crate) fn thread_count(pid: u32) -> Option<usize> {
             size,
         )
     };
+    if written != size {
+        return None;
+    }
     // SAFETY: the kernel filled it.
-    (written == size).then(|| unsafe { info.assume_init() }.pti_threadnum as usize)
+    let info = unsafe { info.assume_init() };
+    Some(TaskInfo {
+        threads: info.pti_threadnum as usize,
+        running: info.pti_numrunning as u32,
+        total_user: info.pti_total_user,
+        total_system: info.pti_total_system,
+        context_switches: info.pti_csw,
+    })
 }
 
 pub(crate) fn parent(pid: u32) -> Option<u32> {
@@ -175,7 +195,7 @@ mod tests {
         assert!(name(pid).is_some());
         assert!(path(pid).is_some_and(|path| path.starts_with('/')));
         assert_eq!(parent(pid), Some(std::os::unix::process::parent_id()));
-        assert!(thread_count(pid).is_some_and(|count| count >= 1));
+        assert!(task_info(pid).is_some_and(|info| info.threads >= 1));
         assert!(!command_line(pid).unwrap().is_empty());
     }
 }

@@ -449,6 +449,12 @@ them 999 times a second by default (`-F`), at fixed deadlines.
 - A waiting thread whose CPU time did not move since the last poll ran none
   of its code, so its stack is the one it had: the kernel brings a thread's
   count up to date as it blocks, and an idle thread costs one call. A thread
+  that stays waiting with unchanged CPU time backs off its polling interval up
+  to 10 ms (staggered across ticks), snapping back to every tick at the first
+  poll that sees it run; a completely idle process skips per-thread polls
+  altogether while `PROC_PIDTASKINFO` shows no running threads and unchanged
+  CPU time, context switches and thread count, resuming per-thread polls on
+  the first tick those counters move. A thread
   that can run is held still and walked at every poll, whether or not its
   count moved: the kernel counts the time of a thread on a CPU only as it
   enters the kernel. On an M5, a quarter of 1 ms polls of a thread that

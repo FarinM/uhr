@@ -140,6 +140,9 @@ const IMAGE_INTERVAL: Duration = Duration::from_millis(50);
 /// sample.
 const IMAGE_RECHECK: Duration = Duration::from_millis(10);
 
+/// Maximum interval between polls of a thread that stays idle and waiting.
+const MAX_IDLE_INTERVAL: Duration = Duration::from_millis(10);
+
 /// How often each process's memory is read.
 pub const MEMORY_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -734,6 +737,18 @@ struct Process {
     thread_ports: HashSet<mach_port_t>,
     /// Threads whose ids don't fit the recording's, by the same names.
     unnumbered: HashMap<mach_port_t, Port>,
+    /// Last `PROC_PIDTASKINFO` activity snapshot observed when every thread was
+    /// waiting with unchanged CPU time; matching values with `running == 0`
+    /// let a completely idle process skip per-thread polls.
+    idle_task_activity: Option<(u64, u64, i32)>,
+    /// `PROC_PIDTASKINFO` activity counters from the previous tick, used to
+    /// detect when a staggered-backoff process has gone completely quiet so we
+    /// can run one verifying pass and latch `idle_task_activity`.
+    prev_task_activity: Option<(u64, u64, i32)>,
+    /// Whether the most recent tick fast-skipped this entire process, holding
+    /// the last timestamp at which `PROC_PIDTASKINFO` proved every thread was
+    /// still alive and waiting with unchanged CPU time.
+    idle_verified_ns: Option<u64>,
     memory_due: Instant,
 }
 
@@ -743,6 +758,12 @@ struct Followed {
     timeline: Timeline,
     raw_name: [u8; 64],
     name_len: u8,
+    /// Consecutive polls where this thread stayed waiting with unchanged CPU time.
+    idle_polls: u32,
+    /// Ticks remaining before polling this idle thread again.
+    skip_ticks: u32,
+    /// Whether this thread was skipped on the most recent tick.
+    skipped: bool,
     /// Its row in the threads table.
     row: usize,
 }
@@ -778,6 +799,9 @@ impl Process {
             threads: Vec::new(),
             thread_ports: HashSet::new(),
             unnumbered: HashMap::new(),
+            idle_task_activity: None,
+            prev_task_activity: None,
+            idle_verified_ns: None,
             memory_due: Instant::now(),
         }
     }
@@ -891,16 +915,18 @@ impl Process {
             .filter(|threads| !threads.is_empty())
     }
 
-    /// Polls each thread through the port uhr holds for it, which costs an
-    /// idle thread one call, and lists the task's threads only when the
-    /// kernel counts others than uhr follows, or one could not be polled, as
-    /// one that exited. `first` is the process's first poll. Returns whether
-    /// the process is still there.
+    /// Polls each thread through the port uhr holds for it, backing off polls
+    /// for threads that stay waiting with unchanged CPU time and fast-skipping
+    /// completely idle processes via `PROC_PIDTASKINFO`. Lists the task's
+    /// threads only when the kernel counts others than uhr follows, or one
+    /// could not be polled, as one that exited. `first` is the process's first
+    /// poll. Returns whether the process is still there.
     fn poll(
         &mut self,
         tables: &mut Tables,
         counts: &mut Counts,
         off_cpu: bool,
+        idle_max_stride: u32,
         first: bool,
     ) -> bool {
         if first || self.images_checked.elapsed() >= IMAGE_INTERVAL {
@@ -909,26 +935,98 @@ impl Process {
         if self.runtime.looks_again() {
             self.look_for_runtime(tables);
         }
+        let task_info = (!first).then(|| process::task_info(self.pid)).flatten();
+        let activity = task_info.map(|ti| (ti.total_user, ti.total_system, ti.context_switches));
+        let followed_count = self.threads.len() + self.unnumbered.len();
+        if !first
+            && self.unnumbered.is_empty()
+            && let Some(ti) = task_info
+            && ti.threads == followed_count
+            && ti.running == 0
+            && activity == self.idle_task_activity
+        {
+            self.idle_verified_ns = Some(monotonic_ns());
+            return true;
+        }
+        let idle_verified_ns = self.idle_verified_ns.take();
+        let woke_from_idle = idle_verified_ns.is_some();
+        // If every thread is already in idle backoff and task counters stopped
+        // moving, verify every thread once so we can latch `idle_task_activity`.
+        let verify_all_idle = !first
+            && self.idle_task_activity.is_none()
+            && self.unnumbered.is_empty()
+            && !self.threads.is_empty()
+            && task_info.is_some_and(|ti| ti.running == 0 && ti.threads == followed_count)
+            && activity.is_some()
+            && activity == self.prev_task_activity
+            && self.threads.iter().all(|t| t.idle_polls > 0);
+        self.prev_task_activity = activity;
+        let poll_all = first || woke_from_idle || verify_all_idle;
         let tick_ns = monotonic_ns();
         let mut threads = std::mem::take(&mut self.threads);
+        // Advance every thread to the last tick `PROC_PIDTASKINFO` proved the
+        // whole process idle, so a thread that just woke onto a runqueue on
+        // this tick doesn't attribute the whole idle span to `Runnable`.
+        if let Some(verified_ns) = idle_verified_ns {
+            for followed in &mut threads {
+                followed
+                    .timeline
+                    .advance_idle(verified_ns, &mut tables.polled);
+            }
+        }
         let mut any_lost = false;
+        let mut all_idle = !threads.is_empty();
         for followed in &mut threads {
+            if !poll_all && followed.skip_ticks > 0 {
+                followed.skip_ticks -= 1;
+                followed.skipped = true;
+                all_idle = false;
+                continue;
+            }
+            followed.skipped = false;
             let polled = thread_basic_info(&followed.port)
                 .ok()
                 .and_then(|basic| self.sample(tables, counts, followed, basic, first, tick_ns));
             match polled {
                 Some((poll, renamed)) => {
-                    followed.add(poll, renamed.as_ref(), &self.name, self.pid, tables)
+                    let stayed_idle = poll.stack.is_none() && poll.state == RunState::Waiting;
+                    followed.add(poll, renamed.as_ref(), &self.name, self.pid, tables);
+                    if stayed_idle {
+                        let prev = idle_stride(followed.idle_polls, idle_max_stride);
+                        followed.idle_polls = followed.idle_polls.saturating_add(1);
+                        let next = idle_stride(followed.idle_polls, idle_max_stride);
+                        // Stagger when stepping to a wider stride so threads that
+                        // went idle together spread evenly across ticks.
+                        followed.skip_ticks = if next > prev {
+                            followed.tid % next
+                        } else {
+                            next - 1
+                        };
+                    } else {
+                        followed.idle_polls = 0;
+                        followed.skip_ticks = 0;
+                        all_idle = false;
+                    }
                 }
-                None => any_lost = true,
+                None => {
+                    any_lost = true;
+                    all_idle = false;
+                }
             }
         }
         self.threads = threads;
+        self.idle_task_activity = if all_idle && self.unnumbered.is_empty() {
+            task_info
+                .filter(|ti| ti.running == 0 && ti.threads == self.threads.len())
+                .map(|ti| (ti.total_user, ti.total_system, ti.context_switches))
+        } else {
+            None
+        };
         let followed = self.threads.len() + self.unnumbered.len();
         if !first
             && !any_lost
             && self.unnumbered.is_empty()
-            && process::thread_count(self.pid) == Some(followed)
+            && task_info.is_some_and(|ti| ti.threads == followed)
         {
             return true;
         }
@@ -993,6 +1091,9 @@ impl Process {
             timeline: Timeline::new(self.pid, tid, off_cpu),
             raw_name,
             name_len: raw.len() as u8,
+            idle_polls: 0,
+            skip_ticks: 0,
+            skipped: false,
             row: tables.threads.len(),
         };
         let tick_ns = monotonic_ns();
@@ -1176,9 +1277,71 @@ impl Process {
         ))
     }
 
+    /// Brings any threads skipped on the last tick up to date at capture end
+    /// without re-polling active threads that were already polled. Returns
+    /// whether any thread's timeline advanced.
+    fn finish_skipped(&mut self, tables: &mut Tables, counts: &mut Counts) -> bool {
+        if let Some(verified_ns) = self.idle_verified_ns.take() {
+            let still_idle = self.unnumbered.is_empty()
+                && process::task_info(self.pid).is_some_and(|ti| {
+                    ti.running == 0
+                        && ti.threads == self.threads.len()
+                        && Some((ti.total_user, ti.total_system, ti.context_switches))
+                            == self.idle_task_activity
+                });
+            if still_idle {
+                let now = monotonic_ns();
+                for followed in &mut self.threads {
+                    followed.timeline.advance_idle(now, &mut tables.polled);
+                }
+                return true;
+            }
+            let tick_ns = monotonic_ns();
+            let mut threads = std::mem::take(&mut self.threads);
+            for followed in &mut threads {
+                followed
+                    .timeline
+                    .advance_idle(verified_ns, &mut tables.polled);
+                if let Some((poll, renamed)) = thread_basic_info(&followed.port)
+                    .ok()
+                    .and_then(|basic| self.sample(tables, counts, followed, basic, false, tick_ns))
+                {
+                    followed.add(poll, renamed.as_ref(), &self.name, self.pid, tables);
+                }
+            }
+            self.threads = threads;
+            return true;
+        }
+        if !self.threads.iter().any(|t| t.skipped) {
+            return false;
+        }
+        let tick_ns = monotonic_ns();
+        let mut threads = std::mem::take(&mut self.threads);
+        for followed in &mut threads {
+            if !followed.skipped {
+                continue;
+            }
+            followed.skipped = false;
+            if let Some((poll, renamed)) = thread_basic_info(&followed.port)
+                .ok()
+                .and_then(|basic| self.sample(tables, counts, followed, basic, false, tick_ns))
+            {
+                followed.add(poll, renamed.as_ref(), &self.name, self.pid, tables);
+            }
+        }
+        self.threads = threads;
+        true
+    }
+
     /// Ends every thread at its last poll, as the process exited or exec'd.
     fn end(self, tables: &mut Tables) {
+        let verified_ns = self.idle_verified_ns;
         for mut followed in self.threads {
+            if let Some(verified_ns) = verified_ns {
+                followed
+                    .timeline
+                    .advance_idle(verified_ns, &mut tables.polled);
+            }
             followed.end(tables);
         }
     }
@@ -1239,6 +1402,20 @@ impl Followed {
     }
 }
 
+/// Polling stride in ticks for a thread that has stayed waiting with unchanged
+/// CPU time for `idle_polls` consecutive polls.
+fn idle_stride(idle_polls: u32, max_stride: u32) -> u32 {
+    if idle_polls <= 2 {
+        1
+    } else if idle_polls <= 4 {
+        2.min(max_stride)
+    } else if idle_polls <= 6 {
+        4.min(max_stride)
+    } else {
+        max_stride
+    }
+}
+
 fn run_state(state: i32) -> RunState {
     match state {
         libc::TH_STATE_RUNNING => RunState::Running,
@@ -1249,6 +1426,7 @@ fn run_state(state: i32) -> RunState {
 
 struct Sampler<'a> {
     options: &'a RecordOptions,
+    idle_max_stride: u32,
     tables: Tables,
     processes: Vec<Process>,
     /// How many programs each pid ran, which its execs start.
@@ -1267,8 +1445,13 @@ impl<'a> Sampler<'a> {
     fn new(options: &'a RecordOptions) -> Self {
         let own = thread_self();
         let own_cpu_ns = cpu_ns(&own);
+        let period_ns = 1_000_000_000u64 / options.frequency_hz.max(1);
+        let idle_max_stride = (MAX_IDLE_INTERVAL.as_nanos() as u64)
+            .div_ceil(period_ns.max(1))
+            .clamp(1, 10) as u32;
         Self {
             options,
+            idle_max_stride,
             tables: Tables::default(),
             processes: Vec::new(),
             programs: HashMap::new(),
@@ -1297,6 +1480,7 @@ impl<'a> Sampler<'a> {
             &mut self.tables,
             &mut self.counts,
             self.options.off_cpu,
+            self.idle_max_stride,
             true,
         );
         if let Some(waiting) = waiting {
@@ -1323,6 +1507,7 @@ impl<'a> Sampler<'a> {
                 &mut self.tables,
                 &mut self.counts,
                 self.options.off_cpu,
+                self.idle_max_stride,
                 false,
             ) {
                 if self.options.memory {
@@ -1344,10 +1529,17 @@ impl<'a> Sampler<'a> {
     /// Ends the capture, with a last reading of the memory of the processes
     /// still running. `stopped_ns` is when uhr stopped it, if it did.
     fn finish(mut self, stopped_ns: Option<u64>, ticks: Ticks) -> Captured {
+        let mut polled_tail = false;
         for process in &mut self.processes {
+            if process.finish_skipped(&mut self.tables, &mut self.counts) {
+                polled_tail = true;
+            }
             for followed in &mut process.threads {
                 followed.timeline.end(&mut self.tables.polled);
             }
+        }
+        if polled_tail {
+            self.last_ns = Some(monotonic_ns());
         }
         if self.options.memory {
             for process in &mut self.processes {
@@ -1494,13 +1686,15 @@ impl Captured {
         );
 
         let period_us = ticks.period.as_micros();
+        let idle_max_ms = MAX_IDLE_INTERVAL.as_millis();
         let held_us = counts.held_ns / counts.walks.max(1) / 1000;
         let mut known_biases = vec![
             format!(
-                "uhr polls each thread every {period_us} µs, and samples its CPU time only at a \
-                 poll that finds it running, with the stack it has then, as a CPU-clock sampler \
-                 samples a thread only while it runs: each sample has the CPU time since the \
-                 thread's last one, which can include code it ran before it last waited."
+                "uhr polls active threads every {period_us} µs (backing off up to {idle_max_ms} ms \
+                 for threads that stay waiting with unchanged CPU time), and samples CPU time only \
+                 at a poll that finds a thread running, with the stack it has then, as a CPU-clock \
+                 sampler samples a thread only while it runs: each sample has the CPU time since \
+                 the thread's last one, which can include code it ran before it last waited."
             ),
             "Time in the kernel is under the user stack of the code that entered it, without \
              the kernel's own frames. A thread's syscall is the function of libsystem_kernel \
@@ -1710,5 +1904,23 @@ fn log_summary(recording: &Recording, out: &Path) {
                 "stacks were cut at the depth limit"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_stride_ramps_and_clamps_to_max_stride() {
+        assert_eq!(
+            (0..=8).map(|n| idle_stride(n, 10)).collect::<Vec<_>>(),
+            [1, 1, 1, 2, 2, 4, 4, 10, 10]
+        );
+        assert_eq!(
+            (0..=8).map(|n| idle_stride(n, 3)).collect::<Vec<_>>(),
+            [1, 1, 1, 2, 2, 3, 3, 3, 3]
+        );
+        assert_eq!(idle_stride(100, 1), 1);
     }
 }

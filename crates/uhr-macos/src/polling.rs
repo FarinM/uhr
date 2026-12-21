@@ -104,6 +104,26 @@ impl Timeline {
         self.last.map(|last| last.time_ns)
     }
 
+    /// Extends a waiting thread whose CPU time is known unchanged through
+    /// `time_ns`, without taking a per-thread poll.
+    pub(crate) fn advance_idle(&mut self, time_ns: u64, out: &mut Polled) {
+        if let Some(last) = self.last
+            && time_ns > last.time_ns
+        {
+            self.add(
+                Poll {
+                    time_ns,
+                    user_ns: last.user_ns,
+                    system_ns: last.system_ns,
+                    state: last.state,
+                    in_kernel: false,
+                    stack: None,
+                },
+                out,
+            );
+        }
+    }
+
     /// Adds the first poll of a thread that started since the last poll of
     /// its process, which must walk its stack. All its CPU time so far ran
     /// since then, so it is sampled as `add` samples the time between two
@@ -527,5 +547,27 @@ mod tests {
         );
         assert!(out.off_cpu.is_empty());
         assert_eq!(out.samples.len(), 1);
+    }
+
+    #[test]
+    fn advance_idle_keeps_long_wait_blocked_when_thread_wakes_runnable() {
+        let mut thread = timeline();
+        let mut out = Polled::default();
+        thread.add(poll(0, 0, 0, RunState::Waiting, Some(1)), &mut out);
+        thread.add(poll(MS, 0, 0, RunState::Waiting, None), &mut out);
+        // Fast-skipped until 100 ms, then woken onto a runqueue at 101 ms
+        // before accumulating any CPU time.
+        thread.advance_idle(100 * MS, &mut out);
+        thread.add(poll(101 * MS, 0, 0, RunState::Running, Some(2)), &mut out);
+        assert_eq!(
+            out.off_cpu
+                .iter()
+                .map(|i| (i.start_ns, i.end_ns, i.state, i.stack))
+                .collect::<Vec<_>>(),
+            [
+                (0, 100 * MS, ThreadState::Blocked, Some(1)),
+                (100 * MS, 101 * MS, ThreadState::Runnable, Some(2)),
+            ]
+        );
     }
 }
