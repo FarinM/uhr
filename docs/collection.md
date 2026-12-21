@@ -477,10 +477,11 @@ them 999 times a second by default (`-F`), at fixed deadlines.
   while it holds a thread, which no handler can catch, the thread stays
   held.
 - uhr reads the images dyld loaded from the list it keeps for debuggers,
-  `dyld_all_image_infos`, at each process's first poll, and again when its
-  stamp moves, which costs one 8-byte read a poll. Each executable segment
-  of an image is a mapping, by the image's path and UUID, and the program's
-  path is the kernel's, which is absolute.
+  `dyld_all_image_infos`, at each process's first poll, then checks its
+  stamp every 50 ms (or after 10 ms when a walk sees an address outside
+  known code or fails), avoiding an 8-byte cross-process read on every poll.
+  Each executable segment of an image is a mapping, by the image's path and
+  UUID, and the program's path is the kernel's, which is absolute.
 - There are no kernel stacks: time in the kernel is under the user code
   that entered it, whose stack, on a thread in a syscall, ends in the
   function of `libsystem_kernel` that made the call, named for it, as

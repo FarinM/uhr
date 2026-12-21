@@ -54,6 +54,16 @@ pub(crate) struct Walk {
     pub end: End,
 }
 
+impl Default for Walk {
+    fn default() -> Self {
+        Self {
+            frames: Vec::new(),
+            ends: Vec::new(),
+            end: End::Outermost,
+        }
+    }
+}
+
 /// Why a walk ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum End {
@@ -136,15 +146,18 @@ impl Unwinding {
     }
 
     /// Walks the stack of a thread held still with `registers`, up to
-    /// `max` frames, reading it into `chunks`, which it clears first.
-    pub(crate) fn walk(
+    /// `max` frames, reusing `walk`'s buffers and reading into `chunks`.
+    pub(crate) fn walk_into(
         &mut self,
         task: &Task,
         chunks: &mut Chunks,
         registers: Registers,
         max: usize,
-    ) -> Walk {
+        walk: &mut Walk,
+    ) {
         chunks.clear();
+        walk.frames.clear();
+        walk.ends.clear();
         let mut read_stack = |address: u64| -> Result<u64, ()> {
             if !address.is_multiple_of(8) {
                 return Err(());
@@ -152,10 +165,9 @@ impl Unwinding {
             chunks.word(task, address, MAX_CHUNKS).ok_or(())
         };
         let (pc, mut regs) = regs(registers);
-        let mut frames = vec![FrameAddress::InstructionPointer(pc)];
-        let mut ends = Vec::new();
-        let end = loop {
-            let frame = *frames.last().expect("never empty");
+        walk.frames.push(FrameAddress::InstructionPointer(pc));
+        walk.end = loop {
+            let frame = *walk.frames.last().expect("never empty");
             #[cfg(target_arch = "aarch64")]
             let before = regs;
             let caller =
@@ -164,24 +176,23 @@ impl Unwinding {
             match caller {
                 Ok(Some(address)) => {
                     #[cfg(target_arch = "aarch64")]
-                    if frames.len() == 1 && regs == before {
+                    if walk.frames.len() == 1 && regs == before {
                         leave_own_frame(&mut regs, address, &mut read_stack);
                     }
-                    ends.push(Some(regs.sp()));
+                    walk.ends.push(Some(regs.sp()));
                     let Some(caller) = FrameAddress::from_return_address(address) else {
                         break End::Failed;
                     };
-                    if frames.len() == max {
+                    if walk.frames.len() == max {
                         break End::Depth;
                     }
-                    frames.push(caller);
+                    walk.frames.push(caller);
                 }
                 Ok(None) => break End::Outermost,
                 Err(_) => break End::Failed,
             }
         };
-        ends.resize(frames.len(), None);
-        Walk { frames, ends, end }
+        walk.ends.resize(walk.frames.len(), None);
     }
 }
 

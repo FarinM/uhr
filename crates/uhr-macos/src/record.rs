@@ -32,8 +32,8 @@ use crate::launch::{self, Hello, Service, Waiting};
 use mach2::port::mach_port_t;
 
 use crate::mach::{
-    Failed, Port, Task, ThreadInfo, monotonic_ns, realtime_ns, suspend, thread_cpu_ns, thread_id,
-    thread_info, thread_self,
+    BasicInfo, Failed, Port, Task, ThreadInfo, monotonic_ns, realtime_ns, sleep_for, suspend,
+    thread_basic_info, thread_cpu_ns, thread_id, thread_info, thread_self,
 };
 use crate::polling::{Poll, Polled, RunState, Timeline};
 use crate::process;
@@ -130,6 +130,15 @@ const MAX_STACK_DEPTH: u32 = 512;
 /// The most memory a walk of a thread's stack and its interpreter's frames
 /// reads in chunks, 512 KiB; past that each read is as asked.
 const MAX_HELD_CHUNKS: usize = 128;
+
+/// How often dyld's image list is polled for `dlopen`/`dlclose` when all
+/// sampled frames already fall in known images.
+const IMAGE_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Minimum gap between on-demand `update_images` rechecks triggered by an
+/// unresolved PC (e.g. JIT code), so JIT workloads don't poll dyld on every
+/// sample.
+const IMAGE_RECHECK: Duration = Duration::from_millis(10);
 
 /// How often each process's memory is read.
 pub const MEMORY_INTERVAL: Duration = Duration::from_millis(100);
@@ -327,31 +336,38 @@ fn launch(
         // exec'd children are answered immediately instead of stalling for a
         // full sampling period.
         while Instant::now() < ticks.next {
-            if interrupts.count() > 0 || target.exited()? {
+            if interrupts.count() > 0 {
                 break;
             }
             let remaining = ticks.next.saturating_duration_since(Instant::now());
             if service_broken {
-                thread::sleep(remaining.min(WAIT_POLL));
+                sleep_for(remaining.min(WAIT_POLL));
+                if remaining >= WAIT_POLL && target.exited()? {
+                    break;
+                }
                 continue;
             }
             let wait_ms = remaining.as_millis().min(WAIT_POLL.as_millis()) as u32;
             if wait_ms == 0 {
-                thread::sleep(remaining);
+                sleep_for(remaining);
                 break;
             }
             match service.receive(wait_ms) {
                 Ok(Some(hello)) => {
                     sampler.add(hello.task, hello.pid, Some(hello.waiting), Start::During);
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    if wait_ms >= WAIT_POLL.as_millis() as u32 && target.exited()? {
+                        break;
+                    }
+                }
                 Err(error) => {
                     warn!(%error, "receiving hellos: processes the target starts from now on are not recorded");
                     service_broken = true;
                 }
             }
         }
-        if target.exited()? {
+        if target.reaped.is_some() {
             break;
         }
         if interrupts.count() > 0 {
@@ -596,47 +612,78 @@ struct Tables {
 }
 
 impl Tables {
+    /// Interns one frame at `(address, return_address)` using `code` mappings
+    /// and a per-process cache so repeated PCs avoid `BTreeMap` and interner
+    /// lookups.
+    fn intern_native_frame(
+        &mut self,
+        code: &BTreeMap<u64, (u64, u32)>,
+        cache: &mut HashMap<(u64, bool), (u32, bool)>,
+        address: u64,
+        return_address: bool,
+    ) -> (u32, bool) {
+        if let Some(&hit) = cache.get(&(address, return_address)) {
+            return hit;
+        }
+        // A return address can be one past the end of the code that holds
+        // the call, so find the code from the call instead.
+        let lookup = address - u64::from(return_address);
+        let mapping = code
+            .range(..=lookup)
+            .next_back()
+            .filter(|(_, (end, _))| lookup < *end)
+            .map(|(_, &(_, id))| id);
+        let resolved = mapping.is_some();
+        let frame = match mapping {
+            Some(id) => {
+                let m = &self.mappings[id as usize];
+                Frame {
+                    origin: Origin::Binary,
+                    address,
+                    mapping: Some(id),
+                    file_offset: Some(address - m.start + m.file_offset),
+                    return_address,
+                    interpreted: None,
+                }
+            }
+            None => Frame {
+                origin: Origin::Unresolved,
+                address,
+                mapping: None,
+                file_offset: None,
+                return_address,
+                interpreted: None,
+            },
+        };
+        let id = self.frames.intern(frame);
+        if cache.len() >= 16384 {
+            cache.clear();
+        }
+        cache.insert((address, return_address), (id, resolved));
+        (id, resolved)
+    }
+
     /// The frames of a walk's stack, leaf first, each in the code of the
-    /// image segment it falls in, if one does.
-    fn native_stack(&mut self, code: &BTreeMap<u64, (u64, u32)>, walk: &Walk) -> Vec<u32> {
+    /// image segment it falls in, if one does. Returns whether any frame fell
+    /// outside all known code mappings.
+    fn native_stack(
+        &mut self,
+        code: &BTreeMap<u64, (u64, u32)>,
+        cache: &mut HashMap<(u64, bool), (u32, bool)>,
+        walk: &Walk,
+    ) -> (Vec<u32>, bool) {
         let mut stack = Vec::with_capacity(walk.frames.len());
+        let mut any_unresolved = false;
         for &frame in &walk.frames {
             let (address, return_address) = match frame {
                 FrameAddress::InstructionPointer(address) => (address, false),
                 FrameAddress::ReturnAddress(address) => (address.get(), true),
             };
-            // A return address can be one past the end of the code that holds
-            // the call, so find the code from the call instead.
-            let lookup = address - u64::from(return_address);
-            let mapping = code
-                .range(..=lookup)
-                .next_back()
-                .filter(|(_, (end, _))| lookup < *end)
-                .map(|(_, &(_, id))| id);
-            let frame = match mapping {
-                Some(id) => {
-                    let m = &self.mappings[id as usize];
-                    Frame {
-                        origin: Origin::Binary,
-                        address,
-                        mapping: Some(id),
-                        file_offset: Some(address - m.start + m.file_offset),
-                        return_address,
-                        interpreted: None,
-                    }
-                }
-                None => Frame {
-                    origin: Origin::Unresolved,
-                    address,
-                    mapping: None,
-                    file_offset: None,
-                    return_address,
-                    interpreted: None,
-                },
-            };
-            stack.push(self.frames.intern(frame));
+            let (id, resolved) = self.intern_native_frame(code, cache, address, return_address);
+            any_unresolved |= !resolved;
+            stack.push(id);
         }
-        stack
+        (stack, any_unresolved)
     }
 }
 
@@ -663,21 +710,28 @@ struct Process {
     infos: Option<ImageInfos>,
     /// dyld's stamp of the list as last read.
     timestamp: Option<u64>,
+    images_checked: Instant,
     /// By where their headers are.
     images: BTreeMap<u64, Image>,
     /// The images' executable segments by start: where each ends, and its
     /// mapping.
     code: BTreeMap<u64, (u64, u32)>,
+    /// Cached `(address, return_address) -> (frame_id, resolved)`, cleared
+    /// when images change.
+    frame_cache: HashMap<(u64, bool), (u32, bool)>,
     unwinder: Unwinder,
+    /// Reused across walks to avoid per-sample `Vec` allocations.
+    walk: Walk,
     /// What a walk read of the process's memory while it held a thread.
     chunks: Chunks,
     /// Whether each address a walk started from is just past a syscall,
     /// read once for each, as code stays where it is.
     syscalls: HashMap<u64, bool>,
     runtime: Runtime,
-    /// By the name of uhr's right to each thread's port, which stays the
-    /// same while uhr holds it.
-    threads: HashMap<mach_port_t, Followed>,
+    /// Followed threads in contiguous storage so polling iterates in place
+    /// without HashMap churn or per-tick allocations.
+    threads: Vec<Followed>,
+    thread_ports: HashSet<mach_port_t>,
     /// Threads whose ids don't fit the recording's, by the same names.
     unnumbered: HashMap<mach_port_t, Port>,
     memory_due: Instant,
@@ -687,7 +741,8 @@ struct Followed {
     port: Port,
     tid: u32,
     timeline: Timeline,
-    name: String,
+    raw_name: [u8; 64],
+    name_len: u8,
     /// Its row in the threads table.
     row: usize,
 }
@@ -711,13 +766,17 @@ impl Process {
             start,
             infos,
             timestamp: None,
+            images_checked: Instant::now(),
             images: BTreeMap::new(),
             code: BTreeMap::new(),
+            frame_cache: HashMap::new(),
             unwinder: Unwinder::new(),
+            walk: Walk::default(),
             chunks: Chunks::default(),
             syscalls: HashMap::new(),
             runtime: Runtime::new(Program { pid, exec }),
-            threads: HashMap::new(),
+            threads: Vec::new(),
+            thread_ports: HashSet::new(),
             unnumbered: HashMap::new(),
             memory_due: Instant::now(),
         }
@@ -726,6 +785,7 @@ impl Process {
     /// Reads dyld's list again if it changed: one 8-byte read when it did
     /// not. Looks for the process's runtime again if it lists more.
     fn update_images(&mut self, tables: &mut Tables, counts: &mut Counts, time_ns: Option<u64>) {
+        self.images_checked = Instant::now();
         let Some(infos) = self.infos else {
             return;
         };
@@ -748,6 +808,7 @@ impl Process {
             .filter(|(address, image)| current.get(address) != Some(&image.listed_path.as_str()))
             .map(|(&address, _)| address)
             .collect();
+        let removed = !gone.is_empty();
         for address in gone {
             let image = self.images.remove(&address).expect("listed");
             self.unwinder.remove(&image);
@@ -795,6 +856,9 @@ impl Process {
             }
             self.images.insert(address, image);
         }
+        if removed || added {
+            self.frame_cache.clear();
+        }
         if complete {
             self.timestamp = Some(listed.timestamp);
         }
@@ -839,27 +903,30 @@ impl Process {
         off_cpu: bool,
         first: bool,
     ) -> bool {
-        self.update_images(tables, counts, (!first).then(monotonic_ns));
+        if first || self.images_checked.elapsed() >= IMAGE_INTERVAL {
+            self.update_images(tables, counts, (!first).then(monotonic_ns));
+        }
         if self.runtime.looks_again() {
             self.look_for_runtime(tables);
         }
-        let names: Vec<mach_port_t> = self.threads.keys().copied().collect();
-        let mut lost = Vec::new();
-        for name in names {
-            let mut followed = self.threads.remove(&name).expect("followed");
-            let polled = thread_info(&followed.port).ok().and_then(|info| {
-                let thread = thread_name(&info, &self.name);
-                Some((self.sample(tables, counts, &followed, info, first)?, thread))
-            });
+        let tick_ns = monotonic_ns();
+        let mut threads = std::mem::take(&mut self.threads);
+        let mut any_lost = false;
+        for followed in &mut threads {
+            let polled = thread_basic_info(&followed.port)
+                .ok()
+                .and_then(|basic| self.sample(tables, counts, followed, basic, first, tick_ns));
             match polled {
-                Some((poll, thread)) => followed.add(poll, thread, self.pid, tables),
-                None => lost.push(name),
+                Some((poll, renamed)) => {
+                    followed.add(poll, renamed.as_ref(), &self.name, self.pid, tables)
+                }
+                None => any_lost = true,
             }
-            self.threads.insert(name, followed);
         }
+        self.threads = threads;
         let followed = self.threads.len() + self.unnumbered.len();
         if !first
-            && lost.is_empty()
+            && !any_lost
             && self.unnumbered.is_empty()
             && process::thread_count(self.pid) == Some(followed)
         {
@@ -872,21 +939,21 @@ impl Process {
         for (index, port) in ports.into_iter().enumerate() {
             // Its listing gave uhr a second reference to a port it holds,
             // which dropping it gives back.
-            if !self.threads.contains_key(&port.name())
+            if !self.thread_ports.contains(&port.name())
                 && !self.unnumbered.contains_key(&port.name())
             {
                 self.start_thread(tables, counts, off_cpu, first, index == 0, port);
             }
         }
-        let gone: Vec<mach_port_t> = self
-            .threads
-            .keys()
-            .filter(|name| !listed.contains(name))
-            .copied()
-            .collect();
-        for name in gone {
-            let mut followed = self.threads.remove(&name).expect("followed");
-            followed.end(tables);
+        let mut i = 0;
+        while i < self.threads.len() {
+            if listed.contains(&self.threads[i].port.name()) {
+                i += 1;
+            } else {
+                let mut gone = self.threads.swap_remove(i);
+                self.thread_ports.remove(&gone.port.name());
+                gone.end(tables);
+            }
         }
         self.unnumbered.retain(|name, _| listed.contains(name));
         true
@@ -917,15 +984,24 @@ impl Process {
             self.unnumbered.insert(port.name(), port);
             return;
         };
+        let mut raw_name = [0u8; 64];
+        let raw = info.raw_name();
+        raw_name[..raw.len()].copy_from_slice(raw);
         let mut followed = Followed {
             port,
             tid,
             timeline: Timeline::new(self.pid, tid, off_cpu),
-            name: String::new(),
+            raw_name,
+            name_len: raw.len() as u8,
             row: tables.threads.len(),
         };
-        let name = thread_name(&info, &self.name);
-        let Some(poll) = self.sample(tables, counts, &followed, info, first) else {
+        let tick_ns = monotonic_ns();
+        let basic = BasicInfo {
+            user_ns: info.user_ns,
+            system_ns: info.system_ns,
+            run_state: info.run_state,
+        };
+        let Some((poll, _)) = self.sample(tables, counts, &followed, basic, first, tick_ns) else {
             return;
         };
         let time_ns = poll.time_ns;
@@ -945,7 +1021,7 @@ impl Process {
             pid: self.pid,
             tid,
             time_ns: start_ns,
-            name: name.clone(),
+            name: info.name_or(&self.name),
         });
         tables.threads.push(Thread {
             pid: self.pid,
@@ -958,8 +1034,8 @@ impl Process {
             // the process has only the one.
             main: first && oldest,
         });
-        followed.name = name;
-        self.threads.insert(followed.port.name(), followed);
+        self.thread_ports.insert(followed.port.name());
+        self.threads.push(followed);
     }
 
     /// A poll of one thread, whose state and CPU time `info` read: with a
@@ -971,9 +1047,10 @@ impl Process {
         tables: &mut Tables,
         counts: &mut Counts,
         followed: &Followed,
-        info: ThreadInfo,
+        info: BasicInfo,
         first: bool,
-    ) -> Option<Poll> {
+        tick_ns: u64,
+    ) -> Option<(Poll, Option<ThreadInfo>)> {
         let port = &followed.port;
         // Its state as it was before uhr held it still.
         let state = match self.start {
@@ -985,21 +1062,26 @@ impl Process {
         if timeline.last_ns().is_some()
             && !timeline.needs_stack(info.user_ns, info.system_ns, state)
         {
-            return Some(Poll {
-                time_ns: monotonic_ns(),
-                user_ns: info.user_ns,
-                system_ns: info.system_ns,
-                state,
-                in_kernel: false,
-                stack: None,
-            });
+            return Some((
+                Poll {
+                    time_ns: tick_ns,
+                    user_ns: info.user_ns,
+                    system_ns: info.system_ns,
+                    state,
+                    in_kernel: false,
+                    stack: None,
+                },
+                None,
+            ));
         }
         let held_at = Instant::now();
         let held = suspend(port).ok()?;
-        // Exact while it is held.
-        let (user_ns, system_ns) = thread_cpu_ns(port).ok()?;
-        // If CPU time moved between thread_info and suspend, the thread woke up
-        // and ran before it was held still.
+        // Exact while it is held, and carries any thread rename since the last
+        // poll (on macOS a thread can only rename itself while running).
+        let extended = thread_info(port).ok()?;
+        let (user_ns, system_ns) = (extended.user_ns, extended.system_ns);
+        // If CPU time moved between thread_basic_info and suspend, the thread
+        // woke up and ran before it was held still.
         let state =
             if state == RunState::Waiting && user_ns + system_ns > info.user_ns + info.system_ns {
                 RunState::Running
@@ -1008,12 +1090,22 @@ impl Process {
             };
         let time_ns = monotonic_ns();
         let registers = held.registers().ok()?;
-        let in_page_fault = held.in_page_fault().ok()?;
-        let walk = self.unwinder.walk(
+        // `in_kernel` is only consulted when `state == RunState::Running`, and
+        // a PC already known to be a syscall return is unconditionally in the
+        // kernel without querying exception state.
+        let need_fault =
+            state == RunState::Running && self.syscalls.get(&registers.pc) != Some(&true);
+        let in_page_fault = if need_fault {
+            held.in_page_fault().ok()?
+        } else {
+            false
+        };
+        self.unwinder.walk_into(
             &self.task,
             &mut self.chunks,
             registers,
             MAX_STACK_DEPTH as usize,
+            &mut self.walk,
         );
         let memory = Held {
             task: &self.task,
@@ -1023,55 +1115,70 @@ impl Process {
         // The kernel's id of the thread, which runtimes keep as its id.
         let walked = self
             .runtime
-            .walk(&memory, u64::from(followed.tid), &walk.ends);
+            .walk(&memory, u64::from(followed.tid), &self.walk.ends);
         drop(held);
         counts.held_ns += held_at.elapsed().as_nanos() as u64;
         counts.walks += 1;
-        match walk.end {
+        match self.walk.end {
             End::Outermost => {}
             End::Depth => counts.at_depth += 1,
             End::Failed => counts.failed += 1,
         }
-        if walk.frames.is_empty() {
+        if self.walk.frames.is_empty() {
             return None;
         }
         if let Some(walked) = &walked {
             self.runtime.read_code(&self.task, walked);
         }
-        let pc = walk.frames[0].address();
-        let task = &self.task;
-        if self.syscalls.len() >= 8192 {
-            self.syscalls.clear();
-        }
-        let in_kernel = in_page_fault
-            || *self
+        let pc = self.walk.frames[0].address();
+        let in_kernel = if state != RunState::Running {
+            false
+        } else if in_page_fault {
+            true
+        } else {
+            let task = &self.task;
+            if self.syscalls.len() >= 8192 {
+                self.syscalls.clear();
+            }
+            *self
                 .syscalls
                 .entry(pc)
-                .or_insert_with(|| in_syscall(task, pc));
-        let mut stack = tables.native_stack(&self.code, &walk);
+                .or_insert_with(|| in_syscall(task, pc))
+        };
+        let (mut stack, any_unresolved) =
+            tables.native_stack(&self.code, &mut self.frame_cache, &self.walk);
+        if (any_unresolved || self.walk.end == End::Failed)
+            && self.images_checked.elapsed() >= IMAGE_RECHECK
+        {
+            self.update_images(tables, counts, Some(time_ns));
+            (stack, _) = tables.native_stack(&self.code, &mut self.frame_cache, &self.walk);
+        }
         self.runtime.place(
             &mut tables.interpreted,
             &mut tables.frames,
             &mut stack,
             Sample {
                 walked: walked.as_ref(),
-                ends: &walk.ends,
-                cut_short: walk.end != End::Outermost,
+                ends: &self.walk.ends,
+                cut_short: self.walk.end != End::Outermost,
             },
         );
-        Some(Poll {
-            time_ns,
-            user_ns,
-            system_ns,
-            state,
-            in_kernel,
-            stack: Some(tables.stacks.intern(stack)),
-        })
+        Some((
+            Poll {
+                time_ns,
+                user_ns,
+                system_ns,
+                state,
+                in_kernel,
+                stack: Some(tables.stacks.intern(stack)),
+            },
+            Some(extended),
+        ))
     }
 
     /// Ends every thread at its last poll, as the process exited or exec'd.
     fn end(self, tables: &mut Tables) {
-        for mut followed in self.threads.into_values() {
+        for mut followed in self.threads {
             followed.end(tables);
         }
     }
@@ -1105,28 +1212,30 @@ impl Followed {
         self.timeline.end(&mut tables.polled);
     }
 
-    /// Adds a poll, at which the thread had `name`.
-    fn add(&mut self, poll: Poll, name: String, pid: u32, tables: &mut Tables) {
+    /// Adds a poll, recording a rename only when the raw kernel name changes.
+    fn add(
+        &mut self,
+        poll: Poll,
+        info: Option<&ThreadInfo>,
+        process: &str,
+        pid: u32,
+        tables: &mut Tables,
+    ) {
         let time_ns = poll.time_ns;
         self.timeline.add(poll, &mut tables.polled);
-        if self.name != name {
-            tables.thread_names.push(ThreadName {
-                pid,
-                tid: self.tid,
-                time_ns: Some(time_ns),
-                name: name.clone(),
-            });
-            self.name = name;
+        if let Some(info) = info {
+            let raw = info.raw_name();
+            if &self.raw_name[..self.name_len as usize] != raw {
+                self.raw_name[..raw.len()].copy_from_slice(raw);
+                self.name_len = raw.len() as u8;
+                tables.thread_names.push(ThreadName {
+                    pid,
+                    tid: self.tid,
+                    time_ns: Some(time_ns),
+                    name: info.name_or(process),
+                });
+            }
         }
-    }
-}
-
-/// A thread's name, or its process's where it gave itself none, as Linux
-/// names a thread its process's by default.
-fn thread_name(info: &ThreadInfo, process: &str) -> String {
-    match info.name.is_empty() {
-        true => process.to_owned(),
-        false => info.name.clone(),
     }
 }
 
@@ -1236,7 +1345,7 @@ impl<'a> Sampler<'a> {
     /// still running. `stopped_ns` is when uhr stopped it, if it did.
     fn finish(mut self, stopped_ns: Option<u64>, ticks: Ticks) -> Captured {
         for process in &mut self.processes {
-            for followed in process.threads.values_mut() {
+            for followed in &mut process.threads {
                 followed.timeline.end(&mut self.tables.polled);
             }
         }

@@ -7,6 +7,8 @@ use std::mem::{self, MaybeUninit};
 use std::ops::Deref;
 use std::ptr;
 use std::slice;
+use std::sync::OnceLock;
+use std::time::Duration;
 
 use mach2::kern_return::{KERN_SUCCESS, kern_return_t};
 use mach2::mach_port::mach_port_deallocate;
@@ -289,32 +291,110 @@ impl Drop for Mapped {
 unsafe impl Send for Mapped {}
 
 pub(crate) fn page_size() -> u64 {
-    // SAFETY: sysconf has no preconditions.
-    unsafe { libc::sysconf(libc::_SC_PAGESIZE) as u64 }
+    static PAGE_SIZE: OnceLock<u64> = OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        // SAFETY: sysconf has no preconditions.
+        unsafe { libc::sysconf(libc::_SC_PAGESIZE) as u64 }
+    })
 }
 
-/// What thread_info says of a thread.
-#[derive(Debug, Clone)]
+/// Sleeps for `duration` using `mach_wait_until`, avoiding POSIX signal-mask
+/// overhead of `nanosleep` on short polling intervals.
+pub(crate) fn sleep_for(duration: Duration) {
+    static TIMEBASE: OnceLock<(u64, u64)> = OnceLock::new();
+    let &(numer, denom) = TIMEBASE.get_or_init(|| {
+        let mut info = mach2::mach_time::mach_timebase_info_data_t { numer: 0, denom: 0 };
+        // SAFETY: `info` is valid to write.
+        unsafe { mach2::mach_time::mach_timebase_info(&mut info) };
+        (u64::from(info.numer.max(1)), u64::from(info.denom.max(1)))
+    });
+    let ns = duration.as_nanos().min(u128::from(u64::MAX)) as u64;
+    let ticks = ((u128::from(ns) * u128::from(denom)) / u128::from(numer)) as u64;
+    // SAFETY: mach_absolute_time and mach_wait_until have no preconditions.
+    unsafe {
+        let deadline = mach2::mach_time::mach_absolute_time().saturating_add(ticks);
+        mach2::mach_time::mach_wait_until(deadline);
+    }
+}
+
+/// Fast per-poll thread state and CPU time from `THREAD_BASIC_INFO`, which
+/// skips copying `pth_name` on idle threads (on macOS a thread can only rename
+/// itself while running).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BasicInfo {
+    pub user_ns: u64,
+    pub system_ns: u64,
+    pub run_state: i32,
+}
+
+pub(crate) fn thread_basic_info(thread: &Port) -> Result<BasicInfo, Failed> {
+    let mut basic = MaybeUninit::<libc::thread_basic_info>::zeroed();
+    let mut count = libc::THREAD_BASIC_INFO_COUNT;
+    // SAFETY: `basic` has room for `count` integers.
+    let code = unsafe {
+        libc::thread_info(
+            thread.name(),
+            libc::THREAD_BASIC_INFO as u32,
+            basic.as_mut_ptr().cast(),
+            &mut count,
+        )
+    };
+    check("thread_info(THREAD_BASIC_INFO)", code)?;
+    // SAFETY: zeroed is valid, and the kernel filled it.
+    let basic = unsafe { basic.assume_init() };
+    let ns = |t: libc::time_value_t| {
+        (t.seconds as u64) * 1_000_000_000 + (t.microseconds as u64) * 1_000
+    };
+    Ok(BasicInfo {
+        user_ns: ns(basic.user_time),
+        system_ns: ns(basic.system_time),
+        run_state: basic.run_state,
+    })
+}
+
+/// What thread_info says of a thread, with the kernel name kept inline to
+/// avoid heap allocation on every poll.
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct ThreadInfo {
     pub user_ns: u64,
     pub system_ns: u64,
     pub run_state: i32,
-    pub name: String,
+    raw_name: [u8; 64],
+    name_len: u8,
+}
+
+impl ThreadInfo {
+    pub(crate) fn raw_name(&self) -> &[u8] {
+        &self.raw_name[..self.name_len as usize]
+    }
+
+    pub(crate) fn name_or(&self, process: &str) -> String {
+        let raw = self.raw_name();
+        if raw.is_empty() {
+            process.to_owned()
+        } else {
+            String::from_utf8_lossy(raw).into_owned()
+        }
+    }
 }
 
 pub(crate) fn thread_info(thread: &Port) -> Result<ThreadInfo, Failed> {
     let extended = extended_info(thread)?;
-    let name: Vec<u8> = extended
-        .pth_name
-        .iter()
-        .take_while(|&&c| c != 0)
-        .map(|&c| c as u8)
-        .collect();
+    let mut raw_name = [0u8; 64];
+    let mut name_len = 0usize;
+    for &c in &extended.pth_name {
+        if c == 0 || name_len == raw_name.len() {
+            break;
+        }
+        raw_name[name_len] = c as u8;
+        name_len += 1;
+    }
     Ok(ThreadInfo {
         user_ns: extended.pth_user_time,
         system_ns: extended.pth_system_time,
         run_state: extended.pth_run_state,
-        name: String::from_utf8_lossy(&name).into_owned(),
+        raw_name,
+        name_len: name_len as u8,
     })
 }
 
