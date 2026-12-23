@@ -90,6 +90,7 @@ fn symbol(line: &str) -> Option<(u64, &str, Option<&str>, char)> {
 /// The addresses of the kernel's own symbols `names`, of any kind, such as
 /// its variables. `None` for one not found, or all if unreadable. A per-CPU
 /// variable's is its offset into each CPU's area.
+#[cfg(target_arch = "x86_64")]
 pub(crate) fn addresses<const N: usize>(names: [&str; N]) -> [Option<u64>; N] {
     let mut found = [None; N];
     let Ok(text) = fs::read_to_string(KALLSYMS) else {
