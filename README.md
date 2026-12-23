@@ -72,7 +72,13 @@ restarts.
 
 ## Try it
 
-Build with `cargo build`, then:
+Download a prebuilt archive from
+[GitHub Releases](https://github.com/FarinM/uhr/releases) (macOS arm64/x86_64
+and Linux x86_64/arm64, with eBPF programs included on Linux), or build from
+source with `cargo build --release`. On macOS, downloading with `curl` or `gh`
+avoids Gatekeeper quarantine on unsigned binaries.
+
+Then:
 
 ```sh
 uhr doctor                                         # what this host is missing
