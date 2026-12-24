@@ -558,14 +558,26 @@ impl Functions {
     }
 
     /// The function a stack's self time counts for: its leaf, unless that is
-    /// a runtime's own code, run for one of the program's functions the
-    /// runtime compiled. Then it is the innermost such function, so an
-    /// interpreter's time counts for the code it interprets. Native code and
-    /// the kernel keep theirs.
+    /// a runtime's own code (or a loader TLS thunk called by it), run for one
+    /// of the program's functions the runtime compiled. Then it is the
+    /// innermost such function, so an interpreter's time counts for the code it
+    /// interprets. Native code and the kernel keep theirs.
     pub(crate) fn own(&self, stack: &[u32]) -> u32 {
         let leaf = self.leaf(stack);
         let mut runtime = None;
-        for function in self.expand(stack) {
+        let mut steps = self.expand(stack);
+        if is_tls_thunk(&self.functions[leaf as usize]) {
+            steps.next();
+            let Some(caller) = steps.next() else {
+                return leaf;
+            };
+            match self.roles[caller as usize] {
+                Role::Program(_) => return caller,
+                Role::Runtime(of) => runtime = Some(of),
+                Role::Other => return leaf,
+            }
+        }
+        for function in steps {
             match self.roles[function as usize] {
                 Role::Program(of) if runtime.is_none_or(|r| r == of) => return function,
                 Role::Runtime(of) if runtime.is_none_or(|r| r == of) => runtime = Some(of),
@@ -625,6 +637,14 @@ impl Functions {
     pub(crate) fn get(&self, id: u32) -> &Function {
         &self.functions[id as usize]
     }
+}
+
+fn is_tls_thunk(function: &Function) -> bool {
+    function.origin == Origin::Binary
+        && matches!(
+            function.name.as_deref(),
+            Some("_tlv_get_addr" | "tlv_get_addr" | "__tls_get_addr")
+        )
 }
 
 fn role(function: &Function, code: Code) -> Role {
@@ -1014,5 +1034,125 @@ mod tests {
         assert_ne!(id0, id1);
         assert_eq!(functions.get(id0).name.as_deref(), Some("kfn_a"));
         assert_eq!(functions.get(id1).name.as_deref(), Some("kfn_b"));
+    }
+
+    #[test]
+    fn attributes_runtime_tls_thunks_to_the_interpreted_function() {
+        use crate::recording::{
+            Interpreted, InterpretedCode, KernelSymbols, Manifest, Mapping, Platform, Recording,
+            Target,
+        };
+        use crate::symbols::Symbols;
+
+        let manifest = Manifest::new(
+            Platform {
+                os: "macos".into(),
+                arch: "aarch64".into(),
+            },
+            Target {
+                command: vec!["python3.14".into()],
+                launched: true,
+                runtime_support: None,
+                exit: None,
+            },
+            KernelSymbols::Saved,
+        );
+        let mut recording = Recording::new(manifest);
+        recording.mappings = vec![
+            Mapping {
+                pid: Some(1),
+                start: 0x1000,
+                end: 0x2000,
+                file_offset: 0,
+                path: "/usr/lib/system/libdyld.dylib".into(),
+                build_id: Some("dyld".into()),
+                time_ns: None,
+            },
+            Mapping {
+                pid: Some(1),
+                start: 0x3000,
+                end: 0x4000,
+                file_offset: 0,
+                path: "/opt/homebrew/Frameworks/Python.framework/Versions/3.14/Python".into(),
+                build_id: Some("py".into()),
+                time_ns: None,
+            },
+            Mapping {
+                pid: Some(1),
+                start: 0x5000,
+                end: 0x6000,
+                file_offset: 0,
+                path: "/usr/lib/libz.1.dylib".into(),
+                build_id: Some("zlib".into()),
+                time_ns: None,
+            },
+        ];
+        recording.interpreted_code.push(InterpretedCode {
+            pid: 1,
+            runtime: "python".into(),
+            address: 0x9000,
+            name: Some("hot".into()),
+            file: Some("jit.py".into()),
+            first_line: Some(11),
+            first_column: None,
+        });
+        recording.frames = vec![
+            Frame {
+                origin: Origin::Binary,
+                address: 0x1100,
+                mapping: Some(0),
+                file_offset: Some(0x100),
+                return_address: false,
+                interpreted: None,
+            },
+            Frame {
+                origin: Origin::Binary,
+                address: 0x3200,
+                mapping: Some(1),
+                file_offset: Some(0x200),
+                return_address: true,
+                interpreted: None,
+            },
+            Frame {
+                origin: Origin::Interpreted,
+                address: 0,
+                mapping: None,
+                file_offset: None,
+                return_address: false,
+                interpreted: Some(Interpreted {
+                    code: 0,
+                    line: Some(14),
+                }),
+            },
+            Frame {
+                origin: Origin::Binary,
+                address: 0x5300,
+                mapping: Some(2),
+                file_offset: Some(0x300),
+                return_address: true,
+                interpreted: None,
+            },
+        ];
+        let symbols = Symbols {
+            names: vec![
+                Some(FrameName::Symbol("_tlv_get_addr".into())),
+                Some(FrameName::Symbol("_PyObject_Malloc".into())),
+                None,
+                Some(FrameName::Symbol("deflate".into())),
+            ],
+            function_addresses: vec![Some(0x100), Some(0x200), None, Some(0x300)],
+            inline: vec![Vec::new(); 4],
+            sources: Vec::new(),
+        };
+        let functions = Functions::new(&recording, Some(&symbols));
+        // Runtime allocator -> loader TLS thunk counts for the Python function.
+        let own_runtime = functions.own(&[0, 1, 2]);
+        assert_eq!(functions.get(own_runtime).name.as_deref(), Some("hot"));
+        // Native C library -> loader TLS thunk keeps its own leaf frame.
+        let own_native = functions.own(&[0, 3, 2]);
+        assert_eq!(
+            functions.get(own_native).name.as_deref(),
+            Some("_tlv_get_addr")
+        );
     }
 }
