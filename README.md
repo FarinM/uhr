@@ -72,11 +72,19 @@ restarts.
 
 ## Try it
 
-Download a prebuilt archive from
-[GitHub Releases](https://github.com/FarinM/uhr/releases) (macOS arm64/x86_64
-and Linux x86_64/arm64, with eBPF programs included on Linux), or build from
-source with `cargo build --release`. On macOS, downloading with `curl` or `gh`
-avoids Gatekeeper quarantine on unsigned binaries.
+Install the latest release (Linux x86_64/arm64 with eBPF programs included,
+and macOS arm64/x86_64) into `~/.local/bin`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/FarinM/uhr/main/install.sh | sh
+```
+
+Set `UHR_INSTALL_DIR` to change the install directory or `UHR_VERSION` to pin a
+version. You can also download archives directly from
+[GitHub Releases](https://github.com/FarinM/uhr/releases), or build from
+source with `cargo build --release`. On macOS, installing via the script or
+downloading with `curl` / `gh` avoids Gatekeeper quarantine on unsigned
+binaries.
 
 Then:
 
