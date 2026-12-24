@@ -1,0 +1,189 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Rust nightly (for eBPF programs)
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+
+      - name: Set up Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: taiki-e/install-action@cargo-binstall
+
+      - name: Install bpf-linker
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cargo binstall --no-confirm bpf-linker
+          bpf-linker --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build uhr
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+        run: cargo build --release --locked --target ${{ matrix.target }} --bin uhr
+
+      - name: Verify Linux eBPF programs are embedded
+        run: |
+          output=$("./target/${{ matrix.target }}/release/uhr" doctor --json || true)
+          echo "$output"
+          jq -e '.checks | length > 0' <<<"$output" >/dev/null
+          if grep -q "built without its eBPF programs" <<<"$output"; then
+            echo "ERROR: uhr was built without eBPF programs" >&2
+            exit 1
+          fi
+
+      - name: Smoke test binary
+        run: ./target/${{ matrix.target }}/release/uhr --version
+
+      - name: Package tarball
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            tag="${GITHUB_REF_NAME}"
+          else
+            tag="dev-${GITHUB_SHA:0:7}"
+          fi
+          name="uhr-${tag}-${{ matrix.target }}"
+          stage="dist/${name}"
+          mkdir -p "${stage}/skills/uhr"
+          cp "target/${{ matrix.target }}/release/uhr" "${stage}/uhr"
+          cp LICENSE README.md "${stage}/"
+          cp crates/uhr-ebpf/LICENSE-GPL2 "${stage}/LICENSE-GPL2"
+          cp skills/uhr/SKILL.md "${stage}/skills/uhr/SKILL.md"
+          tar -C dist -czf "dist/${name}.tar.gz" "${name}"
+          rm -rf "${stage}"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: uhr-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  build-macos:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-macos
+
+      - name: Build, verify, and package arm64 and x86_64
+        shell: bash
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            tag="${GITHUB_REF_NAME}"
+          else
+            tag="dev-${GITHUB_SHA:0:7}"
+          fi
+
+          for spec in "aarch64-apple-darwin:arm64:11.0:false" "x86_64-apple-darwin:x86_64:10.12:true"; do
+            IFS=':' read -r target arch min_macos native <<<"$spec"
+            echo "::group::Build ${target} (macOS ${min_macos})"
+            MACOSX_DEPLOYMENT_TARGET="${min_macos}" \
+              cargo build --release --locked --target "${target}" --bin uhr
+
+            bin_info=$(file "target/${target}/release/uhr")
+            echo "$bin_info"
+            grep -q "${arch}" <<<"$bin_info"
+
+            preloads=$(find "target/${target}/release" -name libuhr_preload.dylib -type f)
+            preload=$(head -n 1 <<<"$preloads")
+            test -f "$preload"
+            preload_info=$(file "$preload")
+            echo "$preload_info"
+            grep -q "${arch}" <<<"$preload_info"
+            deps=$(otool -L "$preload")
+            grep -q '@rpath/libuhr_preload.dylib' <<<"$deps"
+            load_cmds=$(otool -l "$preload")
+            grep -qE "(minos|version) ${min_macos}" <<<"$load_cmds"
+
+            if [[ "${native}" == "true" ]]; then
+              "./target/${target}/release/uhr" --version
+            fi
+
+            name="uhr-${tag}-${target}"
+            stage="dist/${name}"
+            mkdir -p "${stage}/skills/uhr"
+            cp "target/${target}/release/uhr" "${stage}/uhr"
+            cp LICENSE README.md "${stage}/"
+            cp crates/uhr-ebpf/LICENSE-GPL2 "${stage}/LICENSE-GPL2"
+            cp skills/uhr/SKILL.md "${stage}/skills/uhr/SKILL.md"
+            tar -C dist -czf "dist/${name}.tar.gz" "${name}"
+            rm -rf "${stage}"
+            echo "::endgroup::"
+          done
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: uhr-macos
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    needs: [build-linux, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate checksums
+        run: |
+          cd dist
+          sha256sum uhr-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          args=(--title "${tag}" --generate-notes)
+          if [[ "${tag}" == *-* ]]; then
+            args+=(--prerelease)
+          fi
+          gh release create "${tag}" dist/uhr-*.tar.gz dist/SHA256SUMS.txt "${args[@]}"
