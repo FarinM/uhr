@@ -86,11 +86,16 @@ control character in a label is written as `\u` and four hex digits, as
 recordings write what is no character, so that it neither ends a frame of
 the folded stacks nor breaks the SVG.
 
-`query` groups by function, source line, module, syscall, or region of
-memory, which only page faults have: its kind, as the heap, anonymous
-memory, a file or code, and its file or name. A `region` filter keeps the
-page faults in a kind of region, so grouping them by function shows the
-code that grew the heap, say. Other metrics refuse it.
+`query` groups by function, source line, source file, module, syscall, or
+region of memory, which only page faults have: its kind, as the heap, anonymous
+memory, a file or code, and its file or name. Grouping by `file` aggregates
+functions by their source file from debug info or the runtime, falling back to
+the module where a function has no source file. Groupings with self and total
+amounts (`function`, `line`, `file`, `module`, `waker_function`) sort by `self`
+by default and accept `--sort total` (`sort: "total"` in MCP) to rank by
+inclusive time first. A `region` filter keeps the page faults in a kind of
+region, so grouping them by function shows the code that grew the heap, say.
+Other metrics refuse it.
 
 Time off CPU also groups by what ended each wait, where uhr saw the
 wakeups. `waker` gives the thread that woke each thread that blocked, by its

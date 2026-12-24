@@ -9,7 +9,7 @@ use serde_json::json;
 
 use crate::coverage::{Coverage, SymbolCoverage};
 use crate::filter::{self, Filter};
-use crate::functions::{Function, Functions, Step};
+use crate::functions::{Function, Functions};
 use crate::recording::{self, Origin, Recording};
 use crate::symbols::Symbols;
 use crate::threads::{Lifetimes, ThreadNames};
@@ -461,7 +461,8 @@ impl<'a> Builder<'a> {
             let lib = self.library(step.function);
             let f = self.functions.get(step.function);
             let t = &mut self.threads[thread];
-            let frame = if let Some(&id) = t.frames.get(&step) {
+            let frame_key = (step.function, step.line);
+            let frame = if let Some(&id) = t.frames.get(&frame_key) {
                 id
             } else {
                 let source = step
@@ -501,7 +502,7 @@ impl<'a> Builder<'a> {
                     line: step.line.map(|l| self.functions.line(l).line),
                     inlined: f.inlined,
                 });
-                t.frames.insert(step, id);
+                t.frames.insert(frame_key, id);
                 id
             };
             let id = *t.prefixes.entry((prefix, frame)).or_insert_with(|| {
@@ -521,7 +522,7 @@ struct ThreadBuilder {
     data: firefox::Thread,
     strings: HashMap<String, usize>,
     functions: HashMap<(u32, Option<usize>), usize>,
-    frames: HashMap<Step, usize>,
+    frames: HashMap<(u32, Option<u32>), usize>,
     stacks: HashMap<u32, Option<usize>>,
     prefixes: HashMap<(Option<usize>, usize), usize>,
     resources: HashMap<usize, usize>,

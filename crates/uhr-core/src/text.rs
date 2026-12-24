@@ -14,8 +14,8 @@ use crate::functions::Function;
 use crate::metric::{self, Metric, Unit};
 use crate::overview::{CPUTime, Memory, MemoryUsage, Overview};
 use crate::query::{
-    FunctionRow, GroupBy, Latency, ModuleRow, QueryResult, RegionRow, Rows, Sort, SyscallRow,
-    WakerRow, WokenBy,
+    FileRow, FunctionRow, GroupBy, Latency, ModuleRow, QueryResult, RegionRow, Rows, Sort,
+    SyscallRow, WakerRow, WokenBy,
 };
 use crate::recording::{Exit, Origin, RegionKind, ThreadState};
 
@@ -486,6 +486,7 @@ pub fn write_query(out: &mut impl Write, result: &QueryResult) -> io::Result<()>
     let by = match result.group_by {
         GroupBy::Function => "function",
         GroupBy::Line => "line",
+        GroupBy::File => "file",
         GroupBy::Module => "module",
         GroupBy::Syscall => "syscall",
         GroupBy::Region => "region",
@@ -513,6 +514,7 @@ pub fn write_query(out: &mut impl Write, result: &QueryResult) -> io::Result<()>
         Rows::Functions(rows) => {
             write_function_rows(out, by, result.group_by == GroupBy::Line, rows)?;
         }
+        Rows::Files(rows) => write_file_rows(out, rows)?,
         Rows::Modules(rows) => write_module_rows(out, rows)?,
         Rows::Syscalls(rows) => write_syscall_rows(out, rows, result.unit)?,
         Rows::Regions(rows) => write_region_rows(out, rows)?,
@@ -585,7 +587,7 @@ fn write_function_rows(
     for row in rows {
         let (line, location) = match (with_lines, &row.line) {
             (true, Some(line)) => {
-                let file = line.file.rsplit('/').next().unwrap_or(&line.file);
+                let file = basename(&line.file);
                 (
                     format!("  {file}:{}", line.line),
                     module_name(&row.function).to_owned(),
@@ -601,6 +603,33 @@ fn write_function_rows(
             row.total_share * 100.0,
             row.function.shown(),
         )?;
+    }
+    Ok(())
+}
+
+fn write_file_rows(out: &mut impl Write, rows: &[FileRow]) -> io::Result<()> {
+    writeln!(out, "{:>7} {:>7}  file", "self", "total")?;
+    for row in rows {
+        let module = row
+            .module
+            .as_deref()
+            .map(basename)
+            .or_else(|| row.origin.map(Origin::as_str));
+        let file = row.file.as_deref().unwrap_or("(no file)");
+        match module {
+            Some(module) => writeln!(
+                out,
+                "{:>6.1}% {:>6.1}%  {file}  {module}",
+                row.self_share * 100.0,
+                row.total_share * 100.0,
+            )?,
+            None => writeln!(
+                out,
+                "{:>6.1}% {:>6.1}%  {file}",
+                row.self_share * 100.0,
+                row.total_share * 100.0,
+            )?,
+        }
     }
     Ok(())
 }
@@ -1012,11 +1041,16 @@ fn bytes(n: u64) -> String {
     format!("{value:.1} {}", units[unit])
 }
 
+fn basename(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
 fn module_name(function: &Function) -> &str {
-    match &function.module {
-        Some(path) => path.rsplit('/').next().unwrap_or(path),
-        None => function.origin.as_str(),
-    }
+    function
+        .module
+        .as_deref()
+        .map(basename)
+        .unwrap_or_else(|| function.origin.as_str())
 }
 
 /// Last two path segments for filesystem paths, keeping runtime builtin

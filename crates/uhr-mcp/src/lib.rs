@@ -196,6 +196,7 @@ fn parse_time(parameter: &'static str, text: Option<String>) -> Result<Option<Ti
 enum GroupByParam {
     Function,
     Line,
+    File,
     Module,
     Syscall,
     Region,
@@ -208,6 +209,7 @@ impl From<GroupByParam> for GroupBy {
         match group_by {
             GroupByParam::Function => GroupBy::Function,
             GroupByParam::Line => GroupBy::Line,
+            GroupByParam::File => GroupBy::File,
             GroupByParam::Module => GroupBy::Module,
             GroupByParam::Syscall => GroupBy::Syscall,
             GroupByParam::Region => GroupBy::Region,
@@ -289,12 +291,13 @@ struct QueryParams {
     recording: PathBuf,
     /// What a row is. `function`, or `line` for a function's source line:
     /// code, ranked by the amount in it, with the amount in it and all it
-    /// called beside it. `module`: a binary, a library or the kernel.
-    /// `syscall`: the syscall a thread was in. `region`: the kind of memory
-    /// a page fault was in, with the metric `page_faults` only. `waker`:
-    /// the thread or interrupt that ended each wait, and `waker_function`:
-    /// the functions on the stacks of those wakeups, both with the metric
-    /// `off_cpu` only.
+    /// called beside it. `file`: source file from debug info or the runtime,
+    /// falling back to the module. `module`: a binary, a library or the
+    /// kernel. `syscall`: the syscall a thread was in. `region`: the kind of
+    /// memory a page fault was in, with the metric `page_faults` only.
+    /// `waker`: the thread or interrupt that ended each wait, and
+    /// `waker_function`: the functions on the stacks of those wakeups, both
+    /// with the metric `off_cpu` only.
     group_by: GroupByParam,
     #[serde(default)]
     metric: MetricParam,

@@ -2545,3 +2545,268 @@ fn shows_short_file_paths_for_runtime_functions_in_text_output() {
         "{paths_text}"
     );
 }
+
+#[test]
+fn groups_by_source_file_and_falls_back_to_module() {
+    let mut recording = Recording::new(manifest());
+    recording.mappings = vec![
+        Mapping {
+            pid: Some(1),
+            start: 0x1000,
+            end: 0x2000,
+            file_offset: 0,
+            path: "/usr/lib/libsystem_c.dylib".into(),
+            build_id: None,
+            time_ns: None,
+        },
+        Mapping {
+            pid: Some(1),
+            start: 0x20000,
+            end: 0x21000,
+            file_offset: 0,
+            path: "//anon".into(),
+            build_id: None,
+            time_ns: None,
+        },
+    ];
+    recording.interpreted_code = vec![
+        InterpretedCode {
+            pid: 1,
+            runtime: "node".into(),
+            address: 1,
+            name: Some("".into()),
+            file: Some("/repo/src/blobs/jcs.ts".into()),
+            first_line: None,
+            first_column: None,
+        },
+        InterpretedCode {
+            pid: 1,
+            runtime: "node".into(),
+            address: 2,
+            name: Some("serve".into()),
+            file: Some("/repo/src/http/server.ts".into()),
+            first_line: None,
+            first_column: None,
+        },
+    ];
+    let jit_name = "JS:*jcs /repo/src/blobs/jcs.ts:1:1";
+    recording.jit_symbols = vec![JitSymbol {
+        pid: 1,
+        start: 0x20000,
+        end: 0x20100,
+        name: jit_name.into(),
+    }];
+    let interp = |code: u32| Frame {
+        origin: Origin::Interpreted,
+        address: 0,
+        mapping: None,
+        file_offset: None,
+        return_address: false,
+        interpreted: Some(Interpreted { code, line: None }),
+    };
+    let jit = Frame {
+        origin: Origin::Jit,
+        address: 0x20010,
+        mapping: Some(1),
+        file_offset: None,
+        return_address: false,
+        interpreted: None,
+    };
+    recording.frames = vec![jit, interp(0), interp(1), frame(0x1010, Some(0))];
+    // Stack 0: interpreted closure -> JIT jcs -> serve (both closure & JIT in jcs.ts)
+    // Stack 1: libsystem_c -> serve
+    recording.stacks = vec![vec![1, 0, 2], vec![3, 2]];
+    recording.samples = vec![sample(0, 7), sample(1, 3)];
+    let symbols = Symbols {
+        function_addresses: vec![None, None, None, Some(0x10)],
+        names: vec![
+            Some(FrameName::Symbol(jit_name.into())),
+            None,
+            None,
+            Some(FrameName::Symbol("memcpy".into())),
+        ],
+        inline: vec![Vec::new(); 4],
+        sources: Vec::new(),
+    };
+
+    let by_self = run(
+        &recording,
+        Some(&symbols),
+        &Query {
+            group_by: GroupBy::File,
+            ..query(10)
+        },
+    )
+    .unwrap();
+    assert_eq!(by_self.sort, Some(Sort::Self_));
+    let Rows::Files(rows): &Rows = &by_self.rows else {
+        panic!("expected file rows: {:?}", by_self.rows);
+    };
+    let summary: Vec<_> = rows
+        .iter()
+        .map(|r| {
+            (
+                r.file.as_deref(),
+                r.module.as_deref(),
+                r.origin,
+                r.self_,
+                r.total,
+            )
+        })
+        .collect();
+    // Interpreted closure and JIT jcs merge into one jcs.ts row with total=7 (not 14).
+    assert_eq!(
+        summary,
+        [
+            (Some("/repo/src/blobs/jcs.ts"), Some("[node]"), None, 7, 7),
+            (
+                None,
+                Some("/usr/lib/libsystem_c.dylib"),
+                Some(Origin::Binary),
+                3,
+                3
+            ),
+            (
+                Some("/repo/src/http/server.ts"),
+                Some("[node]"),
+                None,
+                0,
+                10
+            ),
+        ]
+    );
+
+    let by_total = run(
+        &recording,
+        Some(&symbols),
+        &Query {
+            group_by: GroupBy::File,
+            sort: Sort::Total,
+            ..query(10)
+        },
+    )
+    .unwrap();
+    assert_eq!(by_total.sort, Some(Sort::Total));
+    let Rows::Files(total_rows) = &by_total.rows else {
+        panic!("expected file rows: {:?}", by_total.rows);
+    };
+    assert_eq!(
+        total_rows[0].file.as_deref(),
+        Some("/repo/src/http/server.ts")
+    );
+
+    let mut text = Vec::new();
+    text::write_query(&mut text, &by_total).unwrap();
+    let text = String::from_utf8(text).unwrap();
+    assert!(text.contains("/repo/src/http/server.ts  [node]"), "{text}");
+    assert!(text.contains("/repo/src/blobs/jcs.ts  [node]"), "{text}");
+    assert!(text.contains("(no file)  libsystem_c.dylib"), "{text}");
+}
+
+#[test]
+fn file_grouping_falls_back_to_line_info_and_normalizes_paths() {
+    let mut recording = Recording::new(manifest());
+    recording.mappings = vec![Mapping {
+        pid: Some(1),
+        start: 0x1000,
+        end: 0x2000,
+        file_offset: 0,
+        path: "/build/prog".into(),
+        build_id: Some("aa".into()),
+        time_ns: None,
+    }];
+    // Frame 0: inlined header via src/../inc/h.h, no decl_file (macOS without dSYM)
+    // Frame 1: inlined header via src/x/../../inc/h.h, no decl_file, line=None (line 0)
+    // Frame 2: function with decl_file=/p/src/main.c whose line is in /p/src/macro.h
+    recording.frames = vec![
+        frame(0x1010, Some(0)),
+        frame(0x1020, Some(0)),
+        frame(0x1030, Some(0)),
+    ];
+    // Stack 0: frame 0 -> frame 2 (weight 4)
+    // Stack 1: frame 1 -> frame 2 (weight 6)
+    recording.stacks = vec![vec![0, 2], vec![1, 2]];
+    recording.samples = vec![sample(0, 4), sample(1, 6)];
+    let symbols = Symbols {
+        function_addresses: vec![Some(0x10), Some(0x20), Some(0x30)],
+        names: vec![
+            Some(FrameName::Symbol("a".into())),
+            Some(FrameName::Symbol("b".into())),
+            Some(FrameName::Symbol("main".into())),
+        ],
+        inline: vec![
+            vec![
+                InlineFrame {
+                    function: Some("helper".into()),
+                    file: Some("/p/src/../inc/h.h".into()),
+                    line: Some(5),
+                    decl_file: None,
+                    decl_line: None,
+                },
+                InlineFrame {
+                    function: Some("a".into()),
+                    file: Some("/p/src/a.c".into()),
+                    line: Some(10),
+                    decl_file: None,
+                    decl_line: None,
+                },
+            ],
+            vec![
+                InlineFrame {
+                    function: Some("helper".into()),
+                    file: Some("/p/src/x/../../inc/h.h".into()),
+                    line: None,
+                    decl_file: None,
+                    decl_line: None,
+                },
+                InlineFrame {
+                    function: Some("b".into()),
+                    file: Some("/p/src/x/./b.c".into()),
+                    line: Some(20),
+                    decl_file: None,
+                    decl_line: None,
+                },
+            ],
+            vec![InlineFrame {
+                function: Some("main".into()),
+                file: Some("/p/src/macro.h".into()),
+                line: Some(3),
+                decl_file: Some("/p/src/main.c".into()),
+                decl_line: Some(1),
+            }],
+        ],
+        sources: Vec::new(),
+    };
+
+    let result = run(
+        &recording,
+        Some(&symbols),
+        &Query {
+            group_by: GroupBy::File,
+            ..query(10)
+        },
+    )
+    .unwrap();
+    let Rows::Files(rows) = &result.rows else {
+        panic!("expected file rows: {:?}", result.rows);
+    };
+    let summary: Vec<_> = rows
+        .iter()
+        .map(|r| (r.file.as_deref(), r.origin, r.self_, r.total))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            (Some("/p/inc/h.h"), None, 10, 10),
+            (Some("/p/src/main.c"), None, 0, 10),
+            (Some("/p/src/x/b.c"), None, 0, 6),
+            (Some("/p/src/a.c"), None, 0, 4),
+        ]
+    );
+
+    let mut text = Vec::new();
+    text::write_query(&mut text, &result).unwrap();
+    let text = String::from_utf8(text).unwrap();
+    assert!(text.contains("/p/inc/h.h  prog"), "{text}");
+    assert!(text.contains("/p/src/x/b.c  prog"), "{text}");
+}

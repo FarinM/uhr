@@ -261,6 +261,9 @@ enum GroupByArg {
     Function,
     /// Function and source line, from debug info
     Line,
+    /// Source file, from debug info or the runtime, falling back to the
+    /// module where a function has none
+    File,
     /// Binary or library, or the kernel or one of its modules: self time
     /// runs its code, total time has it anywhere on the stack
     Module,
@@ -846,6 +849,7 @@ fn run_query(
         group_by: match group_by {
             GroupByArg::Function => GroupBy::Function,
             GroupByArg::Line => GroupBy::Line,
+            GroupByArg::File => GroupBy::File,
             GroupByArg::Module => GroupBy::Module,
             GroupByArg::Syscall => GroupBy::Syscall,
             GroupByArg::Region => GroupBy::Region,

@@ -463,6 +463,15 @@ time goes to the innermost line, and total time to every line on the stack,
 which for a caller is the line of the call. Code without line info keeps its
 time in a row with no line.
 
+Grouped by file, a row is a source file path within a module (by build-id, or
+by module path without one), so a header inlined into two binaries keeps a row
+per binary. Paths resolve `.` and `..` segments lexically so headers included
+by different relative paths combine. Where a function has no declared file (as
+in a Mach-O binary without a dSYM), the frame's line-info file is used instead.
+Interpreted and JIT frames of the same file in one runtime merge into one
+row, with `origin` null. Code without a source file falls back to its module,
+with `file` null and `origin` set.
+
 `system_symbols`, sorted by `path`, `build_id` and `start`, with ranges that
 don't overlap in an image. The system's own code changes only with an update
 of the system, which replaces it, so uhr reads the functions frames fall in

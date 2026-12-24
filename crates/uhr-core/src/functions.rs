@@ -209,6 +209,7 @@ pub(crate) struct Functions {
     /// declared at, where its key says.
     starts: Vec<Option<Start>>,
     lines: Vec<SourceLine>,
+    files: Vec<String>,
     symbolized: bool,
 }
 
@@ -223,12 +224,14 @@ enum Role {
     Other,
 }
 
-/// A function in a frame's chain, and the line the frame is at in it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// A function in a frame's chain, and the line/file the frame is at in it.
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct Step {
     pub(crate) function: u32,
     /// Index of the line, `None` without line info.
     pub(crate) line: Option<u32>,
+    /// Index of the frame's line-info file, `None` when none was recorded.
+    pub(crate) file: Option<u32>,
 }
 
 /// The functions and lines found in the frames so far, each kept once.
@@ -241,6 +244,8 @@ struct Builder<'a> {
     starts: Vec<Option<Start>>,
     line_ids: HashMap<(&'a str, u32), u32>,
     lines: Vec<SourceLine>,
+    file_ids: HashMap<&'a str, u32>,
+    files: Vec<String>,
 }
 
 impl<'a> Builder<'a> {
@@ -270,6 +275,14 @@ impl<'a> Builder<'a> {
                 line: place.1,
             });
             self.lines.len() as u32 - 1
+        }))
+    }
+
+    fn file(&mut self, path: Option<&'a str>) -> Option<u32> {
+        let path = path.filter(|p| !p.is_empty())?;
+        Some(*self.file_ids.entry(path).or_insert_with(|| {
+            self.files.push(path.to_owned());
+            self.files.len() as u32 - 1
         }))
     }
 
@@ -319,6 +332,7 @@ impl<'a> Builder<'a> {
         Some(Step {
             function,
             line: self.line(place),
+            file: self.file(code.file.as_deref()),
         })
     }
 
@@ -342,6 +356,7 @@ impl<'a> Builder<'a> {
         Some(Step {
             function,
             line: None,
+            file: None,
         })
     }
 
@@ -375,6 +390,7 @@ impl<'a> Builder<'a> {
         Some(Step {
             function,
             line: None,
+            file: None,
         })
     }
 
@@ -415,6 +431,7 @@ impl<'a> Builder<'a> {
             chain.push(Step {
                 function,
                 line: self.line(call.file.as_deref().zip(call.line)),
+                file: self.file(call.file.as_deref()),
             });
         }
         let address = symbols.and_then(|s| s.function_addresses[frame_id]);
@@ -471,6 +488,7 @@ impl<'a> Builder<'a> {
         chain.push(Step {
             function,
             line: self.line(inline.last().and_then(|o| o.file.as_deref().zip(o.line))),
+            file: self.file(inline.last().and_then(|o| o.file.as_deref())),
         });
         chain
     }
@@ -494,6 +512,8 @@ impl Functions {
             starts: Vec::new(),
             line_ids: HashMap::new(),
             lines: Vec::new(),
+            file_ids: HashMap::new(),
+            files: Vec::new(),
         };
         let frames = recording.frames.iter().enumerate();
         let chains = frames
@@ -510,6 +530,7 @@ impl Functions {
             roles: builder.roles,
             starts: builder.starts,
             lines: builder.lines,
+            files: builder.files,
             symbolized: symbols.is_some(),
         }
     }
@@ -594,6 +615,17 @@ impl Functions {
 
     pub(crate) fn line(&self, id: u32) -> &SourceLine {
         &self.lines[id as usize]
+    }
+
+    /// Source file for a step: the function's declared or runtime file,
+    /// falling back to the frame's line-info file where a binary has no
+    /// declaration info (as on macOS without a dSYM).
+    pub(crate) fn step_file(&self, step: Step) -> Option<&str> {
+        self.get(step.function)
+            .file
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .or_else(|| step.file.map(|file| self.files[file as usize].as_str()))
     }
 
     /// The function with the id `wanted`, or the only one named `wanted`,

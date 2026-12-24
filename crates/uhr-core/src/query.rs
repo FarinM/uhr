@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::Hash;
 use std::path::Path;
@@ -6,7 +7,7 @@ use serde::Serialize;
 
 use crate::coverage::{Coverage, Names, SymbolCoverage};
 use crate::filter::{self, Filter, Selection};
-use crate::functions::{Function, Functions, SourceLine};
+use crate::functions::{Function, Functions, SourceLine, Step};
 use crate::metric::{self, Metric, StackAmounts, Unit, stack_amounts, waker_amounts};
 use crate::recording::{self, Origin, Recording, RegionKind, Signal, ThreadState, Waker};
 use crate::regions;
@@ -20,6 +21,9 @@ pub enum GroupBy {
     Function,
     /// Function and source line, from debug info.
     Line,
+    /// Source file, from debug info or the runtime, falling back to the
+    /// module where a function has none.
+    File,
     /// Binary or library, or the kernel or one of its modules.
     Module,
     /// The syscall the thread was in, from the kernel functions on its
@@ -39,7 +43,11 @@ impl GroupBy {
     fn has_total(self) -> bool {
         matches!(
             self,
-            GroupBy::Function | GroupBy::Line | GroupBy::Module | GroupBy::WakerFunction
+            GroupBy::Function
+                | GroupBy::Line
+                | GroupBy::File
+                | GroupBy::Module
+                | GroupBy::WakerFunction
         )
     }
 }
@@ -92,9 +100,12 @@ pub struct QueryResult {
 #[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum Rows {
-    /// Grouped by function or line. Sorted by self amount, then total.
+    /// Grouped by function or line. Sorted by self amount, then total (or
+    /// reversed when sorted by total).
     Functions(Vec<FunctionRow>),
-    /// Sorted by self amount, then total.
+    /// Grouped by source file, falling back to module.
+    Files(Vec<FileRow>),
+    /// Sorted by self amount, then total (or reversed when sorted by total).
     Modules(Vec<ModuleRow>),
     /// Sorted by amount.
     Syscalls(Vec<SyscallRow>),
@@ -120,6 +131,26 @@ pub struct FunctionRow {
     /// The amount with this row anywhere on the stack, counted once per
     /// sample or interval even when it recurses. For a caller's line, the
     /// line of the call.
+    pub total: u64,
+    pub total_share: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FileRow {
+    /// Source file path from debug info or the runtime. `None` for code
+    /// without a source file, which is grouped by its module.
+    pub file: Option<String>,
+    pub module: Option<String>,
+    pub build_id: Option<String>,
+    /// Set for module fallback rows (`file` is `None`). `None` for source
+    /// files, which merge interpreted and JIT frames of the same file.
+    pub origin: Option<Origin>,
+    /// The amount running code in this file, counted as for functions.
+    #[serde(rename = "self")]
+    pub self_: u64,
+    pub self_share: f64,
+    /// The amount with this file anywhere on the stack, counted once per
+    /// sample or interval.
     pub total: u64,
     pub total_share: f64,
 }
@@ -261,7 +292,7 @@ pub enum Error {
     NoWakeups(String),
     #[error(
         "sorting by total applies only to groupings with self and total amounts: function, line, \
-         module, and waker-function"
+         file, module, and waker-function"
     )]
     SortByTotalUnsupported,
 }
@@ -317,6 +348,13 @@ pub fn run(
             recording,
             &functions,
             query.group_by == GroupBy::Line,
+            query.sort,
+            &amounts.by_stack,
+            &share,
+        )),
+        GroupBy::File => Rows::Files(file_rows(
+            recording,
+            &functions,
             query.sort,
             &amounts.by_stack,
             &share,
@@ -396,6 +434,7 @@ impl Rows {
     fn truncate(&mut self, top: usize) -> usize {
         match self {
             Rows::Functions(rows) => truncate(rows, top),
+            Rows::Files(rows) => truncate(rows, top),
             Rows::Modules(rows) => truncate(rows, top),
             Rows::Syscalls(rows) => truncate(rows, top),
             Rows::Regions(rows) => truncate(rows, top),
@@ -435,15 +474,19 @@ fn function_rows(
     };
     let mut rows: Vec<FunctionRow> = if by_line {
         tally(recording, by_stack, |stack, keys| {
-            keys.extend(functions.steps(stack));
+            keys.extend(
+                functions
+                    .steps(stack)
+                    .map(|step| (step.function, step.line)),
+            );
             let own = functions.own(stack);
             *keys
                 .iter()
-                .find(|step| step.function == own)
+                .find(|&&(function, _)| function == own)
                 .expect("the function a stack counts for is on it")
         })
         .into_iter()
-        .map(|(step, amounts)| row(step.function, step.line, amounts))
+        .map(|((function, line), amounts)| row(function, line, amounts))
         .collect()
     } else {
         tally(recording, by_stack, |stack, keys| {
@@ -475,6 +518,120 @@ fn function_rows(
     rows
 }
 
+/// Resolves `.`, `..`, and redundant `/` segments lexically so debug-info
+/// paths like `src/../inc/h.h` and `src/x/../../inc/h.h` share a row, leaving
+/// runtime specifiers and URLs untouched.
+fn normalize_path(path: &str) -> Cow<'_, str> {
+    if path.starts_with("node:") || path.starts_with("bun:") || path.contains("://") {
+        return Cow::Borrowed(path);
+    }
+    let (absolute, rest) = match path.strip_prefix('/') {
+        Some(rest) => (true, rest),
+        None => (false, path),
+    };
+    if rest.is_empty()
+        || !rest
+            .split('/')
+            .any(|s| s.is_empty() || s == "." || s == "..")
+    {
+        return Cow::Borrowed(path);
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for part in rest.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => match parts.last() {
+                Some(&last) if last != ".." => {
+                    parts.pop();
+                }
+                _ if !absolute => parts.push(".."),
+                _ => {}
+            },
+            _ => parts.push(part),
+        }
+    }
+    if absolute {
+        if parts.is_empty() {
+            Cow::Borrowed("/")
+        } else {
+            Cow::Owned(format!("/{}", parts.join("/")))
+        }
+    } else if parts.is_empty() {
+        Cow::Borrowed(".")
+    } else {
+        Cow::Owned(parts.join("/"))
+    }
+}
+
+/// Source files are told apart by normalized path within a module (merging
+/// interpreted and JIT frames of one file, and falling back to line-info files
+/// when a binary has no declaration info); code without a source file falls
+/// back to its module, as `module_rows` groups it.
+fn file_rows(
+    recording: &Recording,
+    functions: &Functions,
+    sort: Sort,
+    by_stack: &[u64],
+    share: &impl Fn(u64) -> f64,
+) -> Vec<FileRow> {
+    type FileKey<'a> = (Option<Cow<'a, str>>, Option<Origin>, Option<&'a str>);
+    let mut ids: HashMap<FileKey<'_>, u32> = HashMap::new();
+    let mut entries: Vec<(Option<String>, &Function)> = Vec::new();
+    let mut by_step: HashMap<(u32, Option<u32>), u32> = HashMap::new();
+    let mut entry_of = |step: Step| -> u32 {
+        *by_step
+            .entry((step.function, step.file))
+            .or_insert_with(|| {
+                let function = functions.get(step.function);
+                let file = functions.step_file(step).map(normalize_path);
+                let module = function.build_id.as_deref().or(function.module.as_deref());
+                // Interpreted and JIT frames for the same file and runtime share a row.
+                let origin = file.is_none().then_some(function.origin);
+                let key = (file.clone(), origin, module);
+                *ids.entry(key).or_insert_with(|| {
+                    entries.push((file.map(Cow::into_owned), function));
+                    entries.len() as u32 - 1
+                })
+            })
+    };
+    let mut rows: Vec<FileRow> = tally(recording, by_stack, |stack, keys| {
+        let own_function = functions.own(stack);
+        let mut own = None;
+        for step in functions.steps(stack) {
+            let entry = entry_of(step);
+            if own.is_none() && step.function == own_function {
+                own = Some(entry);
+            }
+            keys.push(entry);
+        }
+        own.expect("the function a stack counts for is on it")
+    })
+    .into_iter()
+    .map(|(entry, (self_, total))| {
+        let (file, function) = &entries[entry as usize];
+        FileRow {
+            file: file.clone(),
+            module: function.module.clone(),
+            build_id: function.build_id.clone(),
+            origin: file.is_none().then_some(function.origin),
+            self_,
+            self_share: share(self_),
+            total,
+            total_share: share(total),
+        }
+    })
+    .collect();
+    rows.sort_by(|a, b| {
+        order_amounts(sort, b.self_, b.total)
+            .cmp(&order_amounts(sort, a.self_, a.total))
+            .then_with(|| a.file.cmp(&b.file))
+            .then_with(|| a.module.cmp(&b.module))
+            .then_with(|| a.build_id.cmp(&b.build_id))
+            .then_with(|| a.origin.cmp(&b.origin))
+    });
+    rows
+}
+
 /// Modules are told apart by build-id, or by path without one, as
 /// functions are.
 fn module_rows(
@@ -491,7 +648,7 @@ fn module_rows(
             let function = functions.get(id);
             let key = (
                 function.origin,
-                function.build_id.as_ref().or(function.module.as_ref()),
+                function.build_id.as_deref().or(function.module.as_deref()),
             );
             *ids.entry(key).or_insert_with(|| {
                 modules.push(function);
