@@ -250,6 +250,9 @@ impl SymbolCoverage {
                 && symbols.names[id].is_some()
             {
                 let path = recording.mappings[mapping as usize].path.as_str();
+                if is_preload_library(path) {
+                    continue;
+                }
                 *debug_info.entry(path).or_default() |= !symbols.inline[id].is_empty();
             }
         }
@@ -268,4 +271,10 @@ impl SymbolCoverage {
             without_debug_info: without_debug_info.collect(),
         }
     }
+}
+
+/// uhr's own macOS preload helper, injected to hand off task ports.
+fn is_preload_library(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.starts_with("uhr-preload-") && name.ends_with(".dylib")
 }

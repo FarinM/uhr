@@ -199,7 +199,7 @@ pub fn write_overview(out: &mut impl Write, result: &Overview) -> io::Result<()>
     }
 
     writeln!(out, "\ncoverage")?;
-    write_coverage(out, &result.coverage)
+    write_coverage(out, &result.coverage, CoverageDetail::Full)
 }
 
 fn write_memory(out: &mut impl Write, memory: &Memory) -> io::Result<()> {
@@ -339,7 +339,7 @@ pub fn write_export(
         seconds(report.unnamed_cpu_ns)
     )?;
     write_symbol_coverage(out, &report.symbols)?;
-    write_coverage(out, &report.coverage)?;
+    write_coverage(out, &report.coverage, CoverageDetail::Compact)?;
     for limitation in &report.limitations {
         writeln!(out, "  {limitation}")?;
     }
@@ -767,6 +767,15 @@ struct StackCoverage<'a> {
     recording: &'a Coverage,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CoverageDetail {
+    /// Full recording-wide coverage (`overview`).
+    Full,
+    /// Result-specific coverage and anomalies, with recording-wide prose
+    /// summarized (`query`, `call-paths`, `flamegraph`, `export`).
+    Compact,
+}
+
 fn write_stack_coverage(out: &mut impl Write, coverage: StackCoverage) -> io::Result<()> {
     writeln!(out, "\ncoverage")?;
     if let Some(named) = coverage.named {
@@ -779,7 +788,7 @@ fn write_stack_coverage(out: &mut impl Write, coverage: StackCoverage) -> io::Re
         writeln!(out, "  {line}")?;
     }
     write_symbol_coverage(out, coverage.symbols)?;
-    write_coverage(out, coverage.recording)
+    write_coverage(out, coverage.recording, CoverageDetail::Compact)
 }
 
 fn no_stack(metric: Metric, share: f64) -> Option<String> {
@@ -795,8 +804,11 @@ fn write_symbol_coverage(out: &mut impl Write, coverage: &SymbolCoverage) -> io:
     if !coverage.symbolized {
         writeln!(out, "  not symbolized: run `uhr symbolize`")?;
     }
-    for path in &coverage.without_debug_info {
-        writeln!(out, "  no debug info, inlined calls not expanded: {path}")?;
+    if let Some(summary) = format_without_debug_info(&coverage.without_debug_info) {
+        writeln!(
+            out,
+            "  no debug info, inlined calls not expanded: {summary}"
+        )?;
     }
     for source in &coverage.symbol_problems {
         let detail = source.detail.as_deref().map(|d| format!(": {d}"));
@@ -811,42 +823,124 @@ fn write_symbol_coverage(out: &mut impl Write, coverage: &SymbolCoverage) -> io:
     Ok(())
 }
 
-fn write_coverage(out: &mut impl Write, coverage: &Coverage) -> io::Result<()> {
-    writeln!(out, "  lost events: {}", coverage.lost_events)?;
-    if let Some(throttled) = coverage.throttle_events {
+fn is_system_library(path: &str) -> bool {
+    const SYSTEM_PREFIXES: &[&str] = &["/System/", "/usr/lib/", "/usr/lib64/", "/lib/", "/lib64/"];
+    SYSTEM_PREFIXES
+        .iter()
+        .any(|prefix| path.starts_with(prefix))
+}
+
+fn format_without_debug_info(paths: &[String]) -> Option<String> {
+    if paths.is_empty() {
+        return None;
+    }
+    let (system, user): (Vec<&str>, Vec<&str>) = paths
+        .iter()
+        .map(String::as_str)
+        .partition(|path| is_system_library(path));
+    if user.len() == 1 && system.is_empty() {
+        return Some(user[0].to_owned());
+    }
+    let system_label = |n: usize| match n {
+        1 => "1 system library".to_owned(),
+        n => format!("{n} system libraries"),
+    };
+    if user.is_empty() {
+        return Some(system_label(system.len()));
+    }
+    const MAX_NAMED: usize = 5;
+    let shown: Vec<&str> = user
+        .iter()
+        .take(MAX_NAMED)
+        .map(|path| path.rsplit('/').next().unwrap_or(path))
+        .collect();
+    let mut extras = Vec::new();
+    let omitted_user = user.len().saturating_sub(MAX_NAMED);
+    if omitted_user > 0 {
+        extras.push(format!("+{omitted_user} more"));
+    }
+    if !system.is_empty() {
+        extras.push(format!("+{}", system_label(system.len())));
+    }
+    if extras.is_empty() {
+        Some(shown.join(", "))
+    } else {
+        Some(format!("{} ({})", shown.join(", "), extras.join(", ")))
+    }
+}
+
+fn write_coverage(
+    out: &mut impl Write,
+    coverage: &Coverage,
+    detail: CoverageDetail,
+) -> io::Result<()> {
+    let full = detail == CoverageDetail::Full;
+    if full || coverage.lost_events > 0 {
+        writeln!(out, "  lost events: {}", coverage.lost_events)?;
+    }
+    if let Some(throttled) = coverage.throttle_events
+        && (full || throttled > 0)
+    {
         writeln!(out, "  throttle events: {throttled}")?;
     }
-    writeln!(
-        out,
-        "  stacks at the depth limit: {}",
-        coverage.stacks_at_stack_limit
-    )?;
-    if let Some(cut) = coverage.stacks_cut_at_stack_copy {
+    if full || coverage.stacks_at_stack_limit > 0 {
+        writeln!(
+            out,
+            "  stacks at the depth limit: {}",
+            coverage.stacks_at_stack_limit
+        )?;
+    }
+    if let Some(cut) = coverage.stacks_cut_at_stack_copy
+        && (full || cut > 0)
+    {
         writeln!(out, "  stacks cut at the stack copy: {cut}")?;
     }
     if let Some(skipped) = coverage.stacks_not_unwound.filter(|&n| n > 0) {
         writeln!(out, "  stacks of 32-bit code, not unwound: {skipped}")?;
     }
-    for missing in &coverage.missing_signals {
+    if full {
+        for missing in &coverage.missing_signals {
+            writeln!(
+                out,
+                "  missing {}: {}",
+                missing.signal.as_str(),
+                missing.reason
+            )?;
+        }
+        for (stream, ns) in &coverage.overhead_ns {
+            writeln!(
+                out,
+                "  profiler overhead of stream {stream}: {} of CPU time",
+                seconds(*ns)
+            )?;
+        }
+    } else if !coverage.missing_signals.is_empty() {
+        let mut names = Vec::new();
+        for missing in &coverage.missing_signals {
+            let name = missing.signal.as_str();
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
         writeln!(
             out,
-            "  missing {}: {}",
-            missing.signal.as_str(),
-            missing.reason
-        )?;
-    }
-    for (stream, ns) in &coverage.overhead_ns {
-        writeln!(
-            out,
-            "  profiler overhead of stream {stream}: {} of CPU time",
-            seconds(*ns)
+            "  missing signals: {} (`overview` explains why)",
+            names.join(", ")
         )?;
     }
     for unknown in &coverage.unknown {
         writeln!(out, "  unknown: {unknown}")?;
     }
-    for bias in &coverage.known_biases {
-        writeln!(out, "  bias: {bias}")?;
+    if full {
+        for bias in &coverage.known_biases {
+            writeln!(out, "  bias: {bias}")?;
+        }
+    } else if !coverage.known_biases.is_empty() {
+        writeln!(
+            out,
+            "  known biases: {}, of how the recording was made. `overview` lists them",
+            coverage.known_biases.len()
+        )?;
     }
     Ok(())
 }

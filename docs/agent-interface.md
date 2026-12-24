@@ -178,11 +178,14 @@ as Claude Code is with `claude mcp add uhr -- uhr mcp`.
   the size of the JSON. A program that wants the JSON has the CLI's `--json`.
 - A tool that fails says why in its result, where the model reads it and can
   call again.
-- `overview` lists the known biases of how the recording was made. `query`
-  and `call_paths` say how many there are and that `overview` lists them:
-  they are the same in every result of a recording, and most of each, about
-  a thousand tokens of a recording made with uhr's eBPF programs. The rest
-  of the coverage, which differs by result, is in each.
+- `overview` lists the recording-wide coverage details in full: each missing
+  signal with its reason, per-stream profiler overhead, zero-count drop
+  counters, and the known biases of how the recording was made. In text
+  output (both CLI and MCP), `query`, `call_paths`, `flamegraph` and `export`
+  summarize `known_biases`, `missing_signals` and binaries without debug info
+  compactly and point to `overview`, while still reporting every result-specific
+  coverage metric, `unknown` note, symbol problem, and non-zero drop or
+  truncation counter. `--json` always includes the full coverage structure.
 - The tools are marked as only reading, so a client can run them without
   asking.
 - The server keeps the recording it read last in memory, so the next

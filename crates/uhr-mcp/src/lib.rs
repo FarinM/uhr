@@ -3,7 +3,7 @@
 
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -17,7 +17,6 @@ use rmcp::{ServerHandler, ServiceExt, tool, tool_handler, tool_router};
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinError;
 use uhr_core::call_paths;
-use uhr_core::coverage::Coverage;
 use uhr_core::error::with_causes;
 use uhr_core::filter::Filter;
 use uhr_core::metric::Metric;
@@ -412,12 +411,8 @@ fn query(cache: &Cache, params: QueryParams) -> Result<String, ToolError> {
         top: params.top,
         filter: params.filter.into_filter(&recording.manifest)?,
     };
-    let mut result = query::run(recording, symbols.as_ref(), &query)?;
-    let biases = take_biases(&mut result.coverage.recording);
-    render(|out| {
-        text::write_query(out, &result)?;
-        write_biases(out, biases)
-    })
+    let result = query::run(recording, symbols.as_ref(), &query)?;
+    render(|out| text::write_query(out, &result))
 }
 
 fn call_paths(cache: &Cache, params: CallPathsParams) -> Result<String, ToolError> {
@@ -429,31 +424,8 @@ fn call_paths(cache: &Cache, params: CallPathsParams) -> Result<String, ToolErro
         metric: params.metric.into(),
         filter: params.filter.into_filter(&recording.manifest)?,
     };
-    let mut result = call_paths::run(recording, symbols.as_ref(), &query)?;
-    let biases = take_biases(&mut result.coverage.recording);
-    render(|out| {
-        text::write_call_paths(out, &result)?;
-        write_biases(out, biases)
-    })
-}
-
-/// How many biases a result's coverage has, which it then has none of. A
-/// recording's are the same in every result, and most of each: a model
-/// that reads them once, in `overview`, has several times the room for
-/// results.
-fn take_biases(coverage: &mut Coverage) -> usize {
-    std::mem::take(&mut coverage.known_biases).len()
-}
-
-/// Ends the coverage a result was written with.
-fn write_biases(out: &mut impl Write, biases: usize) -> io::Result<()> {
-    if biases > 0 {
-        writeln!(
-            out,
-            "  known biases: {biases}, of how the recording was made. `overview` lists them"
-        )?;
-    }
-    Ok(())
+    let result = call_paths::run(recording, symbols.as_ref(), &query)?;
+    render(|out| text::write_call_paths(out, &result))
 }
 
 /// The text form of a result: a model reads it at a fraction of the size of

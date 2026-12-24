@@ -7,7 +7,7 @@ description: Profile programs and analyze uhr recordings to find where CPU time,
 
 ## CLI and MCP
 
-Use either the CLI or the `uhr` MCP tools (`overview`, `query`, `call_paths`). The MCP server caches two recordings in memory and omits repeated biases after `overview`. Recording, `doctor`, `symbolize`, `flamegraph`, `export`, and `--json` are CLI-only.
+Use either the CLI or the `uhr` MCP tools (`overview`, `query`, `call_paths`). The MCP server caches two recordings in memory. Recording, `doctor`, `symbolize`, `flamegraph`, `export`, and `--json` are CLI-only.
 
 MCP uses `snake_case` (`call_paths`, `off_cpu`, `page_faults`, `waker_function`, `thread_names`); the CLI uses `kebab-case` (`call-paths`, `off-cpu`, `page-faults`, `waker-function`, `--thread`).
 
