@@ -262,6 +262,20 @@ pub(crate) struct Selection<'a> {
 }
 
 impl<'a> Selection<'a> {
+    /// Further restricts the selection to stacks containing `function`.
+    pub(crate) fn require_function(&mut self, functions: &Functions, function: u32) {
+        let has: Vec<bool> = self
+            .recording
+            .stacks
+            .iter()
+            .map(|stack| functions.expand(stack).any(|f| f == function))
+            .collect();
+        self.stacks = Some(match self.stacks.take() {
+            Some(prev) => prev.into_iter().zip(has).map(|(a, b)| a && b).collect(),
+            None => has,
+        });
+    }
+
     /// The CPU samples that pass.
     pub(crate) fn samples(&self) -> impl Iterator<Item = &'a Sample> + '_ {
         let samples = match self.filter.only_page_faults() {

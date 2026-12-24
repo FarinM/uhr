@@ -303,6 +303,11 @@ struct QueryParams {
     metric: MetricParam,
     #[serde(default)]
     sort: SortParam,
+    /// Root stack tallying at a function (for `function`, `line`, `file`, and
+    /// `module`), by id, a unique name, or as a result shows it. Keeps only
+    /// stacks containing it and drops callers above its outermost call.
+    #[serde(default)]
+    root: Option<String>,
     /// Rows to return.
     #[serde(default = "default_top")]
     top: usize,
@@ -436,6 +441,7 @@ fn query(cache: &Cache, params: QueryParams) -> Result<String, ToolError> {
         group_by: params.group_by.into(),
         metric: params.metric.into(),
         sort: params.sort.into(),
+        root: params.root,
         top: params.top,
         filter: params.filter.into_filter(&recording.manifest)?,
     };

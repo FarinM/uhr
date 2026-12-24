@@ -7,7 +7,7 @@ use serde::Serialize;
 
 use crate::coverage::{Coverage, Names, SymbolCoverage};
 use crate::filter::{self, Filter, Selection};
-use crate::functions::{Function, Functions, SourceLine, Step};
+use crate::functions::{self, Function, Functions, SourceLine, Step};
 use crate::metric::{self, Metric, StackAmounts, Unit, stack_amounts, waker_amounts};
 use crate::recording::{self, Origin, Recording, RegionKind, Signal, ThreadState, Waker};
 use crate::regions;
@@ -50,6 +50,13 @@ impl GroupBy {
                 | GroupBy::WakerFunction
         )
     }
+
+    fn supports_root(self) -> bool {
+        matches!(
+            self,
+            GroupBy::Function | GroupBy::Line | GroupBy::File | GroupBy::Module
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -66,6 +73,10 @@ pub struct Query {
     pub group_by: GroupBy,
     pub metric: Metric,
     pub sort: Sort,
+    /// A function id, or a name only one function has, to root stack tallying
+    /// at. Stacks without it are left out, and callers above its outermost
+    /// call are not tallied.
+    pub root: Option<String>,
     pub top: usize,
     pub filter: Filter,
 }
@@ -80,12 +91,19 @@ pub struct QueryResult {
     /// What `value` and the rows' amounts count.
     pub unit: Unit,
     pub filter: Filter,
-    /// CPU samples, or page-fault samples, that passed the filter, if the
-    /// metric counts them.
+    /// The function stack tallying was rooted at, if any.
+    pub root: Option<Function>,
+    /// Share of the filtered observations whose stacks contained `root`.
+    /// `None` without `root`.
+    pub root_share: Option<f64>,
+    /// CPU samples, or page-fault samples, that passed the filter (and
+    /// contain `root`, if set), if the metric counts them.
     pub samples: u64,
-    /// Off-CPU intervals that passed the filter, if the metric counts them.
+    /// Off-CPU intervals that passed the filter (and contain `root`, if set),
+    /// if the metric counts them.
     pub off_cpu_intervals: u64,
-    /// The metric's amount that passed. Shares are of this.
+    /// The metric's amount that passed (under `root`, if set). Row shares are
+    /// of this.
     pub value: u64,
     pub rows: Rows,
     /// Rows cut by `top`.
@@ -278,6 +296,8 @@ pub enum Error {
     #[error(transparent)]
     Filter(#[from] filter::Error),
     #[error(transparent)]
+    Function(#[from] functions::Error),
+    #[error(transparent)]
     Metric(#[from] metric::Error),
     #[error("only page faults were in regions of memory: group them with --metric page-faults")]
     RegionsOfPageFaults,
@@ -295,6 +315,11 @@ pub enum Error {
          file, module, and waker-function"
     )]
     SortByTotalUnsupported,
+    #[error(
+        "rooting at a function applies only to call-stack groupings: function, line, file, and \
+         module"
+    )]
+    RootUnsupported,
 }
 
 pub fn query(dir: &Path, query: &Query) -> Result<QueryResult, Error> {
@@ -332,37 +357,52 @@ pub fn run(
         _ if !query.group_by.has_total() && query.sort == Sort::Total => {
             return Err(Error::SortByTotalUnsupported);
         }
+        _ if query.root.is_some() && !query.group_by.supports_root() => {
+            return Err(Error::RootUnsupported);
+        }
         _ => {}
     }
     let functions = Functions::new(recording, symbols);
-    let selected = query.metric.select(recording, &functions, &query.filter)?;
+    let root = query
+        .root
+        .as_deref()
+        .map(|root| functions.select(root))
+        .transpose()?;
+    let mut selected = query.metric.select(recording, &functions, &query.filter)?;
+    let total_before_root = root.map(|_| stack_amounts(recording, &selected, query.metric).total());
+    if let Some(root) = root {
+        selected.require_function(&functions, root);
+    }
     let amounts = match query.group_by {
         GroupBy::WakerFunction => waker_amounts(recording, &selected),
         _ => stack_amounts(recording, &selected, query.metric),
     };
     let value = amounts.total();
+    let root_share = total_before_root.map(|total| metric::share(value, total));
     let share = |amount: u64| metric::share(amount, value);
     let mut calls_window = None;
     let mut rows = match query.group_by {
         GroupBy::Function | GroupBy::Line => Rows::Functions(function_rows(
             recording,
             &functions,
-            query.group_by == GroupBy::Line,
-            query.sort,
+            query,
+            root,
             &amounts.by_stack,
             &share,
         )),
         GroupBy::File => Rows::Files(file_rows(
             recording,
             &functions,
-            query.sort,
+            query,
+            root,
             &amounts.by_stack,
             &share,
         )),
         GroupBy::Module => Rows::Modules(module_rows(
             recording,
             &functions,
-            query.sort,
+            query,
+            root,
             &amounts.by_stack,
             &share,
         )),
@@ -382,8 +422,8 @@ pub fn run(
         GroupBy::WakerFunction => Rows::Functions(function_rows(
             recording,
             &functions,
-            false,
-            query.sort,
+            query,
+            None,
             &amounts.by_stack,
             &share,
         )),
@@ -419,6 +459,8 @@ pub fn run(
         sort: query.group_by.has_total().then_some(query.sort),
         unit: query.metric.unit(),
         filter: query.filter.clone(),
+        root: root.map(|root| functions.get(root).clone()),
+        root_share,
         samples: amounts.samples,
         off_cpu_intervals: amounts.off_cpu_intervals,
         value,
@@ -459,11 +501,12 @@ fn order_amounts(sort: Sort, self_: u64, total: u64) -> (u64, u64) {
 fn function_rows(
     recording: &Recording,
     functions: &Functions,
-    by_line: bool,
-    sort: Sort,
+    query: &Query,
+    root: Option<u32>,
     by_stack: &[u64],
     share: &impl Fn(u64) -> f64,
 ) -> Vec<FunctionRow> {
+    let by_line = query.group_by == GroupBy::Line;
     let row = |function: u32, line: Option<u32>, (self_, total): (u64, u64)| FunctionRow {
         function: functions.get(function).clone(),
         line: line.map(|line| functions.line(line).clone()),
@@ -472,14 +515,11 @@ fn function_rows(
         total,
         total_share: share(total),
     };
+    let mut steps = Vec::new();
     let mut rows: Vec<FunctionRow> = if by_line {
         tally(recording, by_stack, |stack, keys| {
-            keys.extend(
-                functions
-                    .steps(stack)
-                    .map(|step| (step.function, step.line)),
-            );
-            let own = functions.own(stack);
+            let own = functions.steps_from(stack, root, &mut steps);
+            keys.extend(steps.iter().map(|step| (step.function, step.line)));
             *keys
                 .iter()
                 .find(|&&(function, _)| function == own)
@@ -490,16 +530,17 @@ fn function_rows(
         .collect()
     } else {
         tally(recording, by_stack, |stack, keys| {
-            keys.extend(functions.expand(stack));
-            functions.own(stack)
+            let own = functions.steps_from(stack, root, &mut steps);
+            keys.extend(steps.iter().map(|step| step.function));
+            own
         })
         .into_iter()
         .map(|(function, amounts)| row(function, None, amounts))
         .collect()
     };
     rows.sort_by(|a, b| {
-        order_amounts(sort, b.self_, b.total)
-            .cmp(&order_amounts(sort, a.self_, a.total))
+        order_amounts(query.sort, b.self_, b.total)
+            .cmp(&order_amounts(query.sort, a.self_, a.total))
             .then_with(|| a.function.name.cmp(&b.function.name))
             .then_with(|| a.function.placeholder.cmp(&b.function.placeholder))
             .then_with(|| a.function.module.cmp(&b.function.module))
@@ -570,7 +611,8 @@ fn normalize_path(path: &str) -> Cow<'_, str> {
 fn file_rows(
     recording: &Recording,
     functions: &Functions,
-    sort: Sort,
+    query: &Query,
+    root: Option<u32>,
     by_stack: &[u64],
     share: &impl Fn(u64) -> f64,
 ) -> Vec<FileRow> {
@@ -594,10 +636,11 @@ fn file_rows(
                 })
             })
     };
+    let mut steps = Vec::new();
     let mut rows: Vec<FileRow> = tally(recording, by_stack, |stack, keys| {
-        let own_function = functions.own(stack);
+        let own_function = functions.steps_from(stack, root, &mut steps);
         let mut own = None;
-        for step in functions.steps(stack) {
+        for &step in &steps {
             let entry = entry_of(step);
             if own.is_none() && step.function == own_function {
                 own = Some(entry);
@@ -622,8 +665,8 @@ fn file_rows(
     })
     .collect();
     rows.sort_by(|a, b| {
-        order_amounts(sort, b.self_, b.total)
-            .cmp(&order_amounts(sort, a.self_, a.total))
+        order_amounts(query.sort, b.self_, b.total)
+            .cmp(&order_amounts(query.sort, a.self_, a.total))
             .then_with(|| a.file.cmp(&b.file))
             .then_with(|| a.module.cmp(&b.module))
             .then_with(|| a.build_id.cmp(&b.build_id))
@@ -637,7 +680,8 @@ fn file_rows(
 fn module_rows(
     recording: &Recording,
     functions: &Functions,
-    sort: Sort,
+    query: &Query,
+    root: Option<u32>,
     by_stack: &[u64],
     share: &impl Fn(u64) -> f64,
 ) -> Vec<ModuleRow> {
@@ -656,9 +700,11 @@ fn module_rows(
             })
         })
         .collect();
+    let mut steps = Vec::new();
     let mut rows: Vec<ModuleRow> = tally(recording, by_stack, |stack, keys| {
-        keys.extend(functions.expand(stack).map(|f| module_of[f as usize]));
-        module_of[functions.own(stack) as usize]
+        let own = functions.steps_from(stack, root, &mut steps);
+        keys.extend(steps.iter().map(|step| module_of[step.function as usize]));
+        module_of[own as usize]
     })
     .into_iter()
     .map(|(module, (self_, total))| {
@@ -675,8 +721,8 @@ fn module_rows(
     })
     .collect();
     rows.sort_by(|a, b| {
-        order_amounts(sort, b.self_, b.total)
-            .cmp(&order_amounts(sort, a.self_, a.total))
+        order_amounts(query.sort, b.self_, b.total)
+            .cmp(&order_amounts(query.sort, a.self_, a.total))
             .then_with(|| a.module.cmp(&b.module))
             .then_with(|| a.build_id.cmp(&b.build_id))
             .then_with(|| a.origin.cmp(&b.origin))

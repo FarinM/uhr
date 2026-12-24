@@ -93,7 +93,12 @@ functions by their source file from debug info or the runtime, falling back to
 the module where a function has no source file. Groupings with self and total
 amounts (`function`, `line`, `file`, `module`, `waker_function`) sort by `self`
 by default and accept `--sort total` (`sort: "total"` in MCP) to rank by
-inclusive time first. A `region` filter keeps the page faults in a kind of
+inclusive time first. Call-stack groupings (`function`, `line`, `file`,
+`module`) also accept `--root` (`root` in MCP) to keep only stacks containing
+a function and trim callers above its outermost call. Unlike `flamegraph
+--root` (whose `value` stays the full filtered total), `query --root` sets
+`value` to the time under `root` so row shares are relative to `root`, and
+reports `root`'s share of the filtered total alongside it (`root_share`). A `region` filter keeps the page faults in a kind of
 region, so grouping them by function shows the code that grew the heap, say.
 Other metrics refuse it.
 
@@ -173,10 +178,10 @@ a person to open, stay with the CLI. A client is told the command to start,
 as Claude Code is with `claude mcp add uhr -- uhr mcp`.
 
 - A tool takes the path of a recording and what its CLI command takes, under
-  the names results use: `group_by`, `metric`, `sort`, `function`, `depth`,
-  `top`, and a `filter` of `pids`, `tids`, `thread_names`, `modes`, `under`,
-  `syscalls`, `regions`, `from` and `to`. The client gets them as a schema,
-  so a model needs no `--help`.
+  the names results use: `group_by`, `metric`, `sort`, `root`, `function`,
+  `depth`, `top`, and a `filter` of `pids`, `tids`, `thread_names`, `modes`,
+  `under`, `syscalls`, `regions`, `from` and `to`. The client gets them as a
+  schema, so a model needs no `--help`.
 - An argument a tool does not know is refused, not dropped: a filter
   dropped would give a result of more than was asked for.
 - A result is the text the CLI prints, which a model reads at a fraction of

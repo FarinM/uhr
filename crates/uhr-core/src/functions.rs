@@ -584,9 +584,27 @@ impl Functions {
     /// innermost such function, so an interpreter's time counts for the code it
     /// interprets. Native code and the kernel keep theirs.
     pub(crate) fn own(&self, stack: &[u32]) -> u32 {
-        let leaf = self.leaf(stack);
+        self.own_in(self.expand(stack), self.leaf(stack))
+    }
+
+    /// Fills `out` with the stack's steps (leaf first), trimmed above the
+    /// outermost call to `root` when set, and returns the function self time
+    /// counts for within the kept steps.
+    pub(crate) fn steps_from(&self, stack: &[u32], root: Option<u32>, out: &mut Vec<Step>) -> u32 {
+        out.clear();
+        out.extend(self.steps(stack));
+        if let Some(root) = root {
+            let outermost = out
+                .iter()
+                .rposition(|step| step.function == root)
+                .expect("root-filtered stack contains root");
+            out.truncate(outermost + 1);
+        }
+        self.own_in(out.iter().map(|step| step.function), out[0].function)
+    }
+
+    fn own_in(&self, mut steps: impl Iterator<Item = u32>, leaf: u32) -> u32 {
         let mut runtime = None;
-        let mut steps = self.expand(stack);
         if is_tls_thunk(&self.functions[leaf as usize]) {
             steps.next();
             let Some(caller) = steps.next() else {

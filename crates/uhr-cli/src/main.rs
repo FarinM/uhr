@@ -89,24 +89,7 @@ enum Command {
     },
     /// Group a recording's CPU time, off-CPU time or page faults and print
     /// the top rows, with coverage
-    Query {
-        recording: PathBuf,
-        #[arg(long, value_enum)]
-        group_by: GroupByArg,
-        /// What to weigh stacks by
-        #[arg(long, value_enum, default_value_t = MetricArg::Cpu)]
-        metric: MetricArg,
-        /// Column to sort rows by, for groupings with self and total amounts
-        #[arg(long, value_enum, default_value_t = SortArg::Self_)]
-        sort: SortArg,
-        /// Rows to print
-        #[arg(long, default_value_t = 20)]
-        top: usize,
-        #[arg(long)]
-        json: bool,
-        #[command(flatten)]
-        filter: FilterArgs,
-    },
+    Query(QueryArgs),
     /// Draw a flame graph of a recording's CPU time, off-CPU time or page
     /// faults, as an SVG to open in a browser
     Flamegraph {
@@ -160,6 +143,31 @@ enum Command {
     /// Serve the tools that read a recording to an agent, over MCP on stdin
     /// and stdout
     Mcp,
+}
+
+#[derive(Args)]
+struct QueryArgs {
+    recording: PathBuf,
+    #[arg(long, value_enum)]
+    group_by: GroupByArg,
+    /// What to weigh stacks by
+    #[arg(long, value_enum, default_value_t = MetricArg::Cpu)]
+    metric: MetricArg,
+    /// Column to sort rows by, for groupings with self and total amounts
+    #[arg(long, value_enum, default_value_t = SortArg::Self_)]
+    sort: SortArg,
+    /// Start tallying stacks at a function, by id, by a name only one function
+    /// has, or as a result shows it. Stacks without it are left out and
+    /// callers above its outermost call are not tallied
+    #[arg(long, value_name = "FUNCTION")]
+    root: Option<String>,
+    /// Rows to print
+    #[arg(long, default_value_t = 20)]
+    top: usize,
+    #[arg(long)]
+    json: bool,
+    #[command(flatten)]
+    filter: FilterArgs,
 }
 
 #[derive(Args)]
@@ -458,23 +466,7 @@ fn main() -> ExitCode {
             json,
             filter,
         } => run_overview(&recording, top, filter, json),
-        Command::Query {
-            recording,
-            group_by,
-            metric,
-            sort,
-            top,
-            filter,
-            json,
-        } => run_query(
-            &recording,
-            group_by,
-            metric.into(),
-            sort.into(),
-            top,
-            filter,
-            json,
-        ),
+        Command::Query(args) => run_query(args),
         Command::Flamegraph {
             recording,
             output,
@@ -836,17 +828,9 @@ fn run_flamegraph(
     Ok(ExitCode::SUCCESS)
 }
 
-fn run_query(
-    recording: &Path,
-    group_by: GroupByArg,
-    metric: Metric,
-    sort: Sort,
-    top: usize,
-    filter: FilterArgs,
-    json: bool,
-) -> Result<ExitCode> {
+fn run_query(args: QueryArgs) -> Result<ExitCode> {
     let query = Query {
-        group_by: match group_by {
+        group_by: match args.group_by {
             GroupByArg::Function => GroupBy::Function,
             GroupByArg::Line => GroupBy::Line,
             GroupByArg::File => GroupBy::File,
@@ -856,13 +840,14 @@ fn run_query(
             GroupByArg::Waker => GroupBy::Waker,
             GroupByArg::WakerFunction => GroupBy::WakerFunction,
         },
-        metric,
-        sort,
-        top,
-        filter: filter.into_filter(recording)?,
+        metric: args.metric.into(),
+        sort: args.sort.into(),
+        root: args.root,
+        top: args.top,
+        filter: args.filter.into_filter(&args.recording)?,
     };
-    let result = query::query(recording, &query)?;
-    if json {
+    let result = query::query(&args.recording, &query)?;
+    if args.json {
         let text = serde_json::to_string_pretty(&result)?;
         write_output(|out| writeln!(out, "{text}"))?;
     } else {

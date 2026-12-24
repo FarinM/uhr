@@ -109,6 +109,7 @@ fn query(top: usize) -> Query {
     Query {
         group_by: GroupBy::Function,
         sort: Sort::Self_,
+        root: None,
         top,
         metric: Metric::OnCPU,
         filter: Filter::default(),
@@ -2209,6 +2210,7 @@ fn by_waker(filter: Filter) -> Query {
         group_by: GroupBy::Waker,
         metric: Metric::OffCPU,
         sort: Sort::Self_,
+        root: None,
         top: 10,
         filter,
     }
@@ -2809,4 +2811,130 @@ fn file_grouping_falls_back_to_line_info_and_normalizes_paths() {
     let text = String::from_utf8(text).unwrap();
     assert!(text.contains("/p/inc/h.h  prog"), "{text}");
     assert!(text.contains("/p/src/x/b.c  prog"), "{text}");
+}
+
+#[test]
+fn roots_query_at_a_function_and_trims_callers() {
+    // Stacks in recording():
+    //   0: [leaf, recurse, recurse, main] (weight 8)
+    //   1: [fun_40, main]                 (weight 1)
+    //   2: [kernel, main]                 (weight 1)
+    let result = run(
+        &recording(),
+        Some(&symbols()),
+        &Query {
+            sort: Sort::Total,
+            root: Some("recurse".into()),
+            ..query(10)
+        },
+    )
+    .unwrap();
+    assert_eq!(result.value, 8);
+    assert_eq!(result.root_share, Some(0.8));
+    assert_eq!(
+        result.root.as_ref().and_then(|f| f.name.as_deref()),
+        Some("recurse")
+    );
+    let names: Vec<_> = function_rows(&result)
+        .iter()
+        .map(|r| (r.function.name.as_deref(), r.self_, r.total))
+        .collect();
+    // `main` (caller above `recurse`) is trimmed out; `recurse` and `leaf` stay.
+    assert_eq!(names, [(Some("leaf"), 8, 8), (Some("recurse"), 0, 8)]);
+
+    let mut text = Vec::new();
+    text::write_query(&mut text, &result).unwrap();
+    let text = String::from_utf8(text).unwrap();
+    assert!(text.contains("by function, sorted by total"), "{text}");
+    assert!(
+        text.contains("from recurse @0x20  app (80.0% of time)"),
+        "{text}"
+    );
+
+    // Unsupported groupings refuse --root.
+    assert!(matches!(
+        run(
+            &recording(),
+            Some(&symbols()),
+            &Query {
+                group_by: GroupBy::Syscall,
+                root: Some("recurse".into()),
+                ..query(10)
+            }
+        ),
+        Err(Error::RootUnsupported)
+    ));
+    assert!(matches!(
+        run(
+            &with_wakeups(),
+            Some(&symbols()),
+            &Query {
+                group_by: GroupBy::WakerFunction,
+                root: Some("main".into()),
+                ..by_waker(Filter::default())
+            }
+        ),
+        Err(Error::RootUnsupported)
+    ));
+
+    // Rooting at a runtime helper frame (whose caller is the interpreted
+    // function `own()` would pick) keeps self time inside the kept subtree.
+    let mut rt_rec = Recording::new(manifest());
+    rt_rec.mappings.push(Mapping {
+        pid: Some(1),
+        start: 0x1000,
+        end: 0x2000,
+        file_offset: 0,
+        path: "/usr/bin/python3.12".into(),
+        build_id: None,
+        time_ns: None,
+    });
+    rt_rec.interpreted_code.push(InterpretedCode {
+        pid: 1,
+        runtime: "python".into(),
+        address: 1,
+        name: Some("work".into()),
+        file: Some("/app/x.py".into()),
+        first_line: Some(1),
+        first_column: None,
+    });
+    rt_rec.frames = vec![
+        frame(0x1010, Some(0)),
+        Frame {
+            origin: Origin::Interpreted,
+            address: 0,
+            mapping: None,
+            file_offset: None,
+            return_address: false,
+            interpreted: Some(Interpreted {
+                code: 0,
+                line: None,
+            }),
+        },
+    ];
+    rt_rec.stacks = vec![vec![0, 1]];
+    rt_rec.samples = vec![sample(0, 5)];
+    let rt_syms = Symbols {
+        function_addresses: vec![Some(0x10), None],
+        names: vec![
+            Some(FrameName::Symbol("_PyEval_EvalFrameDefault".into())),
+            None,
+        ],
+        inline: vec![Vec::new(); 2],
+        sources: Vec::new(),
+    };
+    let rt_res = run(
+        &rt_rec,
+        Some(&rt_syms),
+        &Query {
+            root: Some("_PyEval_EvalFrameDefault".into()),
+            ..query(10)
+        },
+    )
+    .unwrap();
+    let rt_rows: Vec<_> = function_rows(&rt_res)
+        .iter()
+        .map(|r| (r.function.name.as_deref(), r.self_, r.total))
+        .collect();
+    assert_eq!(rt_rows, [(Some("_PyEval_EvalFrameDefault"), 5, 5)]);
 }

@@ -507,8 +507,21 @@ pub fn write_query(out: &mut impl Write, result: &QueryResult) -> io::Result<()>
             result.value
         )
     )?;
+    if let Some(root) = &result.root {
+        let share = result.root_share.unwrap_or(0.0) * 100.0;
+        writeln!(
+            out,
+            "from {}  {} ({share:.1}% of {})",
+            root.shown(),
+            function_location(root),
+            counted(result.unit)
+        )?;
+    }
     if !result.filter.is_empty() {
-        writeln!(out, "filter: {}\n", describe_filter(&result.filter))?;
+        writeln!(out, "filter: {}", describe_filter(&result.filter))?;
+    }
+    if result.root.is_some() || !result.filter.is_empty() {
+        writeln!(out)?;
     }
     match &result.rows {
         Rows::Functions(rows) => {

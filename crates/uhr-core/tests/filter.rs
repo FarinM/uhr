@@ -38,6 +38,7 @@ fn cpu_ns(recording: &Recording, filter: Filter) -> u64 {
     let query = Query {
         group_by: GroupBy::Function,
         sort: Sort::Self_,
+        root: None,
         top: 10,
         metric: Metric::OnCPU,
         filter,
