@@ -14,12 +14,12 @@ FUNCTIONS = 6
 
 
 def make(name):
-    scope = {"monotonic": time.monotonic}
+    scope = {"clock": time.process_time}
     exec(
         f"def {name}(seconds):\n"
-        "    end = monotonic() + seconds\n"
+        "    end = clock() + seconds\n"
         "    total = 0\n"
-        "    while monotonic() < end:\n"
+        "    while clock() < end:\n"
         "        for i in range(1000):\n"
         "            total += i * i\n"
         "    return total\n",

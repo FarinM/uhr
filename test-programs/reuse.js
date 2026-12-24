@@ -14,17 +14,23 @@ function collector() {
   return require("vm").runInNewContext("gc");
 }
 
+function cpuMs() {
+  const usage = process.cpuUsage();
+  return (usage.user + usage.system) / 1000;
+}
+
 function make(name) {
   return new Function(
+    "cpuMs",
     `return function ${name}(ms) {
-       const end = Date.now() + ms;
+       const end = cpuMs() + ms;
        let total = 0;
-       while (Date.now() < end) {
-         for (let i = 0; i < 10000; i++) total += Math.sqrt(i ^ total);
+       while (cpuMs() < end) {
+         for (let i = 0; i < 100000; i++) total += Math.sqrt(i ^ total);
        }
        return total;
      }`,
-  )();
+  )(cpuMs);
 }
 
 const collect = collector();

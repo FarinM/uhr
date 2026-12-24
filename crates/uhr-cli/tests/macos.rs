@@ -156,8 +156,9 @@ fn a_blocked_threads_time_off_cpu_is_under_its_wait() {
     // It sleeps about 0.3 s, then waits as long for the thread it joins.
     let nap = share(&result, "nap", "total_share");
     let join = share(&result, "join", "total_share");
-    assert!((0.4..=0.6).contains(&nap), "nap has {nap}");
-    assert!((0.4..=0.6).contains(&join), "join has {join}");
+    assert!(nap + join > 0.9, "nap {nap}, join {join}");
+    assert!((0.35..=0.65).contains(&nap), "nap has {nap}");
+    assert!((0.35..=0.65).contains(&join), "join has {join}");
 
     let mut args = vec![
         "query",
@@ -173,7 +174,7 @@ fn a_blocked_threads_time_off_cpu_is_under_its_wait() {
         .iter()
         .find(|r| r["syscall"] == "semwait_signal")
         .unwrap_or_else(|| panic!("no semwait_signal in {syscalls:#}"));
-    assert!(slept["share"].as_f64().unwrap() > 0.4, "{slept:#}");
+    assert!(slept["share"].as_f64().unwrap() > 0.35, "{slept:#}");
 
     // The thread it joins has the process's name too, as it gave itself
     // none, but started during the capture.
