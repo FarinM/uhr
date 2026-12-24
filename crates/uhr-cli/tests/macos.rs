@@ -209,7 +209,9 @@ fn cpu_time_before_a_wait_is_not_in_the_wait() {
         "--top",
         "100",
     ]);
-    let burst = share(&user, "burst", "self_share");
+    // Check total_share so clock_gettime inside burst() does not eat into its
+    // share on slower VMs; usleep / __semwait_signal are siblings of burst().
+    let burst = share(&user, "burst", "total_share");
     assert!(burst > 0.9, "burst has {burst} of the user time");
     let slept = rows(&user)
         .iter()
