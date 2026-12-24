@@ -88,7 +88,7 @@ pub(crate) fn share(amount: u64, whole: u64) -> f64 {
 
 /// `part` as a share of `whole`, `None` of nothing.
 pub(crate) fn ratio(part: u64, whole: u64) -> Option<f64> {
-    (whole > 0).then(|| part as f64 / whole as f64)
+    (whole > 0).then_some(part as f64 / whole as f64)
 }
 
 /// The metric's amount of what passed a filter, by stack.
