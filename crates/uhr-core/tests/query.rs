@@ -2424,3 +2424,124 @@ fn sorts_functions_and_modules_by_total_and_refuses_single_column_groupings() {
         Err(Error::SortByTotalUnsupported)
     ));
 }
+
+#[test]
+fn shows_short_file_paths_for_runtime_functions_in_text_output() {
+    let mut recording = Recording::new(manifest());
+    recording.mappings = vec![
+        Mapping {
+            pid: Some(1),
+            start: 0x1000,
+            end: 0x2000,
+            file_offset: 0,
+            path: "/usr/lib/libsystem_c.dylib".into(),
+            build_id: None,
+            time_ns: None,
+        },
+        Mapping {
+            pid: Some(1),
+            start: 0x20000,
+            end: 0x21000,
+            file_offset: 0,
+            path: "//anon".into(),
+            build_id: None,
+            time_ns: None,
+        },
+    ];
+    recording.interpreted_code = vec![InterpretedCode {
+        pid: 1,
+        runtime: "bun".into(),
+        address: 1,
+        name: Some("jcs".into()),
+        file: Some("/repo/src/blobs/jcs.ts".into()),
+        first_line: None,
+        first_column: None,
+    }];
+    let jit_name = "JS:*tick node:internal/timers:42:5";
+    recording.jit_symbols = vec![JitSymbol {
+        pid: 1,
+        start: 0x20000,
+        end: 0x20100,
+        name: jit_name.into(),
+    }];
+    recording.frames = vec![
+        frame(0x1010, Some(0)),
+        Frame {
+            origin: Origin::Interpreted,
+            address: 0,
+            mapping: None,
+            file_offset: None,
+            return_address: false,
+            interpreted: Some(Interpreted {
+                code: 0,
+                line: None,
+            }),
+        },
+        Frame {
+            origin: Origin::Jit,
+            address: 0x20010,
+            mapping: Some(1),
+            file_offset: None,
+            return_address: false,
+            interpreted: None,
+        },
+    ];
+    // memcpy (leaf) <- jcs <- tick
+    recording.stacks = vec![vec![0, 1, 2]];
+    recording.samples = vec![sample(0, 10)];
+    let symbols = Symbols {
+        function_addresses: vec![Some(0x10), None, None],
+        names: vec![
+            Some(FrameName::Symbol("memcpy".into())),
+            None,
+            Some(FrameName::Symbol(jit_name.into())),
+        ],
+        inline: vec![Vec::new(); 3],
+        sources: Vec::new(),
+    };
+
+    let result = run(&recording, Some(&symbols), &query(10)).unwrap();
+    let mut query_text = Vec::new();
+    text::write_query(&mut query_text, &result).unwrap();
+    let query_text = String::from_utf8(query_text).unwrap();
+    assert!(
+        query_text.contains("jcs  blobs/jcs.ts [bun]"),
+        "{query_text}"
+    );
+    assert!(
+        query_text.contains("tick  node:internal/timers [node]"),
+        "{query_text}"
+    );
+    assert!(
+        query_text.contains("memcpy @0x10  libsystem_c.dylib"),
+        "{query_text}"
+    );
+
+    let paths = call_paths::run(
+        &recording,
+        Some(&symbols),
+        &call_paths::Query {
+            function: "jcs".into(),
+            metric: Metric::OnCPU,
+            depth: 5,
+            top: 10,
+            filter: Filter::default(),
+        },
+    )
+    .unwrap();
+    let mut paths_text = Vec::new();
+    text::write_call_paths(&mut paths_text, &paths).unwrap();
+    let paths_text = String::from_utf8(paths_text).unwrap();
+    assert!(
+        paths_text.contains("jcs  blobs/jcs.ts [bun]"),
+        "{paths_text}"
+    );
+    assert!(
+        paths_text.contains("tick  node:internal/timers [node]"),
+        "{paths_text}"
+    );
+    assert!(
+        paths_text.contains("memcpy @0x10  libsystem_c.dylib"),
+        "{paths_text}"
+    );
+}

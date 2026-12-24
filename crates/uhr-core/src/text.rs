@@ -361,7 +361,7 @@ pub fn write_flamegraph(out: &mut impl Write, graph: &FlameGraph, output: &Path)
         graph.stacks
     )?;
     if let Some(root) = &graph.root {
-        writeln!(out, "from {}  {}", root.shown(), module_name(root))?;
+        writeln!(out, "from {}  {}", root.shown(), function_location(root))?;
     }
     if !graph.filter.is_empty() {
         writeln!(out, "filter: {}", describe_filter(&graph.filter))?;
@@ -392,7 +392,7 @@ pub fn write_call_paths(out: &mut impl Write, result: &CallPaths) -> io::Result<
         out,
         "{}  {}",
         result.function.shown(),
-        module_name(&result.function)
+        function_location(&result.function)
     )?;
     writeln!(
         out,
@@ -467,7 +467,7 @@ fn write_nodes(
             "{:>6.1}%  {indent}{}  {}{leaf}",
             percent(node.value),
             node.function.shown(),
-            module_name(&node.function)
+            function_location(&node.function)
         )?;
         write_nodes(out, &node.children, &node.omitted, level + 1, percent)?;
     }
@@ -583,21 +583,23 @@ fn write_function_rows(
 ) -> io::Result<()> {
     writeln!(out, "{:>7} {:>7}  {by}", "self", "total")?;
     for row in rows {
-        let line = match (with_lines, &row.line) {
-            (false, _) => String::new(),
+        let (line, location) = match (with_lines, &row.line) {
             (true, Some(line)) => {
                 let file = line.file.rsplit('/').next().unwrap_or(&line.file);
-                format!("  {file}:{}", line.line)
+                (
+                    format!("  {file}:{}", line.line),
+                    module_name(&row.function).to_owned(),
+                )
             }
-            (true, None) => "  (no line)".into(),
+            (true, None) => ("  (no line)".into(), function_location(&row.function)),
+            (false, _) => (String::new(), function_location(&row.function)),
         };
         writeln!(
             out,
-            "{:>6.1}% {:>6.1}%  {}{line}  {}",
+            "{:>6.1}% {:>6.1}%  {}{line}  {location}",
             row.self_share * 100.0,
             row.total_share * 100.0,
             row.function.shown(),
-            module_name(&row.function),
         )?;
     }
     Ok(())
@@ -1015,4 +1017,32 @@ fn module_name(function: &Function) -> &str {
         Some(path) => path.rsplit('/').next().unwrap_or(path),
         None => function.origin.as_str(),
     }
+}
+
+/// Last two path segments for filesystem paths, keeping runtime builtin
+/// specifiers like `node:internal/timers` intact.
+fn short_file(path: &str) -> &str {
+    if path.starts_with("node:") || path.starts_with("bun:") {
+        return path;
+    }
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return path;
+    }
+    let mut slashes = trimmed.rmatch_indices('/');
+    let _ = slashes.next();
+    match slashes.next() {
+        Some((at, _)) => &trimmed[at + 1..],
+        None => trimmed.strip_prefix('/').unwrap_or(trimmed),
+    }
+}
+
+fn function_location(function: &Function) -> String {
+    let module = module_name(function);
+    if matches!(function.origin, Origin::Interpreted | Origin::Jit)
+        && let Some(file) = function.file.as_deref().filter(|f| !f.is_empty())
+    {
+        return format!("{} {module}", short_file(file));
+    }
+    module.to_owned()
 }
