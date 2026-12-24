@@ -35,10 +35,29 @@ pub enum GroupBy {
     WakerFunction,
 }
 
+impl GroupBy {
+    fn has_total(self) -> bool {
+        matches!(
+            self,
+            GroupBy::Function | GroupBy::Line | GroupBy::Module | GroupBy::WakerFunction
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Sort {
+    #[default]
+    #[serde(rename = "self")]
+    Self_,
+    Total,
+}
+
 #[derive(Debug, Clone)]
 pub struct Query {
     pub group_by: GroupBy,
     pub metric: Metric,
+    pub sort: Sort,
     pub top: usize,
     pub filter: Filter,
 }
@@ -47,6 +66,9 @@ pub struct Query {
 pub struct QueryResult {
     pub group_by: GroupBy,
     pub metric: Metric,
+    /// How the rows are ordered, for groupings with self and total amounts.
+    /// `None` for single-column groupings.
+    pub sort: Option<Sort>,
     /// What `value` and the rows' amounts count.
     pub unit: Unit,
     pub filter: Filter,
@@ -237,6 +259,11 @@ pub enum Error {
     WakersOfOffCPU,
     #[error("the recording has no wakeups: {0}")]
     NoWakeups(String),
+    #[error(
+        "sorting by total applies only to groupings with self and total amounts: function, line, \
+         module, and waker-function"
+    )]
+    SortByTotalUnsupported,
 }
 
 pub fn query(dir: &Path, query: &Query) -> Result<QueryResult, Error> {
@@ -271,6 +298,9 @@ pub fn run(
             };
             return Err(Error::NoWakeups(reason));
         }
+        _ if !query.group_by.has_total() && query.sort == Sort::Total => {
+            return Err(Error::SortByTotalUnsupported);
+        }
         _ => {}
     }
     let functions = Functions::new(recording, symbols);
@@ -287,12 +317,14 @@ pub fn run(
             recording,
             &functions,
             query.group_by == GroupBy::Line,
+            query.sort,
             &amounts.by_stack,
             &share,
         )),
         GroupBy::Module => Rows::Modules(module_rows(
             recording,
             &functions,
+            query.sort,
             &amounts.by_stack,
             &share,
         )),
@@ -313,6 +345,7 @@ pub fn run(
             recording,
             &functions,
             false,
+            query.sort,
             &amounts.by_stack,
             &share,
         )),
@@ -345,6 +378,7 @@ pub fn run(
     Ok(QueryResult {
         group_by: query.group_by,
         metric: query.metric,
+        sort: query.group_by.has_total().then_some(query.sort),
         unit: query.metric.unit(),
         filter: query.filter.clone(),
         samples: amounts.samples,
@@ -376,10 +410,18 @@ fn truncate<T>(rows: &mut Vec<T>, top: usize) -> usize {
     cut
 }
 
+fn order_amounts(sort: Sort, self_: u64, total: u64) -> (u64, u64) {
+    match sort {
+        Sort::Self_ => (self_, total),
+        Sort::Total => (total, self_),
+    }
+}
+
 fn function_rows(
     recording: &Recording,
     functions: &Functions,
     by_line: bool,
+    sort: Sort,
     by_stack: &[u64],
     share: &impl Fn(u64) -> f64,
 ) -> Vec<FunctionRow> {
@@ -413,8 +455,8 @@ fn function_rows(
         .collect()
     };
     rows.sort_by(|a, b| {
-        (b.self_, b.total)
-            .cmp(&(a.self_, a.total))
+        order_amounts(sort, b.self_, b.total)
+            .cmp(&order_amounts(sort, a.self_, a.total))
             .then_with(|| a.function.name.cmp(&b.function.name))
             .then_with(|| a.function.placeholder.cmp(&b.function.placeholder))
             .then_with(|| a.function.module.cmp(&b.function.module))
@@ -438,6 +480,7 @@ fn function_rows(
 fn module_rows(
     recording: &Recording,
     functions: &Functions,
+    sort: Sort,
     by_stack: &[u64],
     share: &impl Fn(u64) -> f64,
 ) -> Vec<ModuleRow> {
@@ -475,8 +518,8 @@ fn module_rows(
     })
     .collect();
     rows.sort_by(|a, b| {
-        (b.self_, b.total)
-            .cmp(&(a.self_, a.total))
+        order_amounts(sort, b.self_, b.total)
+            .cmp(&order_amounts(sort, a.self_, a.total))
             .then_with(|| a.module.cmp(&b.module))
             .then_with(|| a.build_id.cmp(&b.build_id))
             .then_with(|| a.origin.cmp(&b.origin))

@@ -14,8 +14,8 @@ use crate::functions::Function;
 use crate::metric::{self, Metric, Unit};
 use crate::overview::{CPUTime, Memory, MemoryUsage, Overview};
 use crate::query::{
-    FunctionRow, GroupBy, Latency, ModuleRow, QueryResult, RegionRow, Rows, SyscallRow, WakerRow,
-    WokenBy,
+    FunctionRow, GroupBy, Latency, ModuleRow, QueryResult, RegionRow, Rows, Sort, SyscallRow,
+    WakerRow, WokenBy,
 };
 use crate::recording::{Exit, Origin, RegionKind, ThreadState};
 
@@ -492,9 +492,13 @@ pub fn write_query(out: &mut impl Write, result: &QueryResult) -> io::Result<()>
         GroupBy::Waker => "waker",
         GroupBy::WakerFunction => "waker function",
     };
+    let sorted = match result.sort {
+        Some(Sort::Total) => ", sorted by total",
+        Some(Sort::Self_) | None => "",
+    };
     writeln!(
         out,
-        "{}, by {by}\n",
+        "{}, by {by}{sorted}\n",
         describe_amount(
             result.metric,
             result.samples,

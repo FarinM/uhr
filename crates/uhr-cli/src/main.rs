@@ -23,7 +23,7 @@ use uhr_core::filter::Filter;
 use uhr_core::flamegraph;
 use uhr_core::metric::Metric;
 use uhr_core::overview;
-use uhr_core::query::{self, GroupBy, Query};
+use uhr_core::query::{self, GroupBy, Query, Sort};
 use uhr_core::recording::{MAX_FREQUENCY_HZ, Mode, RegionKind, read_manifest};
 use uhr_core::symbols;
 use uhr_core::text;
@@ -96,6 +96,9 @@ enum Command {
         /// What to weigh stacks by
         #[arg(long, value_enum, default_value_t = MetricArg::Cpu)]
         metric: MetricArg,
+        /// Column to sort rows by, for groupings with self and total amounts
+        #[arg(long, value_enum, default_value_t = SortArg::Self_)]
+        sort: SortArg,
         /// Rows to print
         #[arg(long, default_value_t = 20)]
         top: usize,
@@ -275,6 +278,24 @@ enum GroupByArg {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
+enum SortArg {
+    /// Self time or count first, then total
+    #[value(name = "self")]
+    Self_,
+    /// Total (inclusive) time or count first, then self
+    Total,
+}
+
+impl From<SortArg> for Sort {
+    fn from(sort: SortArg) -> Self {
+        match sort {
+            SortArg::Self_ => Sort::Self_,
+            SortArg::Total => Sort::Total,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
 enum MetricArg {
     /// CPU time, from CPU samples
     Cpu,
@@ -438,10 +459,19 @@ fn main() -> ExitCode {
             recording,
             group_by,
             metric,
+            sort,
             top,
             filter,
             json,
-        } => run_query(&recording, group_by, metric.into(), top, filter, json),
+        } => run_query(
+            &recording,
+            group_by,
+            metric.into(),
+            sort.into(),
+            top,
+            filter,
+            json,
+        ),
         Command::Flamegraph {
             recording,
             output,
@@ -807,6 +837,7 @@ fn run_query(
     recording: &Path,
     group_by: GroupByArg,
     metric: Metric,
+    sort: Sort,
     top: usize,
     filter: FilterArgs,
     json: bool,
@@ -822,6 +853,7 @@ fn run_query(
             GroupByArg::WakerFunction => GroupBy::WakerFunction,
         },
         metric,
+        sort,
         top,
         filter: filter.into_filter(recording)?,
     };

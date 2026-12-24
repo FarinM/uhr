@@ -5,7 +5,7 @@ use uhr_core::filter::{self, Filter};
 use uhr_core::functions;
 use uhr_core::metric::{self, Metric, Unit};
 use uhr_core::query::{
-    Error, FunctionRow, GroupBy, Latency, ModuleRow, Query, QueryResult, RegionRow, Rows,
+    Error, FunctionRow, GroupBy, Latency, ModuleRow, Query, QueryResult, RegionRow, Rows, Sort,
     SyscallRow, WakerRow, WokenBy, run,
 };
 use uhr_core::recording::*;
@@ -108,6 +108,7 @@ fn function_rows(result: &QueryResult) -> &[FunctionRow] {
 fn query(top: usize) -> Query {
     Query {
         group_by: GroupBy::Function,
+        sort: Sort::Self_,
         top,
         metric: Metric::OnCPU,
         filter: Filter::default(),
@@ -2207,6 +2208,7 @@ fn by_waker(filter: Filter) -> Query {
     Query {
         group_by: GroupBy::Waker,
         metric: Metric::OffCPU,
+        sort: Sort::Self_,
         top: 10,
         filter,
     }
@@ -2370,4 +2372,55 @@ fn says_why_a_recording_has_no_wakeups() {
         Err(Error::NoWakeups(reason)) => assert_eq!(reason, "needs root"),
         other => panic!("{other:?}"),
     }
+}
+
+#[test]
+fn sorts_functions_and_modules_by_total_and_refuses_single_column_groupings() {
+    let by_self = run(&recording(), Some(&symbols()), &query(10)).unwrap();
+    assert_eq!(by_self.sort, Some(Sort::Self_));
+    assert_eq!(
+        function_rows(&by_self)[0].function.name.as_deref(),
+        Some("leaf")
+    );
+
+    let by_total = run(
+        &recording(),
+        Some(&symbols()),
+        &Query {
+            sort: Sort::Total,
+            ..query(10)
+        },
+    )
+    .unwrap();
+    assert_eq!(by_total.sort, Some(Sort::Total));
+    assert_eq!(
+        function_rows(&by_total)[0].function.name.as_deref(),
+        Some("main")
+    );
+
+    let mut text = Vec::new();
+    text::write_query(&mut text, &by_total).unwrap();
+    let text = String::from_utf8(text).unwrap();
+    assert!(text.contains("by function, sorted by total"), "{text}");
+
+    let syscall_default = run(
+        &recording(),
+        Some(&symbols()),
+        &Query {
+            group_by: GroupBy::Syscall,
+            ..query(10)
+        },
+    )
+    .unwrap();
+    assert_eq!(syscall_default.sort, None);
+
+    let syscall_total = Query {
+        group_by: GroupBy::Syscall,
+        sort: Sort::Total,
+        ..query(10)
+    };
+    assert!(matches!(
+        run(&recording(), Some(&symbols()), &syscall_total),
+        Err(Error::SortByTotalUnsupported)
+    ));
 }

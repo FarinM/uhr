@@ -2,7 +2,7 @@ mod common;
 
 use uhr_core::filter::Filter;
 use uhr_core::metric::Metric;
-use uhr_core::query::{GroupBy, Query, Rows, run};
+use uhr_core::query::{GroupBy, Query, Rows, Sort, run};
 use uhr_core::recording::*;
 
 use common::{frame, manifest, name, sample};
@@ -37,6 +37,7 @@ fn recording() -> Recording {
 fn cpu_ns(recording: &Recording, filter: Filter) -> u64 {
     let query = Query {
         group_by: GroupBy::Function,
+        sort: Sort::Self_,
         top: 10,
         metric: Metric::OnCPU,
         filter,

@@ -168,8 +168,8 @@ a person to open, stay with the CLI. A client is told the command to start,
 as Claude Code is with `claude mcp add uhr -- uhr mcp`.
 
 - A tool takes the path of a recording and what its CLI command takes, under
-  the names results use: `group_by`, `metric`, `function`, `depth`, `top`,
-  and a `filter` of `pids`, `tids`, `thread_names`, `modes`, `under`,
+  the names results use: `group_by`, `metric`, `sort`, `function`, `depth`,
+  `top`, and a `filter` of `pids`, `tids`, `thread_names`, `modes`, `under`,
   `syscalls`, `regions`, `from` and `to`. The client gets them as a schema,
   so a model needs no `--help`.
 - An argument a tool does not know is refused, not dropped: a filter

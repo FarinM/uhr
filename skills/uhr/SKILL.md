@@ -42,6 +42,6 @@ When comparing a change, record to a new directory and run the same queries unde
 ## Traps
 
 - **Check `coverage` before trusting numbers.** Watch for `not symbolized` (`uhr symbolize`), `build_id_mismatch`, `no debug info` (inlined calls billed to callers, no `line` data), cut stacks (frame pointers or `--unwind dwarf`), missing interpreter frames (check `bias`), and high `lost events` or profiler overhead.
-- **Off-CPU and `waker_function` sort by `self` first.** Leaf frames (`__schedule`, `libsystem_kernel`, `try_to_wake_up`) appear at the top with high `self`; read `total` on the rows below them, or run `call_paths` on the leaf.
+- **Off-CPU and `waker_function` sort by `self` first.** Leaf frames (`__schedule`, `libsystem_kernel`, `try_to_wake_up`) appear at the top with high `self`; pass `--sort total` (`sort: "total"` in MCP) to rank callers first, or run `call_paths` on the leaf.
 - **Page faults are not allocations.** They show where memory was first touched, not freed-memory reuse or retained objects.
 - **macOS launch limits.** `dyld` skips `uhr`'s preload library on SIP-protected binaries (`/usr/bin`, `#!/usr/bin/env`) and hardened-runtime apps; use a local/Homebrew build or `codesign -s - -f <program>`.

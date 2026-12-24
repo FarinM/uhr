@@ -21,7 +21,7 @@ use uhr_core::error::with_causes;
 use uhr_core::filter::Filter;
 use uhr_core::metric::Metric;
 use uhr_core::overview;
-use uhr_core::query::{self, GroupBy, Query};
+use uhr_core::query::{self, GroupBy, Query, Sort};
 use uhr_core::recording::{self, Manifest, Mode, Recording, RegionKind};
 use uhr_core::symbols::Symbols;
 use uhr_core::text;
@@ -244,6 +244,28 @@ impl From<MetricParam> for Metric {
     }
 }
 
+/// Column to sort rows by, for groupings with self and total amounts.
+/// `self`: self amount first, then total. `total`: inclusive amount first,
+/// then self.
+#[derive(Clone, Copy, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(inline)]
+enum SortParam {
+    #[default]
+    #[serde(rename = "self")]
+    Self_,
+    Total,
+}
+
+impl From<SortParam> for Sort {
+    fn from(sort: SortParam) -> Self {
+        match sort {
+            SortParam::Self_ => Sort::Self_,
+            SortParam::Total => Sort::Total,
+        }
+    }
+}
+
 fn default_top() -> usize {
     20
 }
@@ -276,6 +298,8 @@ struct QueryParams {
     group_by: GroupByParam,
     #[serde(default)]
     metric: MetricParam,
+    #[serde(default)]
+    sort: SortParam,
     /// Rows to return.
     #[serde(default = "default_top")]
     top: usize,
@@ -408,6 +432,7 @@ fn query(cache: &Cache, params: QueryParams) -> Result<String, ToolError> {
     let query = Query {
         group_by: params.group_by.into(),
         metric: params.metric.into(),
+        sort: params.sort.into(),
         top: params.top,
         filter: params.filter.into_filter(&recording.manifest)?,
     };
