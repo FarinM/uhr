@@ -308,6 +308,20 @@ struct QueryParams {
     /// stacks containing it and drops callers above its outermost call.
     #[serde(default)]
     root: Option<String>,
+    /// Row-filter module globs (`*` and `?`), e.g. `["[bun]"]` or
+    /// `["libcrypto*"]`. Patterns without `/` match the module name (or full
+    /// path when starting with `*` or containing `:`); relative patterns with
+    /// `/` match path endings at a `/` boundary. Filters which rows are
+    /// returned without changing total value or shares.
+    #[serde(default)]
+    modules: Vec<String>,
+    /// Row-filter source file globs (`*` and `?`), e.g. `["lib/index.js"]` or
+    /// `["*src/*"]`. Patterns without `/` match the file name (or full
+    /// normalized path when starting with `*` or containing `:`); relative
+    /// patterns with `/` match path endings at a `/` boundary. Filters which
+    /// rows are returned without changing total value or shares.
+    #[serde(default)]
+    files: Vec<String>,
     /// Rows to return.
     #[serde(default = "default_top")]
     top: usize,
@@ -442,6 +456,8 @@ fn query(cache: &Cache, params: QueryParams) -> Result<String, ToolError> {
         metric: params.metric.into(),
         sort: params.sort.into(),
         root: params.root,
+        modules: params.modules,
+        files: params.files,
         top: params.top,
         filter: params.filter.into_filter(&recording.manifest)?,
     };

@@ -222,11 +222,9 @@ impl Filter {
     }
 
     pub(crate) fn matches_name(&self, name: &str) -> bool {
-        let name: Vec<char> = name.chars().collect();
-        self.thread_names.iter().any(|pattern| {
-            let pattern: Vec<char> = pattern.chars().collect();
-            glob(&pattern, &name)
-        })
+        self.thread_names
+            .iter()
+            .any(|pattern| matches_glob(pattern, name))
     }
 
     /// The time range in absolute times, end exclusive. `None` if nothing
@@ -460,6 +458,12 @@ impl<'a> NameMatcher<'a> {
             .entry(name)
             .or_insert_with(|| filter.matches_name(name))
     }
+}
+
+pub(crate) fn matches_glob(pattern: &str, text: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let text: Vec<char> = text.chars().collect();
+    glob(&pattern, &text)
 }
 
 fn glob(pattern: &[char], text: &[char]) -> bool {

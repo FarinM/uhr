@@ -39,6 +39,8 @@ fn cpu_ns(recording: &Recording, filter: Filter) -> u64 {
         group_by: GroupBy::Function,
         sort: Sort::Self_,
         root: None,
+        modules: Vec::new(),
+        files: Vec::new(),
         top: 10,
         metric: Metric::OnCPU,
         filter,

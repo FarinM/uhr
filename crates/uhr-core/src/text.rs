@@ -520,7 +520,11 @@ pub fn write_query(out: &mut impl Write, result: &QueryResult) -> io::Result<()>
     if !result.filter.is_empty() {
         writeln!(out, "filter: {}", describe_filter(&result.filter))?;
     }
-    if result.root.is_some() || !result.filter.is_empty() {
+    let row_filter = describe_row_filter(&result.modules, &result.files);
+    if !row_filter.is_empty() {
+        writeln!(out, "showing rows: {row_filter}")?;
+    }
+    if result.root.is_some() || !result.filter.is_empty() || !row_filter.is_empty() {
         writeln!(out)?;
     }
     match &result.rows {
@@ -532,6 +536,9 @@ pub fn write_query(out: &mut impl Write, result: &QueryResult) -> io::Result<()>
         Rows::Syscalls(rows) => write_syscall_rows(out, rows, result.unit)?,
         Rows::Regions(rows) => write_region_rows(out, rows)?,
         Rows::Wakers(rows) => write_waker_rows(out, rows)?,
+    }
+    if !row_filter.is_empty() && result.rows.is_empty() {
+        writeln!(out, "(no rows matched)")?;
     }
     if let Some(window) = &result.calls_window {
         writeln!(
@@ -1033,6 +1040,13 @@ pub fn describe_filter(filter: &Filter) -> String {
     if let Some(to) = filter.to_ns {
         parts.push(format!("to {}", seconds(to)));
     }
+    parts.join(", ")
+}
+
+fn describe_row_filter(modules: &[String], files: &[String]) -> String {
+    let mut parts = Vec::new();
+    parts.extend(modules.iter().map(|m| format!("module {m}")));
+    parts.extend(files.iter().map(|f| format!("file {f}")));
     parts.join(", ")
 }
 

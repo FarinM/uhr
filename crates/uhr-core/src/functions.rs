@@ -646,6 +646,30 @@ impl Functions {
             .or_else(|| step.file.map(|file| self.files[file as usize].as_str()))
     }
 
+    /// Line-info file paths seen on frames of each function, for filtering
+    /// function rows by file on binaries without declaration info.
+    pub(crate) fn fallback_files(&self) -> Vec<Vec<&str>> {
+        let mut by_fn: Vec<Vec<u32>> = vec![Vec::new(); self.functions.len()];
+        for chain in &self.chains {
+            for step in chain {
+                if let Some(file) = step.file {
+                    let files = &mut by_fn[step.function as usize];
+                    if !files.contains(&file) {
+                        files.push(file);
+                    }
+                }
+            }
+        }
+        by_fn
+            .into_iter()
+            .map(|ids| {
+                ids.into_iter()
+                    .map(|id| self.files[id as usize].as_str())
+                    .collect()
+            })
+            .collect()
+    }
+
     /// The function with the id `wanted`, or the only one named `wanted`,
     /// or the only one a result's text shows as `wanted`: a reader of the
     /// text has no ids, and copies a function as it is written there.

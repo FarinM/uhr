@@ -28,7 +28,7 @@ Defaults capture CPU, off-CPU, memory, and page faults (plus syscalls, wakeups, 
 `overview` is the best starting point for an unfamiliar recording: it separates computing from waiting (`CPUs busy`, `user` vs `kernel`, `on cpu` / `runnable` / `blocked`), lists threads and memory growth, and prints the recording's `coverage` and known biases.
 
 From there, `query` and `call_paths` slice the same recording by metric, grouping, and filter:
-- **User CPU**: `cpu` by `function` -> `line` (with `under` or `root`) -> `file` / `module`, plus `call_paths`. Use `--sort total` (`sort: "total"` in MCP) to find which subsystem owns inclusive time in layered code, and `--root <fn>` (`root` in MCP) to trim startup/event-loop callers above a function.
+- **User CPU**: `cpu` by `function` -> `line` (with `under` or `root`) -> `file` / `module`, plus `call_paths`. Use `--sort total` (`sort: "total"` in MCP) to find which subsystem owns inclusive time in layered code, paired with `--root <fn>` (`root` in MCP) to trim startup/event-loop callers above a function or `--module` / `--file` (`modules` / `files` in MCP, row filters that keep shares out of the full result, e.g. `--module "[bun]"` or `--file "*src/*"`) to hide runtime frames.
 - **Kernel CPU**: `cpu` with `modes=[kernel]` by `syscall`, then `syscalls=[<name>]` by `function`.
 - **Blocked / waiting**: `off_cpu` by `syscall` and `function`. With Linux eBPF wakeups, `waker` and `waker_function` filtered by `under=[<lock>]` show what ended those waits (filters match the waits, not the wakers).
 - **Runnable contention**: compare `CPUs busy` to core count, check `once woken` latency in `overview`, and group `off_cpu` by `function` or `waker`.

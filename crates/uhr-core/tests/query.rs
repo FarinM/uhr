@@ -110,6 +110,8 @@ fn query(top: usize) -> Query {
         group_by: GroupBy::Function,
         sort: Sort::Self_,
         root: None,
+        modules: Vec::new(),
+        files: Vec::new(),
         top,
         metric: Metric::OnCPU,
         filter: Filter::default(),
@@ -2211,6 +2213,8 @@ fn by_waker(filter: Filter) -> Query {
         metric: Metric::OffCPU,
         sort: Sort::Self_,
         root: None,
+        modules: Vec::new(),
+        files: Vec::new(),
         top: 10,
         filter,
     }
@@ -2937,4 +2941,260 @@ fn roots_query_at_a_function_and_trims_callers() {
         .map(|r| (r.function.name.as_deref(), r.self_, r.total))
         .collect();
     assert_eq!(rt_rows, [(Some("_PyEval_EvalFrameDefault"), 5, 5)]);
+}
+
+#[test]
+fn filters_query_rows_by_module_and_file_without_changing_shares() {
+    let mut recording = Recording::new(manifest());
+    recording.mappings = vec![
+        Mapping {
+            pid: Some(1),
+            start: 0x1000,
+            end: 0x2000,
+            file_offset: 0,
+            path: "/opt/homebrew/bin/bun".into(),
+            build_id: None,
+            time_ns: None,
+        },
+        Mapping {
+            pid: Some(1),
+            start: 0x3000,
+            end: 0x4000,
+            file_offset: 0,
+            path: "/usr/lib/libsystem_c.dylib".into(),
+            build_id: None,
+            time_ns: None,
+        },
+    ];
+    recording.interpreted_code = vec![
+        InterpretedCode {
+            pid: 1,
+            runtime: "bun".into(),
+            address: 1,
+            name: Some("jcs".into()),
+            file: Some("/repo/packages/core/src/blobs/jcs.ts".into()),
+            first_line: None,
+            first_column: None,
+        },
+        InterpretedCode {
+            pid: 1,
+            runtime: "bun".into(),
+            address: 2,
+            name: Some("serve".into()),
+            file: Some("/repo/packages/http/src/server.ts".into()),
+            first_line: None,
+            first_column: None,
+        },
+    ];
+    let interp = |code: u32| Frame {
+        origin: Origin::Interpreted,
+        address: 0,
+        mapping: None,
+        file_offset: None,
+        return_address: false,
+        interpreted: Some(Interpreted { code, line: None }),
+    };
+    recording.frames = vec![
+        frame(0x3010, Some(1)),
+        interp(0),
+        interp(1),
+        frame(0x1010, Some(0)),
+    ];
+    // Stack 0: memcpy (libsystem_c) -> jcs ([bun]) -> serve ([bun]) -> EventLoop (bun)
+    // Stack 1: EventLoop (bun)
+    recording.stacks = vec![vec![0, 1, 2, 3], vec![3]];
+    recording.samples = vec![sample(0, 8), sample(1, 2)];
+    let symbols = Symbols {
+        function_addresses: vec![Some(0x10), None, None, Some(0x10)],
+        names: vec![
+            Some(FrameName::Symbol("memcpy".into())),
+            None,
+            None,
+            Some(FrameName::Symbol("EventLoop".into())),
+        ],
+        inline: vec![
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            // No decl_file (like macOS without dSYM), with unnormalized line file.
+            vec![InlineFrame {
+                function: Some("EventLoop".into()),
+                file: Some("/bun/src/../runtime/loop.cpp".into()),
+                line: Some(42),
+                decl_file: None,
+                decl_line: None,
+            }],
+        ],
+        sources: Vec::new(),
+    };
+
+    // `--module "[bun]"` matches `[bun]` JS rows and NOT `/opt/homebrew/bin/bun`,
+    // while keeping shares out of all 10 ns.
+    let bun_files = run(
+        &recording,
+        Some(&symbols),
+        &Query {
+            group_by: GroupBy::File,
+            sort: Sort::Total,
+            modules: vec!["[bun]".into()],
+            top: 1,
+            ..query(10)
+        },
+    )
+    .unwrap();
+    assert_eq!(bun_files.value, 10);
+    assert_eq!(bun_files.rows_omitted, 1);
+    let Rows::Files(rows) = &bun_files.rows else {
+        panic!("expected file rows: {:?}", bun_files.rows);
+    };
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].file.as_deref(),
+        Some("/repo/packages/core/src/blobs/jcs.ts")
+    );
+    assert_eq!(rows[0].total, 8);
+    assert!((rows[0].total_share - 0.8).abs() < 1e-9);
+
+    let mut text = Vec::new();
+    text::write_query(&mut text, &bun_files).unwrap();
+    let text = String::from_utf8(text).unwrap();
+    assert!(text.contains("showing rows: module [bun]"), "{text}");
+
+    // `--module bun` matches `/opt/homebrew/bin/bun` by basename, not `[bun]`.
+    let native_bun = run(
+        &recording,
+        Some(&symbols),
+        &Query {
+            group_by: GroupBy::Module,
+            modules: vec!["bun".into()],
+            ..query(10)
+        },
+    )
+    .unwrap();
+    let mods: Vec<_> = module_rows(&native_bun)
+        .iter()
+        .map(|r| r.module.as_deref())
+        .collect();
+    assert_eq!(mods, [Some("/opt/homebrew/bin/bun")]);
+
+    // Patterns without `/` match only the basename (not parent directories),
+    // unless they start with `*` or contain `:`.
+    let no_dir_match = run(
+        &recording,
+        Some(&symbols),
+        &Query {
+            group_by: GroupBy::Module,
+            modules: vec!["homebrew*".into()],
+            ..query(10)
+        },
+    )
+    .unwrap();
+    assert!(no_dir_match.rows.is_empty());
+
+    let no_file_dir_match = run(
+        &recording,
+        Some(&symbols),
+        &Query {
+            group_by: GroupBy::File,
+            files: vec!["blobs*".into()],
+            ..query(10)
+        },
+    )
+    .unwrap();
+    assert!(no_file_dir_match.rows.is_empty());
+
+    let star_full_path = run(
+        &recording,
+        Some(&symbols),
+        &Query {
+            group_by: GroupBy::File,
+            files: vec!["*blobs*".into()],
+            ..query(10)
+        },
+    )
+    .unwrap();
+    assert!(!star_full_path.rows.is_empty());
+
+    // `--file` matches normalized fallback line-info files on GroupBy::Function
+    // even when decl_file is None, and relative multi-segment patterns match
+    // at `/` segment boundaries (like short paths copied from text output).
+    let loop_fn = run(
+        &recording,
+        Some(&symbols),
+        &Query {
+            group_by: GroupBy::Function,
+            files: vec!["runtime/loop.cpp".into()],
+            ..query(10)
+        },
+    )
+    .unwrap();
+    let fn_names: Vec<_> = function_rows(&loop_fn)
+        .iter()
+        .map(|r| r.function.name.as_deref())
+        .collect();
+    assert_eq!(fn_names, [Some("EventLoop")]);
+
+    let short_path = run(
+        &recording,
+        Some(&symbols),
+        &Query {
+            group_by: GroupBy::Function,
+            files: vec!["blobs/jcs.ts".into()],
+            ..query(10)
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        function_rows(&short_path)
+            .iter()
+            .map(|r| r.function.name.as_deref())
+            .collect::<Vec<_>>(),
+        [Some("jcs")]
+    );
+
+    // Partial segment names and anchored absolute paths that don't match full
+    // path return empty rows and print a hint in text output.
+    for pattern in ["lobs/jcs.ts", "/blobs/jcs.ts"] {
+        let empty = run(
+            &recording,
+            Some(&symbols),
+            &Query {
+                group_by: GroupBy::Function,
+                files: vec![pattern.into()],
+                ..query(10)
+            },
+        )
+        .unwrap();
+        assert!(empty.rows.is_empty(), "{pattern}");
+        let mut out = Vec::new();
+        text::write_query(&mut out, &empty).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("(no rows matched)"), "{pattern}: {out}");
+    }
+
+    // Refuses unsupported groupings.
+    assert!(matches!(
+        run(
+            &recording,
+            Some(&symbols),
+            &Query {
+                group_by: GroupBy::Syscall,
+                modules: vec!["[bun]".into()],
+                ..query(10)
+            }
+        ),
+        Err(Error::ModuleFilterUnsupported)
+    ));
+    assert!(matches!(
+        run(
+            &recording,
+            Some(&symbols),
+            &Query {
+                group_by: GroupBy::Module,
+                files: vec!["*.ts".into()],
+                ..query(10)
+            }
+        ),
+        Err(Error::FileFilterUnsupported)
+    ));
 }

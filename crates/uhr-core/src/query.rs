@@ -57,6 +57,13 @@ impl GroupBy {
             GroupBy::Function | GroupBy::Line | GroupBy::File | GroupBy::Module
         )
     }
+
+    fn has_file(self) -> bool {
+        matches!(
+            self,
+            GroupBy::Function | GroupBy::Line | GroupBy::File | GroupBy::WakerFunction
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -77,6 +84,18 @@ pub struct Query {
     /// at. Stacks without it are left out, and callers above its outermost
     /// call are not tallied.
     pub root: Option<String>,
+    /// Glob patterns (`*` and `?`) filtering which rows are returned by module.
+    /// Patterns without `/` match the module name (or the full path when
+    /// starting with `*` or containing `:`); relative patterns with `/` match
+    /// the full path or any suffix at a `/` boundary. Does not change `value`
+    /// or shares.
+    pub modules: Vec<String>,
+    /// Glob patterns (`*` and `?`) filtering which rows are returned by source
+    /// file. Patterns without `/` match the file name (or the full normalized
+    /// path when starting with `*` or containing `:`); relative patterns with
+    /// `/` match the full path or any suffix at a `/` boundary. Does not
+    /// change `value` or shares.
+    pub files: Vec<String>,
     pub top: usize,
     pub filter: Filter,
 }
@@ -96,6 +115,10 @@ pub struct QueryResult {
     /// Share of the filtered observations whose stacks contained `root`.
     /// `None` without `root`.
     pub root_share: Option<f64>,
+    /// Row-filter module patterns applied to `rows`. Empty if none.
+    pub modules: Vec<String>,
+    /// Row-filter file patterns applied to `rows`. Empty if none.
+    pub files: Vec<String>,
     /// CPU samples, or page-fault samples, that passed the filter (and
     /// contain `root`, if set), if the metric counts them.
     pub samples: u64,
@@ -320,6 +343,16 @@ pub enum Error {
          module"
     )]
     RootUnsupported,
+    #[error(
+        "filtering rows by module applies only to groupings with modules: function, line, file, \
+         module, and waker-function"
+    )]
+    ModuleFilterUnsupported,
+    #[error(
+        "filtering rows by file applies only to groupings with source files: function, line, \
+         file, and waker-function"
+    )]
+    FileFilterUnsupported,
 }
 
 pub fn query(dir: &Path, query: &Query) -> Result<QueryResult, Error> {
@@ -359,6 +392,12 @@ pub fn run(
         }
         _ if query.root.is_some() && !query.group_by.supports_root() => {
             return Err(Error::RootUnsupported);
+        }
+        _ if !query.modules.is_empty() && !query.group_by.has_total() => {
+            return Err(Error::ModuleFilterUnsupported);
+        }
+        _ if !query.files.is_empty() && !query.group_by.has_file() => {
+            return Err(Error::FileFilterUnsupported);
         }
         _ => {}
     }
@@ -461,6 +500,8 @@ pub fn run(
         filter: query.filter.clone(),
         root: root.map(|root| functions.get(root).clone()),
         root_share,
+        modules: query.modules.clone(),
+        files: query.files.clone(),
         samples: amounts.samples,
         off_cpu_intervals: amounts.off_cpu_intervals,
         value,
@@ -472,6 +513,17 @@ pub fn run(
 }
 
 impl Rows {
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Rows::Functions(rows) => rows.is_empty(),
+            Rows::Files(rows) => rows.is_empty(),
+            Rows::Modules(rows) => rows.is_empty(),
+            Rows::Syscalls(rows) => rows.is_empty(),
+            Rows::Regions(rows) => rows.is_empty(),
+            Rows::Wakers(rows) => rows.is_empty(),
+        }
+    }
+
     /// Keeps the first `top` rows, and returns how many it cut.
     fn truncate(&mut self, top: usize) -> usize {
         match self {
@@ -498,6 +550,46 @@ fn order_amounts(sort: Sort, self_: u64, total: u64) -> (u64, u64) {
     }
 }
 
+fn matches_path_glob(pattern: &str, text: &str) -> bool {
+    if !pattern.contains('/') {
+        let base = text.rsplit('/').next().unwrap_or(text);
+        if filter::matches_glob(pattern, base) {
+            return true;
+        }
+        return (pattern.starts_with('*') || pattern.contains(':'))
+            && filter::matches_glob(pattern, text);
+    }
+    if filter::matches_glob(pattern, text) {
+        return true;
+    }
+    if pattern.starts_with('/') {
+        return false;
+    }
+    text.match_indices('/')
+        .any(|(at, _)| filter::matches_glob(pattern, &text[at + 1..]))
+}
+
+fn matches_module(patterns: &[String], module: Option<&str>, origin: Option<Origin>) -> bool {
+    if patterns.is_empty() {
+        return true;
+    }
+    let Some(target) = module.or_else(|| origin.map(Origin::as_str)) else {
+        return false;
+    };
+    patterns.iter().any(|p| matches_path_glob(p, target))
+}
+
+fn matches_file(patterns: &[String], file: Option<&str>) -> bool {
+    if patterns.is_empty() {
+        return true;
+    }
+    let Some(file) = file.filter(|f| !f.is_empty()) else {
+        return false;
+    };
+    let normalized = normalize_path(file);
+    patterns.iter().any(|p| matches_path_glob(p, &normalized))
+}
+
 fn function_rows(
     recording: &Recording,
     functions: &Functions,
@@ -507,6 +599,32 @@ fn function_rows(
     share: &impl Fn(u64) -> f64,
 ) -> Vec<FunctionRow> {
     let by_line = query.group_by == GroupBy::Line;
+    let modules = &query.modules;
+    let files = &query.files;
+    let fallback_files = (!by_line && !files.is_empty()).then(|| functions.fallback_files());
+    let keep = |id: u32, line: Option<u32>| -> bool {
+        let function = functions.get(id);
+        if !matches_module(modules, function.module.as_deref(), Some(function.origin)) {
+            return false;
+        }
+        if files.is_empty() {
+            return true;
+        }
+        if by_line {
+            let file = line
+                .map(|line| functions.line(line).file.as_str())
+                .or(function.file.as_deref());
+            return matches_file(files, file);
+        }
+        if let Some(file) = function.file.as_deref().filter(|f| !f.is_empty()) {
+            return matches_file(files, Some(file));
+        }
+        fallback_files.as_ref().is_some_and(|by_fn| {
+            by_fn[id as usize]
+                .iter()
+                .any(|&f| matches_file(files, Some(f)))
+        })
+    };
     let row = |function: u32, line: Option<u32>, (self_, total): (u64, u64)| FunctionRow {
         function: functions.get(function).clone(),
         line: line.map(|line| functions.line(line).clone()),
@@ -526,6 +644,7 @@ fn function_rows(
                 .expect("the function a stack counts for is on it")
         })
         .into_iter()
+        .filter(|&((function, line), _)| keep(function, line))
         .map(|((function, line), amounts)| row(function, line, amounts))
         .collect()
     } else {
@@ -535,6 +654,7 @@ fn function_rows(
             own
         })
         .into_iter()
+        .filter(|&(function, _)| keep(function, None))
         .map(|(function, amounts)| row(function, None, amounts))
         .collect()
     };
@@ -650,18 +770,24 @@ fn file_rows(
         own.expect("the function a stack counts for is on it")
     })
     .into_iter()
-    .map(|(entry, (self_, total))| {
+    .filter_map(|(entry, (self_, total))| {
         let (file, function) = &entries[entry as usize];
-        FileRow {
+        let origin = file.is_none().then_some(function.origin);
+        if !matches_module(&query.modules, function.module.as_deref(), origin)
+            || !matches_file(&query.files, file.as_deref())
+        {
+            return None;
+        }
+        Some(FileRow {
             file: file.clone(),
             module: function.module.clone(),
             build_id: function.build_id.clone(),
-            origin: file.is_none().then_some(function.origin),
+            origin,
             self_,
             self_share: share(self_),
             total,
             total_share: share(total),
-        }
+        })
     })
     .collect();
     rows.sort_by(|a, b| {
@@ -686,7 +812,7 @@ fn module_rows(
     share: &impl Fn(u64) -> f64,
 ) -> Vec<ModuleRow> {
     let mut ids = HashMap::new();
-    let mut modules: Vec<&Function> = Vec::new();
+    let mut entries: Vec<&Function> = Vec::new();
     let module_of: Vec<u32> = (0..functions.len() as u32)
         .map(|id| {
             let function = functions.get(id);
@@ -695,8 +821,8 @@ fn module_rows(
                 function.build_id.as_deref().or(function.module.as_deref()),
             );
             *ids.entry(key).or_insert_with(|| {
-                modules.push(function);
-                modules.len() as u32 - 1
+                entries.push(function);
+                entries.len() as u32 - 1
             })
         })
         .collect();
@@ -707,9 +833,16 @@ fn module_rows(
         module_of[own as usize]
     })
     .into_iter()
-    .map(|(module, (self_, total))| {
-        let function = modules[module as usize];
-        ModuleRow {
+    .filter_map(|(module, (self_, total))| {
+        let function = entries[module as usize];
+        if !matches_module(
+            &query.modules,
+            function.module.as_deref(),
+            Some(function.origin),
+        ) {
+            return None;
+        }
+        Some(ModuleRow {
             module: function.module.clone(),
             build_id: function.build_id.clone(),
             origin: function.origin,
@@ -717,7 +850,7 @@ fn module_rows(
             self_share: share(self_),
             total,
             total_share: share(total),
-        }
+        })
     })
     .collect();
     rows.sort_by(|a, b| {
@@ -927,4 +1060,32 @@ fn tally<K: Copy + Eq + Hash>(
         }
     }
     amounts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::matches_path_glob;
+
+    #[test]
+    fn path_globs_distinguish_filenames_from_directories() {
+        // Without `/`: matches basename, not parent directories (even for relative paths).
+        assert!(matches_path_glob("lib*", "/usr/lib/libsystem_c.dylib"));
+        assert!(!matches_path_glob("lib*", "/usr/lib/dyld"));
+        assert!(!matches_path_glob("lib*", "lib/dyld"));
+        assert!(matches_path_glob("index*", "/a/lib/index.js"));
+        assert!(!matches_path_glob("index*", "/a/index-tools/run.js"));
+        assert!(!matches_path_glob("index*", "index-tools/run.js"));
+        // Leading `*` or `:` still matches the full path / specifier.
+        assert!(matches_path_glob("*index*", "/a/index-tools/run.js"));
+        assert!(matches_path_glob("*.ts", "/repo/src/jcs.ts"));
+        assert!(matches_path_glob("node:*", "node:internal/timers"));
+        // Relative pattern with `/`: matches full path or `/` segment suffix.
+        assert!(matches_path_glob("lib/index.js", "/a/lib/index.js"));
+        assert!(matches_path_glob("lib/index.js", "lib/index.js"));
+        assert!(!matches_path_glob("lib/index.js", "/a/mylib/index.js"));
+        assert!(matches_path_glob("src/*", "/repo/src/blobs/jcs.ts"));
+        // Leading `/`: anchored to the full path.
+        assert!(matches_path_glob("/usr/lib/*", "/usr/lib/dyld"));
+        assert!(!matches_path_glob("/lib/index.js", "/a/lib/index.js"));
+    }
 }

@@ -98,9 +98,17 @@ inclusive time first. Call-stack groupings (`function`, `line`, `file`,
 a function and trim callers above its outermost call. Unlike `flamegraph
 --root` (whose `value` stays the full filtered total), `query --root` sets
 `value` to the time under `root` so row shares are relative to `root`, and
-reports `root`'s share of the filtered total alongside it (`root_share`). A `region` filter keeps the page faults in a kind of
-region, so grouping them by function shows the code that grew the heap, say.
-Other metrics refuse it.
+reports `root`'s share of the filtered total alongside it (`root_share`). To
+narrow displayed rows without changing total time or shares (for instance,
+hiding runtime startup frames when using `--sort total`), `query` accepts
+`--module` (`modules` in MCP) on groupings with modules and `--file` (`files`
+in MCP) on groupings with source files; both take `*` / `?` globs. Patterns
+without `/` match the file or module name (and the full path when starting
+with `*` or containing `:`, such as `*src*` or `node:*`); relative patterns
+with `/` (such as `lib/index.js` or `src/*`) match the full path or any suffix
+at a `/` boundary; patterns starting with `/` match the full path. A `region`
+filter keeps the page faults in a kind of region, so grouping them by function
+shows the code that grew the heap, say. Other metrics refuse it.
 
 Time off CPU also groups by what ended each wait, where uhr saw the
 wakeups. `waker` gives the thread that woke each thread that blocked, by its
@@ -178,10 +186,10 @@ a person to open, stay with the CLI. A client is told the command to start,
 as Claude Code is with `claude mcp add uhr -- uhr mcp`.
 
 - A tool takes the path of a recording and what its CLI command takes, under
-  the names results use: `group_by`, `metric`, `sort`, `root`, `function`,
-  `depth`, `top`, and a `filter` of `pids`, `tids`, `thread_names`, `modes`,
-  `under`, `syscalls`, `regions`, `from` and `to`. The client gets them as a
-  schema, so a model needs no `--help`.
+  the names results use: `group_by`, `metric`, `sort`, `root`, `modules`,
+  `files`, `function`, `depth`, `top`, and a `filter` of `pids`, `tids`,
+  `thread_names`, `modes`, `under`, `syscalls`, `regions`, `from` and `to`.
+  The client gets them as a schema, so a model needs no `--help`.
 - An argument a tool does not know is refused, not dropped: a filter
   dropped would give a result of more than was asked for.
 - A result is the text the CLI prints, which a model reads at a fraction of

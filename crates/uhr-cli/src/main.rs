@@ -161,6 +161,20 @@ struct QueryArgs {
     /// callers above its outermost call are not tallied
     #[arg(long, value_name = "FUNCTION")]
     root: Option<String>,
+    /// Show only rows whose module matches a glob (`*` and `?`), e.g. `[bun]`
+    /// or `libcrypto*`. Patterns without `/` match the module name (or full
+    /// path when starting with `*` or containing `:`); relative patterns with
+    /// `/` match path endings at a `/` boundary. Shares remain out of the full
+    /// filtered result; may be given more than once
+    #[arg(long = "module", value_name = "PATTERN")]
+    modules: Vec<String>,
+    /// Show only rows whose source file matches a glob (`*` and `?`), e.g.
+    /// `lib/index.js` or `*src/*`. Patterns without `/` match the file name
+    /// (or full path when starting with `*` or containing `:`); relative
+    /// patterns with `/` match path endings at a `/` boundary. Shares remain
+    /// out of the full filtered result; may be given more than once
+    #[arg(long = "file", value_name = "PATTERN")]
+    files: Vec<String>,
     /// Rows to print
     #[arg(long, default_value_t = 20)]
     top: usize,
@@ -843,6 +857,8 @@ fn run_query(args: QueryArgs) -> Result<ExitCode> {
         metric: args.metric.into(),
         sort: args.sort.into(),
         root: args.root,
+        modules: args.modules,
+        files: args.files,
         top: args.top,
         filter: args.filter.into_filter(&args.recording)?,
     };
