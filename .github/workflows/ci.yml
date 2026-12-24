@@ -1,0 +1,104 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --check
+
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src, clippy
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: taiki-e/install-action@cargo-binstall
+      - name: Install bpf-linker
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cargo binstall --no-confirm bpf-linker
+          bpf-linker --version
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Clippy eBPF (x86_64 and aarch64)
+        run: |
+          CARGO_ENCODED_RUSTFLAGS='--cfg=bpf_target_arch="x86_64"' \
+            cargo +nightly clippy -p uhr-ebpf --bin uhr-ebpf --target bpfel-unknown-none -Z build-std=core -- -D warnings
+          CARGO_ENCODED_RUSTFLAGS='--cfg=bpf_target_arch="aarch64"' \
+            cargo +nightly clippy -p uhr-ebpf --bin uhr-ebpf --target bpfel-unknown-none -Z build-std=core -- -D warnings
+      - name: Test
+        run: |
+          cargo test --workspace --exclude uhr-cli
+          cargo test -p uhr-cli --bin uhr --test export --test mcp
+      - name: Verify eBPF programs are embedded
+        run: |
+          output=$(./target/debug/uhr doctor --json || true)
+          echo "$output"
+          jq -e '.checks | length > 0' <<<"$output" >/dev/null
+          if grep -q "built without its eBPF programs" <<<"$output"; then
+            echo "ERROR: uhr was built without eBPF programs" >&2
+            exit 1
+          fi
+
+  macos:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy (x86_64 and arm64)
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy --workspace --all-targets --target aarch64-apple-darwin -- -D warnings
+      - name: Test
+        run: |
+          cargo test --workspace --exclude uhr-cli
+          cargo test -p uhr-cli --bin uhr --test export --test mcp
+          cargo test --release -p uhr-cli --test macos -- --test-threads=1
+
+  windows-check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install MinGW cross-compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-x86-64
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@v2
+      - name: Check Windows target
+        run: cargo check --workspace --all-targets --target x86_64-pc-windows-gnu
