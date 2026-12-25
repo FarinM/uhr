@@ -7,14 +7,19 @@ runs as long as the others, so each should get a sixth of their time.
 Usage: python3 reuse.py [milliseconds]   (how long each function runs, 50)
 """
 import gc
+import resource
 import sys
-import time
 
 FUNCTIONS = 6
 
 
+def clock():
+    """User time, not the kernel's, which has that of interrupts."""
+    return resource.getrusage(resource.RUSAGE_SELF).ru_utime
+
+
 def make(name):
-    scope = {"clock": time.process_time}
+    scope = {"clock": clock}
     exec(
         f"def {name}(seconds):\n"
         "    end = clock() + seconds\n"

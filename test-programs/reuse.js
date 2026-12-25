@@ -14,23 +14,23 @@ function collector() {
   return require("vm").runInNewContext("gc");
 }
 
-function cpuMs() {
-  const usage = process.cpuUsage();
-  return (usage.user + usage.system) / 1000;
+// Not the kernel's time, which has that of interrupts.
+function userMs() {
+  return process.cpuUsage().user / 1000;
 }
 
 function make(name) {
   return new Function(
-    "cpuMs",
+    "userMs",
     `return function ${name}(ms) {
-       const end = cpuMs() + ms;
+       const end = userMs() + ms;
        let total = 0;
-       while (cpuMs() < end) {
+       while (userMs() < end) {
          for (let i = 0; i < 100000; i++) total += Math.sqrt(i ^ total);
        }
        return total;
      }`,
-  )(cpuMs);
+  )(userMs);
 }
 
 const collect = collector();

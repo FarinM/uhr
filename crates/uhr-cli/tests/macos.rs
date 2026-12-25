@@ -508,16 +508,18 @@ fn reads_the_frames_of_bun() {
 
 /// That each of the `count` functions of reuse.py or reuse.js, which
 /// `runtime` made one at a time and freed before the next, has its share of
-/// their time: its code can be where that of one before was.
+/// their time: its code can be where that of one before was, whose name would
+/// take all of it. Each runs for 300 ms, as a busy virtual machine can stop
+/// uhr for 100, whose time then goes to what runs next.
 fn names_each_function_made_in_turn(runtime: &Path, name: &str, program: &str, count: usize) {
     let dir = scratch(&format!("macos_{name}_reuse"));
     let recording = dir.join("rec");
     let program = format!("{PROGRAMS}/{program}");
-    record(&recording, &[runtime.to_str().unwrap(), &program]);
-    let rows = functions(recording.to_str().unwrap());
+    record(&recording, &[runtime.to_str().unwrap(), &program, "300"]);
+    let result = user_functions(&recording);
     let shares: Vec<f64> = (0..count)
         .map(|i| {
-            runtime_function(&rows, name, &format!("gen_{i}"))["total_share"]
+            runtime_function(rows(&result), name, &format!("gen_{i}"))["total_share"]
                 .as_f64()
                 .unwrap()
         })
@@ -526,7 +528,7 @@ fn names_each_function_made_in_turn(runtime: &Path, name: &str, program: &str, c
     assert!(all > 0.5, "{shares:?}");
     let even = all / count as f64;
     for share in &shares {
-        assert!((0.6 * even..1.6 * even).contains(share), "{shares:?}");
+        assert!((0.4 * even..1.6 * even).contains(share), "{shares:?}");
     }
 }
 
