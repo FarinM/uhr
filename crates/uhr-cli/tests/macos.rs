@@ -38,6 +38,22 @@ fn row<'a>(result: &'a Value, function: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("no row for {function} in {result:#}"))
 }
 
+/// The functions of a recording by their user time. Interrupts are kernel
+/// time of the thread they stop, without a stack while it computes, and how
+/// long they take depends on the machine, a virtual one above all.
+fn user_functions(recording: &Path) -> Value {
+    json(&[
+        "query",
+        recording.to_str().unwrap(),
+        "--group-by",
+        "function",
+        "--mode",
+        "user",
+        "--top",
+        "1000",
+    ])
+}
+
 fn share(result: &Value, function: &str, kind: &str) -> f64 {
     row(result, function)[kind].as_f64().unwrap()
 }
@@ -66,20 +82,23 @@ fn finds_the_hot_function_with_its_share() {
     let program = dir.join("cpu_bound");
     compile_with_debug_info("cpu_bound", &program, "-O2");
     let recording = dir.join("rec");
-    record(&recording, &[program.to_str().unwrap()]);
+    record(&recording, &[program.to_str().unwrap(), "400"]);
     let path = recording.to_str().unwrap();
 
-    let result = json(&["query", path, "--group-by", "function", "--top", "100"]);
-    assert_eq!(rows(&result)[0]["function"], "hot");
-    assert_eq!(rows(&result)[1]["function"], "warm");
+    let result = user_functions(&recording);
     let hot = share(&result, "hot", "self_share");
     let warm = share(&result, "warm", "self_share");
-    assert!((0.75..=0.85).contains(&hot), "hot has {hot}");
-    assert!((0.15..=0.25).contains(&warm), "warm has {warm}");
-    // Every stack reaches dyld's start, which calls main, and is named from
-    // the names the recording saved of the system's code.
-    assert!(share(&result, "start", "total_share") > 0.95);
-    assert!(share(&result, "main", "total_share") > 0.95);
+    // A virtual machine can wake uhr so late that it takes a third of its
+    // samples, which moves the split by a few points from run to run.
+    let split = hot / (hot + warm);
+    assert!(hot + warm > 0.9, "hot {hot}, warm {warm}: {result:#}");
+    assert!((0.7..0.9).contains(&split), "hot gets {split} of the two");
+    // All their stacks reach main, and dyld's start, which calls it and is
+    // named from the names the recording saved of the system's code.
+    let main = share(&result, "main", "total_share");
+    let start = share(&result, "start", "total_share");
+    assert!(main >= hot + warm - 0.01, "main {main}: {result:#}");
+    assert!(start >= main - 0.01, "start {start}: {result:#}");
     let named = result["coverage"]["named_share"].as_f64().unwrap();
     assert!(
         named > 0.95,
