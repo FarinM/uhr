@@ -29,6 +29,12 @@ const MAX_CODE_HEADER: u64 = 1024;
 /// thread runs in that state and holds the GIL.
 const ACTIVE: u32 = 0x10;
 
+/// The owner of the frame that starts each call into the interpreter, a
+/// local of the eval loop's native frame: FRAME_OWNED_BY_CSTACK in 3.12 and
+/// 3.13, FRAME_OWNED_BY_INTERPRETER from 3.14. 3.14 still names a
+/// FRAME_OWNED_BY_CSTACK, 4, but gives it to no frame.
+const ENTRY_OWNER: u8 = 3;
+
 /// What uhr reads of `PyObject`, `PyBytesObject` and `PyASCIIObject`, the
 /// same in every version uhr reads.
 const OB_TYPE: u64 = 8;
@@ -75,9 +81,8 @@ struct FrameLayout {
 enum Entry {
     /// A flag at this offset in the outermost frame of the call.
     Flag(u32),
-    /// A frame of its own below the call's, whose owner is at least `first`,
-    /// and on the native stack only when its owner is at least `native`.
-    Owner { first: u8, native: u8 },
+    /// A frame of its own below the call's, whose owner is `ENTRY_OWNER`.
+    Owner,
 }
 
 /// In `PyCodeObject`.
@@ -137,11 +142,7 @@ fn python312() -> Layout {
             previous: 8,
             instruction: 56,
             owner: 70,
-            // FRAME_OWNED_BY_CSTACK.
-            entry: Entry::Owner {
-                first: 3,
-                native: 3,
-            },
+            entry: Entry::Owner,
             tag_bits: 0,
         },
         code: CodeLayout {
@@ -281,12 +282,6 @@ fn debug_layout(
             "CPython 3.{minor}'s debug offsets are not laid out as uhr expects"
         )));
     }
-    // In 3.13, FRAME_OWNED_BY_CSTACK is 3. In 3.14, FRAME_OWNED_BY_INTERPRETER
-    // (on the heap datastack) is 3 and FRAME_OWNED_BY_CSTACK is 4.
-    let entry = Entry::Owner {
-        first: 3,
-        native: if minor >= 14 { 4 } else { 3 },
-    };
     let ascii_data = offset(positions.ascii_size)?;
     Ok(Layout {
         interpreters_head: offset(positions.interpreters_head)?,
@@ -301,7 +296,7 @@ fn debug_layout(
             previous: offset(positions.frame_previous)?,
             instruction: offset(positions.frame_instruction)?,
             owner: offset(positions.frame_owner)?,
-            entry,
+            entry: Entry::Owner,
             tag_bits,
         },
         code: CodeLayout {
@@ -444,7 +439,7 @@ fn walk(layout: &Layout, runtime: u64) -> Walk {
     let frame = &layout.frame;
     let flag = match frame.entry {
         Entry::Flag(at) => at.saturating_add(1),
-        Entry::Owner { .. } => 0,
+        Entry::Owner => 0,
     };
     let end = [
         frame.code.saturating_add(8),
@@ -472,7 +467,7 @@ fn walk(layout: &Layout, runtime: u64) -> Walk {
             bytes: end.into_iter().max().unwrap_or(0).next_multiple_of(8),
             reads: Vec::new(),
         },
-        frame_pointers: matches!(frame.entry, Entry::Owner { .. }),
+        frame_pointers: matches!(frame.entry, Entry::Owner),
         awaits: None,
     }
 }
@@ -487,12 +482,8 @@ impl Interpreter for CPython {
         let word = |at: u32| record.word(at as usize);
         let byte = |at: u32| record.byte(at as usize);
         let entered = match frame.entry {
-            Entry::Owner { first, native } if byte(frame.owner) >= first => {
-                return WalkedFrame::Entry {
-                    native: byte(frame.owner) >= native,
-                };
-            }
-            Entry::Owner { .. } => false,
+            Entry::Owner if byte(frame.owner) == ENTRY_OWNER => return WalkedFrame::Entry,
+            Entry::Owner => false,
             Entry::Flag(at) => byte(at) != 0,
         };
         let code = word(frame.code) & !frame.tag_bits;
@@ -728,41 +719,54 @@ mod tests {
         assert_eq!(code.line(0xfff), None);
     }
 
-    #[test]
-    fn distinguishes_cpython_314_interpreter_and_cstack_entry_frames() {
-        let mut layout = python312();
-        layout.frame.entry = Entry::Owner {
-            first: 3,
-            native: 4,
-        };
-        let python = CPython {
-            found: Found {
-                runtime: "python",
-                version: "3.14.0".into(),
-                walk: walk(&layout, 0),
-                eval_loop: Vec::new(),
-            },
-            layout,
-            code_type: 0,
-        };
-        let eval_frame = |owner: u8, code: u64| {
-            let mut bytes = vec![0u8; 8 + 72];
-            bytes[8..16].copy_from_slice(&code.to_ne_bytes());
-            bytes[8 + 70] = owner;
-            let records = crate::runtimes::records::Records::new(&bytes, bytes.len(), 0);
-            python.frame(&records.iter().next().unwrap())
-        };
+    /// The words of `_Py_DebugOffsets` after its cookie, as a CPython 3.14.11
+    /// has them in its memory.
+    const OFFSETS_31411: [u64; 94] = [
+        0x30e0bf0, 0, 316056, 784, 808, 225912, 7280, 7272, 7344, 7360, 7408, 7688, 7672, 7680, 16,
+        7784, 0, 7800, 7792, 8040, 0, 832, 0, 8, 16, 72, 152, 160, 232, 32, 88, 8, 0, 56, 80, 74,
+        64, 0, 216, 112, 120, 128, 136, 68, 52, 96, 104, 208, 0, 16, 8, 416, 24, 88, 168, 40, 32,
+        16, 40, 24, 16, 200, 24, 40, 32, 48, 32, 40, 24, 16, 32, 16, 24, 40, 16, 32, 64, 32, 16,
+        40, 264, 192, 160, 24, 72, 67, 0, 8, 24, 304, 8124, 0, 4, 512,
+    ];
+    fn published(minor: u8, words: &[u64]) -> Layout {
+        let mut bytes = b"xdebugpy".to_vec();
+        bytes.extend(words.iter().flat_map(|word| word.to_ne_bytes()));
+        debug_layout("python", &Bytes { at: 0x1000, bytes }, 0x1000, minor).unwrap()
+    }
 
-        assert_eq!(eval_frame(3, 0), WalkedFrame::Entry { native: false });
-        assert_eq!(eval_frame(4, 0), WalkedFrame::Entry { native: true });
-        assert_eq!(eval_frame(0, 0), WalkedFrame::Native);
-        assert_eq!(
-            eval_frame(0, 0x1234),
-            WalkedFrame::Code {
-                code: 0x1234,
-                instruction: 0,
-                entered: false,
-            }
-        );
+    #[test]
+    fn tells_the_frames_that_start_calls_from_the_programs() {
+        let layouts = [python312(), published(14, &OFFSETS_31411)];
+        for layout in layouts {
+            let at = layout.frame;
+            let python = CPython {
+                found: Found {
+                    runtime: "python",
+                    version: String::new(),
+                    walk: walk(&layout, 0),
+                    eval_loop: Vec::new(),
+                },
+                layout,
+                code_type: 0,
+            };
+            let frame = |owner: u8, code: u64| {
+                let mut bytes = vec![0u8; 8 + python.found.walk.copy.bytes as usize];
+                let word = 8 + at.code as usize;
+                bytes[word..word + 8].copy_from_slice(&code.to_ne_bytes());
+                bytes[8 + at.owner as usize] = owner;
+                let records = crate::runtimes::records::Records::new(&bytes, bytes.len(), 0);
+                python.frame(&records.iter().next().unwrap())
+            };
+            assert_eq!(frame(3, 0x1000), WalkedFrame::Entry);
+            assert_eq!(frame(0, 0), WalkedFrame::Native);
+            assert_eq!(
+                frame(0, 0x1000 | at.tag_bits),
+                WalkedFrame::Code {
+                    code: 0x1000,
+                    instruction: 0,
+                    entered: false,
+                }
+            );
+        }
     }
 }

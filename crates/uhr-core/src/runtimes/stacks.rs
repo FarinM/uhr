@@ -222,7 +222,7 @@ impl Placing<'_, '_> {
                     groups.last_mut().expect("never empty").frames.push(id);
                     entered.then_some(None)
                 }
-                WalkedFrame::Entry { native } => Some(native.then_some(record.address)),
+                WalkedFrame::Entry => Some(Some(record.address)),
                 WalkedFrame::Native => None,
             };
             if let Some(entry) = entry {

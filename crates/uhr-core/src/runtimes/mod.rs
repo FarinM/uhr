@@ -360,9 +360,9 @@ pub enum WalkedFrame {
         entered: bool,
     },
     /// A frame the runtime puts where native code calls into it, which
-    /// ends the frames of that call. `native` if it keeps the frame in the
-    /// native frame of that call, so that where it is says which one.
-    Entry { native: bool },
+    /// ends the frames of that call. It is in the native frame of that call,
+    /// so that where it is says which one.
+    Entry,
     /// A frame of native code: on a native stack the runtime keeps its
     /// frames on, one of other code, which stays as it is, and in the
     /// runtime's memory, a call to native code it made.
