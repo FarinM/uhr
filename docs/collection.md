@@ -609,7 +609,7 @@ programs read the frames of:
   Python's code in them. 3.12 and later keep the frame that starts each
   call into the interpreter in the call's native frame, and mark the state
   each thread runs in, among those of its interpreters. 3.11 does neither.
-- V8 11 to 13, as Node 20 to 24 run them, without pointer compression, in a
+- V8 11 to 14, as Node 20 to 26 run them, without pointer compression, in a
   `node` program or a `libnode`, from the offsets their `v8dbg_` symbols
   publish and their headers for what those don't. V8 keeps its frames on
   the native stack, each JavaScript function's frame with its `JSFunction`,
@@ -621,7 +621,7 @@ programs read the frames of:
   function's `JSAsyncFunctionObject`, and each of those the promise of its
   result, whose reaction leads to that of the function that waits for it,
   as V8's own async stack traces follow them. What `.then` or a
-  `Promise.all` waits for ends there. Checked on Node 24 only.
+  `Promise.all` waits for ends there. Checked on Node 24, 25 and 26 only.
 - JavaScriptCore as Bun runs it. Bun's releases keep no symbols and
   JavaScriptCore publishes no offsets, so uhr learns where each build keeps
   what it reads by running it, once for each build it records, by its build
@@ -839,11 +839,11 @@ Between a
 process's exec and the next program's hello, the program's memory is gone,
 and walks that fail then count as none. Checked with Homebrew's CPython
 3.13, a framework build whose library is named `Python`, uv's builds of 3.14
-and 3.15, and Node 24 from nodejs.org, on arm64. Bun's are read as on Linux, by what uhr learns of
-each build running it, as it launches a target, with its library. A
-runtime's separate debug info is the DWARF in the dSYM bundle beside its
-file, whose UUID is the file's, where the single file Bun publishes with
-each release goes. Bun's builds for x86-64 Macs are not checked.
+and 3.15, and Node 24, 25 and 26 from nodejs.org, on arm64. Bun's are read as
+on Linux, by what uhr learns of each build running it, as it launches a target,
+with its library. A runtime's separate debug info is the DWARF in the dSYM
+bundle beside its file, whose UUID is the file's, where the single file Bun
+publishes with each release goes. Bun's builds for x86-64 Macs are not checked.
 The other runtimes' frames are not read on macOS yet: CRuby's state is in a
 thread-local, which uhr finds only in ELF files, HotSpot's library is looked
 for as `libjvm.so`, and PHP and Lua are not checked.

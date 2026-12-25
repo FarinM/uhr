@@ -4,8 +4,8 @@
 //!
 //! V8 says where its structures keep most of what uhr reads, for debuggers,
 //! in its `v8dbg_` symbols. Those don't say how a `ScopeInfo` lays out what
-//! follows its fixed fields, which is that of the headers of V8 11, 12 and
-//! 13, as Node 20, 22 and 24 run them.
+//! follows its fixed fields, which is that of the headers of V8 11 to 14,
+//! as Node 20 to 26 run them.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -47,7 +47,7 @@ const SCOPE_PARTS: u64 = 32;
 const SCOPE_MAX_INLINED_NAMES: u64 = 75;
 
 /// What V8 does not publish of how an async function waits, from the
-/// headers of V8 11 to 13, in 8-byte tagged values past the map. The
+/// headers of V8 11 to 14, in 8-byte tagged values past the map. The
 /// builtin that resumes an async function runs in the context of its
 /// `await`, whose third slot holds the function's `JSAsyncFunctionObject`.
 /// That holds its function and the promise of its result, a `JSPromise` its
@@ -93,7 +93,7 @@ fn scopes(major: u32) -> Option<Scopes> {
             positioned,
             class_scope: 0,
         }),
-        13 => Some(Scopes {
+        13 | 14 => Some(Scopes {
             smi_flags: false,
             position_first: true,
             module_count_first: true,

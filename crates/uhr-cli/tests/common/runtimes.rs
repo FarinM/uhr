@@ -69,8 +69,8 @@ fn v8_major(node: &Path) -> Option<u32> {
 
 /// A `node` whose V8 uhr reads the frames of.
 pub fn node() -> Option<PathBuf> {
-    let reads = |node: &PathBuf| v8_major(node).is_some_and(|v8| (11..=13).contains(&v8));
-    or_skip(find("node").filter(reads), "Node 20 to 24")
+    let reads = |node: &PathBuf| v8_major(node).is_some_and(|v8| (11..=14).contains(&v8));
+    or_skip(find("node").filter(reads), "Node 20 to 26")
 }
 
 /// A `ruby` whose frames uhr reads.
