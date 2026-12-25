@@ -645,8 +645,8 @@ programs read the frames of:
   its path holds another since, or is in a container's mount namespace. It
   runs there with the host's libraries, so a build for musl, as Alpine's,
   runs only where the host has musl. Checked with Bun 1.2.23, 1.3.0, 1.3.14,
-  1.4.0, 1.4.3, 1.4.4 and 1.4.5 for arm64 macOS, and 1.2.23, 1.3.14, 1.4.3
-  and 1.4.5 for x86-64 Linux. Each JavaScript function's frame holds its
+  1.4.0, 1.4.3, 1.4.4, 1.4.5 and 1.5.0 for arm64 macOS, and 1.2.23, 1.3.14,
+  1.4.3 and 1.4.5 for x86-64 Linux. Each JavaScript function's frame holds its
   `CodeBlock`, whose executable names it and its script, and whose type says
   what code it is. The interpreter's code, whose frames JavaScript frames
   take the place of, is on macOS the section `__jsc_int`, and on Linux where
