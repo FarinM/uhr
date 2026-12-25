@@ -15,8 +15,8 @@ use aya_ebpf::macros::map;
 use aya_ebpf::maps::{Array, HashMap, LruHashMap};
 use uhr_ebpf::{
     Awaits, MAX_AWAITED, MAX_FRAMES, MAX_PATH, MAX_READS, MAX_THREADS, MAX_WALKED_BYTES,
-    MAX_WALKED_FRAMES, NO_OFFSET, ONE_LIST, Path, Read, WALKED_BYTES, Walk, frames, path_step,
-    step, walk,
+    MAX_WALKED_FRAMES, NO_BASE_FRAME, NO_OFFSET, ONE_LIST, Path, Read, WALKED_BYTES, Walk, frames,
+    path_step, step, walk,
 };
 
 /// By tgid. uhr sets a process's walk once it knows its runtime.
@@ -131,8 +131,13 @@ fn thread_state(walk: &Walk, tid: u64, host: u32, scratch: *mut u8) -> Result<Se
             && read(state.wrapping_add(u64::from(walk.active)))
                 .is_some_and(|word| word as u32 & walk.active_mask != 0)
     };
-    let has_frames =
-        |state: u64| follow(state, &walk.frame, walk.frame_len).is_some_and(|f| f != 0);
+    let has_frames = |state: u64| {
+        follow(state, &walk.frame, walk.frame_len).is_some_and(|frame| {
+            frame != 0
+                && (walk.base_frame == NO_BASE_FRAME
+                    || read(state.wrapping_add(u64::from(walk.base_frame))) != Some(frame))
+        })
+    };
     // A state can be freed and its memory reused, or its thread run in
     // another state since, so the cache is checked. Without a mark of the
     // state a thread runs in, its state with frames is it.

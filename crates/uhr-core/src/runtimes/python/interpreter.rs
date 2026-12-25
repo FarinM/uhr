@@ -32,7 +32,8 @@ const ACTIVE: u32 = 0x10;
 /// The owner of the frame that starts each call into the interpreter, a
 /// local of the eval loop's native frame: FRAME_OWNED_BY_CSTACK in 3.12 and
 /// 3.13, FRAME_OWNED_BY_INTERPRETER from 3.14. 3.14 still names a
-/// FRAME_OWNED_BY_CSTACK, 4, but gives it to no frame.
+/// FRAME_OWNED_BY_CSTACK, 4, but gives it to no frame. From 3.15 the frame
+/// each thread's frames end at has this owner too, outward of every call.
 const ENTRY_OWNER: u8 = 3;
 
 /// What uhr reads of `PyObject`, `PyBytesObject` and `PyASCIIObject`, the
@@ -57,6 +58,9 @@ struct Layout {
     thread_status: Option<u32>,
     /// From a thread's state to its innermost frame.
     current_frame: Vec<u32>,
+    /// Where a thread's state holds the frame its frames end at, which runs
+    /// no code. Before 3.15 they end at a null one.
+    base_frame: Option<u32>,
     frame: FrameLayout,
     code: CodeLayout,
     /// Where a compact string's characters start, if all ASCII and if not.
@@ -107,6 +111,7 @@ fn python311() -> Layout {
         native_thread_id: 160,
         thread_status: None,
         current_frame: vec![56, 8],
+        base_frame: None,
         frame: FrameLayout {
             code: 32,
             previous: 48,
@@ -137,6 +142,7 @@ fn python312() -> Layout {
         native_thread_id: 144,
         thread_status: Some(24),
         current_frame: vec![56, 0],
+        base_frame: None,
         frame: FrameLayout {
             code: 0,
             previous: 8,
@@ -167,6 +173,7 @@ struct DebugOffsets {
     threads_head: usize,
     thread_next: usize,
     current_frame: usize,
+    base_frame: Option<usize>,
     native_thread_id: usize,
     thread_status: usize,
     frame_previous: usize,
@@ -192,6 +199,7 @@ const DEBUG_OFFSETS_313: DebugOffsets = DebugOffsets {
     threads_head: 72,
     thread_next: 168,
     current_frame: 184,
+    base_frame: None,
     native_thread_id: 200,
     thread_status: 216,
     frame_previous: 232,
@@ -217,6 +225,7 @@ const DEBUG_OFFSETS_314: DebugOffsets = DebugOffsets {
     threads_head: 72,
     thread_next: 192,
     current_frame: 208,
+    base_frame: None,
     native_thread_id: 224,
     thread_status: 240,
     frame_previous: 256,
@@ -235,6 +244,32 @@ const DEBUG_OFFSETS_314: DebugOffsets = DebugOffsets {
     ascii_size: 640,
 };
 
+const DEBUG_OFFSETS_315: DebugOffsets = DebugOffsets {
+    size: 888,
+    interpreters_head: 40,
+    interpreter_next: 64,
+    threads_head: 72,
+    thread_next: 192,
+    current_frame: 208,
+    base_frame: Some(216),
+    native_thread_id: 248,
+    thread_status: 264,
+    frame_previous: 320,
+    frame_code: 328,
+    frame_instruction: 336,
+    frame_owner: 352,
+    code_filename: 384,
+    code_qualname: 400,
+    code_line_table: 408,
+    code_first_line: 416,
+    code_instructions: 448,
+    ob_type: 472,
+    bytes_data: 704,
+    string_state: 720,
+    string_length: 728,
+    ascii_size: 736,
+};
+
 /// Reads the layout of 3.13 or later from its `_Py_DebugOffsets`, at
 /// `runtime`.
 fn debug_layout(
@@ -246,7 +281,8 @@ fn debug_layout(
     let (positions, tag_bits) = match minor {
         13 => (&DEBUG_OFFSETS_313, 0),
         // Frames hold their code as a `_PyStackRef`, tagged in its low bits.
-        _ => (&DEBUG_OFFSETS_314, 3),
+        14 => (&DEBUG_OFFSETS_314, 3),
+        _ => (&DEBUG_OFFSETS_315, 3),
     };
     let bytes = bytes_at(memory, "CPython's debug offsets", runtime, positions.size)?;
     if &bytes[..8] != b"xdebugpy" {
@@ -291,6 +327,7 @@ fn debug_layout(
         native_thread_id: offset(positions.native_thread_id)?,
         thread_status: Some(offset(positions.thread_status)?),
         current_frame: vec![offset(positions.current_frame)?],
+        base_frame: positions.base_frame.map(offset).transpose()?,
         frame: FrameLayout {
             code: offset(positions.frame_code)?,
             previous: offset(positions.frame_previous)?,
@@ -363,7 +400,7 @@ impl CPython {
         let layout = match (major, minor) {
             (3, 11) => python311(),
             (3, 12) => python312(),
-            (3, 13 | 14) => debug_layout(name, memory, runtime, minor)?,
+            (3, 13..=15) => debug_layout(name, memory, runtime, minor)?,
             _ => {
                 return Err(Error::Unsupported {
                     runtime: name,
@@ -459,6 +496,7 @@ fn walk(layout: &Layout, runtime: u64) -> Walk {
                 thread_id: layout.native_thread_id,
                 active: layout.thread_status.map(|status| (status, ACTIVE)),
                 frame: layout.current_frame.clone(),
+                base_frame: layout.base_frame,
             }),
             step: Step::Pointer(frame.previous),
         },
@@ -720,7 +758,7 @@ mod tests {
     }
 
     /// The words of `_Py_DebugOffsets` after its cookie, as a CPython 3.14.11
-    /// has them in its memory.
+    /// and a 3.15.3 have them in their memory.
     const OFFSETS_31411: [u64; 94] = [
         0x30e0bf0, 0, 316056, 784, 808, 225912, 7280, 7272, 7344, 7360, 7408, 7688, 7672, 7680, 16,
         7784, 0, 7800, 7792, 8040, 0, 832, 0, 8, 16, 72, 152, 160, 232, 32, 88, 8, 0, 56, 80, 74,
@@ -728,6 +766,15 @@ mod tests {
         16, 40, 24, 16, 200, 24, 40, 32, 48, 32, 40, 24, 16, 32, 16, 24, 40, 16, 32, 64, 32, 16,
         40, 264, 192, 160, 24, 72, 67, 0, 8, 24, 304, 8124, 0, 4, 512,
     ];
+    const OFFSETS_3153: [u64; 110] = [
+        0x30f03f0, 0, 346104, 912, 936, 226296, 7272, 7264, 7336, 7352, 7400, 7592, 7576, 7584, 16,
+        7736, 0, 7752, 7744, 7992, 0, 888, 0, 8, 16, 72, 80, 88, 96, 176, 184, 256, 32, 36, 40,
+        136, 288, 0, 88, 8, 0, 56, 80, 74, 64, 0, 216, 112, 120, 128, 136, 68, 52, 96, 104, 208, 0,
+        16, 8, 424, 24, 88, 168, 32, 288, 944, 888, 40, 32, 16, 40, 24, 16, 200, 24, 40, 32, 48,
+        32, 40, 24, 16, 32, 16, 24, 40, 16, 32, 64, 32, 16, 40, 56, 176, 112, 120, 1120, 104, 160,
+        24, 72, 67, 0, 8, 24, 344, 8076, 0, 4, 512,
+    ];
+
     fn published(minor: u8, words: &[u64]) -> Layout {
         let mut bytes = b"xdebugpy".to_vec();
         bytes.extend(words.iter().flat_map(|word| word.to_ne_bytes()));
@@ -735,8 +782,50 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_offsets_cpython_publishes() {
+        let layouts = [
+            (14, published(14, &OFFSETS_31411), 160, None),
+            (15, published(15, &OFFSETS_3153), 184, Some(80)),
+        ];
+        for (minor, layout, thread_id, base_frame) in layouts {
+            assert_eq!(layout.current_frame, [72], "3.{minor}");
+            assert_eq!(layout.base_frame, base_frame, "3.{minor}");
+            assert_eq!(layout.native_thread_id, thread_id, "3.{minor}");
+            assert_eq!(layout.thread_status, Some(32), "3.{minor}");
+            assert_eq!(
+                layout.frame,
+                FrameLayout {
+                    code: 0,
+                    previous: 8,
+                    instruction: 56,
+                    owner: 74,
+                    entry: Entry::Owner,
+                    tag_bits: 3,
+                },
+                "3.{minor}"
+            );
+            assert_eq!(
+                layout.code,
+                CodeLayout {
+                    filename: 112,
+                    qualname: 128,
+                    first_line: 68,
+                    line_table: 136,
+                    instructions: 208,
+                    numbered: true,
+                },
+                "3.{minor}"
+            );
+        }
+    }
+
+    #[test]
     fn tells_the_frames_that_start_calls_from_the_programs() {
-        let layouts = [python312(), published(14, &OFFSETS_31411)];
+        let layouts = [
+            python312(),
+            published(14, &OFFSETS_31411),
+            published(15, &OFFSETS_3153),
+        ];
         for layout in layouts {
             let at = layout.frame;
             let python = CPython {

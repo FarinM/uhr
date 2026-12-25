@@ -21,7 +21,10 @@ use uhr_core::runtimes::{
     self, Child, Code, Frames, Interpreter, Memory, Probe, ProbeCommand, Prober, Process, Records,
     Retry, States, Step, Thread,
 };
-use uhr_ebpf::{MAX_FRAME_CHECKS, MAX_NEXT, MAX_PATH, MAX_READS, MAX_WALKED_BYTES, ONE_LIST, walk};
+use uhr_ebpf::{
+    MAX_FRAME_CHECKS, MAX_NEXT, MAX_PATH, MAX_READS, MAX_WALKED_BYTES, NO_BASE_FRAME, ONE_LIST,
+    walk,
+};
 
 use crate::clock::monotonic_ns;
 use crate::procfs;
@@ -774,6 +777,7 @@ fn ebpf_walk(walk: &runtimes::Walk, pid_namespace: [u64; 2]) -> Option<uhr_ebpf:
                         active_mask,
                         frame,
                         frame_len,
+                        base_frame: states.base_frame.unwrap_or(NO_BASE_FRAME),
                         ..taken
                     };
                 }

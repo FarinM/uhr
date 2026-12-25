@@ -288,6 +288,10 @@ pub struct States {
     /// The pointers to follow from a thread's state to its innermost frame,
     /// as for `lists`.
     pub frame: Vec<u32>,
+    /// Where a state holds the frame its frames end at, for a runtime that
+    /// keeps one there that runs no code: a state whose innermost frame it is
+    /// has none. Without one, a state with none has a null innermost frame.
+    pub base_frame: Option<u32>,
 }
 
 /// A thread's state, as `States::search` reads it.
@@ -331,11 +335,16 @@ impl States {
                     }
                     None => false,
                 };
+                let frame = follow(state, &self.frame)?;
+                let base = match self.base_frame {
+                    Some(at) => word(state.wrapping_add(u64::from(at)))?,
+                    None => 0,
+                };
                 found.push(ThreadState {
                     address: state,
                     thread_id: word(state.wrapping_add(u64::from(self.thread_id)))?,
                     active,
-                    has_frames: follow(state, &self.frame)? != 0,
+                    has_frames: frame != 0 && frame != base,
                 });
                 state = word(state.wrapping_add(u64::from(self.next_state)))?;
             }

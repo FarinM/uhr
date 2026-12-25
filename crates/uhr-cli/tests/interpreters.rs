@@ -1,6 +1,6 @@
 //! End to end: uhr's eBPF programs reading the frames of CPython, V8,
 //! JavaScriptCore, CRuby, PHP, Lua and HotSpot. Needs root through sudo
-//! without a password, perf, a C compiler, and Python 3.11 to 3.14, Node 20
+//! without a password, perf, a C compiler, and Python 3.11 to 3.15, Node 20
 //! to 24, Bun 1.2 to 1.4, Ruby 3.2, PHP 8.3, Lua 5.4 or a JDK, and skips
 //! without sudo. The test of a runtime that is missing checks nothing.
 #![cfg(target_os = "linux")]

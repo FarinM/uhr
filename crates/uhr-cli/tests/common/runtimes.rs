@@ -23,10 +23,16 @@ pub fn python(version: &str) -> Option<PathBuf> {
 
 /// Each CPython whose frames uhr reads, by the name of its command.
 pub fn pythons() -> Vec<(&'static str, PathBuf)> {
-    let pythons: Vec<_> = ["python3.11", "python3.12", "python3.13", "python3.14"]
-        .into_iter()
-        .filter_map(|name| Some((name, find(name)?)))
-        .collect();
+    let pythons: Vec<_> = [
+        "python3.11",
+        "python3.12",
+        "python3.13",
+        "python3.14",
+        "python3.15",
+    ]
+    .into_iter()
+    .filter_map(|name| Some((name, find(name)?)))
+    .collect();
     or_skip(
         (!pythons.is_empty()).then_some(pythons),
         "Python 3.11 or later",

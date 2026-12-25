@@ -148,8 +148,11 @@ impl Walker {
                     && u32::from_ne_bytes(bytes) & mask != 0
             })
         };
-        let has_frames =
-            |state: u64| follow(memory, state, signed(&states.frame)).is_some_and(|f| f != 0);
+        let has_frames = |state: u64| {
+            let base = |at: u32| read_word(memory, state.wrapping_add(u64::from(at)));
+            follow(memory, state, signed(&states.frame))
+                .is_some_and(|frame| frame != 0 && states.base_frame.and_then(base) != Some(frame))
+        };
         // A state is kept only where the runtime marks the one running, and
         // is checked: it can be freed, or its thread run in another since.
         // Without a mark every walk searches, as a thread that enters
@@ -455,6 +458,7 @@ mod tests {
                     thread_id: 8,
                     active: None,
                     frame: vec![24],
+                    base_frame: None,
                 }),
                 step: Step::Pointer(0),
             },
@@ -531,6 +535,47 @@ mod tests {
         memory.word(0x4200, 0);
         memory.word(0x4208, 0);
         let walked = walker.memory(&states_walk(), &memory, 42, None);
+        assert_eq!(records(&walked)[0].0, 0x4200);
+    }
+
+    #[test]
+    fn takes_a_state_at_its_base_frame_for_one_without_frames() {
+        let mut memory = Fake::default();
+        // The thread's states in two interpreters, the first idle.
+        memory.word(0x1000, 0x2000);
+        memory.word(0x2008, 0x2100);
+        memory.word(0x2010, 0x3000);
+        memory.word(0x2108, 0);
+        memory.word(0x2110, 0x3100);
+        for (state, frame) in [(0x3000, 0x4000), (0x3100, 0x4200)] {
+            memory.word(state, 0);
+            memory.word(state + 8, 42);
+            memory.word(state + 24, frame);
+        }
+        memory.word(0x3020, 0x4000);
+        memory.word(0x3120, 0x4100);
+        memory.word(0x4200, 0x4100);
+        for frame in [0x4000, 0x4100] {
+            memory.word(frame, 0);
+        }
+        for frame in [0x4000, 0x4100, 0x4200] {
+            memory.word(frame + 8, 0);
+        }
+        let mut walk = states_walk();
+        if let Frames::Memory {
+            thread: Thread::States(states),
+            ..
+        } = &mut walk.frames
+        {
+            states.base_frame = Some(32);
+            let found = states.search(&memory, 8).unwrap();
+            assert_eq!(
+                found.iter().map(|s| s.has_frames).collect::<Vec<_>>(),
+                [false, true]
+            );
+        }
+        let walked = Walker::default().memory(&walk, &memory, 42, None);
+        assert_eq!(walked.status, Status::Done);
         assert_eq!(records(&walked)[0].0, 0x4200);
     }
 

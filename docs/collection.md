@@ -602,7 +602,7 @@ records their versions. What it knows about a runtime's frames is kept apart
 from how it reads memory, so other platforms can use it too. uhr's eBPF
 programs read the frames of:
 
-- CPython 3.11 to 3.14 with the GIL, in a `python3` program or a
+- CPython 3.11 to 3.15 with the GIL, in a `python3` program or a
   `libpython` another program embeds it with, from offsets 3.13 and later
   publish and from the headers of 3.11 and 3.12. Off-CPU stacks come from
   perf's context switches, which read no frames, so only perf maps name
@@ -718,9 +718,10 @@ and a runtime picks one and gives its offsets:
   for each interpreter, for the entries with the thread's id in the
   process's PID namespace. A thread can have a state in several lists, and
   the one it runs in is marked so where the runtime marks it, or else is the
-  first with frames. They search the first 256 states. uhr reads the rest
-  from the process's memory, where samples say they did not find a thread's,
-  and tells them.
+  first with frames. Where a thread's frames end at one that runs no code, as
+  CPython's do from 3.15, a state at that one has none. They search the first
+  256 states. uhr reads the rest from the process's memory, where samples say
+  they did not find a thread's, and tells them.
 - On the native stack, as V8, JavaScriptCore and HotSpot's interpreter
   keep them: each frame the programs' walk of the frame pointers finds, at
   its frame pointer. This needs that walk, which they take on x86-64, and
@@ -837,8 +838,8 @@ waits at is walked alike, so time off CPU has the runtime's frames too.
 Between a
 process's exec and the next program's hello, the program's memory is gone,
 and walks that fail then count as none. Checked with Homebrew's CPython
-3.13, a framework build whose library is named `Python`, and Node 24 from
-nodejs.org, on arm64. Bun's are read as on Linux, by what uhr learns of
+3.13, a framework build whose library is named `Python`, uv's builds of 3.14
+and 3.15, and Node 24 from nodejs.org, on arm64. Bun's are read as on Linux, by what uhr learns of
 each build running it, as it launches a target, with its library. A
 runtime's separate debug info is the DWARF in the dSYM bundle beside its
 file, whose UUID is the file's, where the single file Bun publishes with

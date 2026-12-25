@@ -1,5 +1,5 @@
 //! End to end on macOS, with uhr's own sampler: needs a C compiler, and
-//! for the frames of runtimes, Python 3.11 to 3.14, Node 20 to 24 and
+//! for the frames of runtimes, Python 3.11 to 3.15, Node 20 to 24 and
 //! Bun 1.2 to 1.4 outside the directories System Integrity Protection protects,
 //! as Homebrew installs them. The test of a runtime that is missing checks
 //! nothing. `uhr doctor` shows what is missing.

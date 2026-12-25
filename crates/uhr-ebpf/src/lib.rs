@@ -230,6 +230,9 @@ pub const MAX_THREADS: usize = 256;
 /// `Walk::next_list` for a process with one list of thread states.
 pub const ONE_LIST: u32 = u32::MAX;
 
+/// `Walk::base_frame` for a runtime that keeps none.
+pub const NO_BASE_FRAME: u32 = u32::MAX;
+
 /// The most words read for each frame, after its copy.
 pub const MAX_READS: usize = 2;
 
@@ -394,6 +397,11 @@ pub struct Walk {
     /// as for `lists`.
     pub frame: [i32; MAX_PATH],
     pub frame_len: u32,
+    /// For `frames::STATES`: where a state holds the frame its frames end
+    /// at, which runs no code, so that a state whose innermost frame it is
+    /// has none. `NO_BASE_FRAME` for a runtime whose frames end at a null
+    /// one.
+    pub base_frame: u32,
     /// How to get from a frame to the next one outward, of `step`, and
     /// where the frame holds it or how far on it is.
     pub step: u32,
@@ -412,6 +420,7 @@ pub struct Walk {
     pub reads_len: u32,
     /// For `frames::NATIVE`: 1 if the process has an `Awaits`.
     pub awaits: u32,
+    pub pad: u32,
 }
 
 // No padding, which `Pod` needs.
@@ -421,7 +430,7 @@ const _: () = assert!(core::mem::size_of::<CallKey>() == 24);
 const _: () = assert!(core::mem::size_of::<Calls>() == 16 + 4 * BUCKETS);
 const _: () = assert!(core::mem::size_of::<Wakeup>() == 32);
 const _: () = assert!(core::mem::size_of::<Read>() == 8);
-const _: () = assert!(core::mem::size_of::<Walk>() == 168);
+const _: () = assert!(core::mem::size_of::<Walk>() == 176);
 const _: () = assert!(core::mem::size_of::<PathStep>() == 40);
 const _: () = assert!(core::mem::size_of::<FrameCheck>() == 24);
 const _: () = assert!(
